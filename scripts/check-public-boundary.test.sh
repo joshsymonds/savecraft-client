@@ -889,7 +889,8 @@ pass "ordered large-then-following batch framing"
 write_failure_requests="$tmp_root/write-failure.requests"
 write_failure_output="$tmp_root/write-failure.output"
 mkdir -p "$write_failure_output/$following_oid"
-printf '%s\n' "$following_oid" >"$write_failure_requests"
+# Leave another object in stdout when the first destination fails to open.
+printf '%s\n' "$following_oid" "$large_oid" >"$write_failure_requests"
 set +e
 CHECK_OUTPUT=$(
     BOUNDARY_REAL_GIT="$real_git" PATH="$git_wrapper_dir:${PATH}" timeout 10s \

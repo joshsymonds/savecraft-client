@@ -185,6 +185,10 @@ async function run() {
     const terminate = async () => {
         cleanupPromise ??= (async () => {
             child.stdin.destroy();
+            // A failed parser stops consuming the async iterator. Close
+            // its pipe too, or unread stdout can prevent child.close even
+            // after Git has exited.
+            child.stdout.destroy();
             if (child.exitCode === null && !child.killed) child.kill();
             try {
                 await closePromise;
