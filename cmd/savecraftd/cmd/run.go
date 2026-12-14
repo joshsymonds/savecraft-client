@@ -26,7 +26,9 @@ func buildRunFunc(
 	version, serverURLDefault, installURLDefault, appName, statusPortDefault, frontendURL string,
 ) func(cmd *cobra.Command, args []string) error {
 	return func(_ *cobra.Command, _ []string) error {
-		return runDaemon(version, serverURLDefault, installURLDefault, appName, statusPortDefault, frontendURL)
+		return svcmgr.WithDaemonInstance(appName, func() error {
+			return runDaemon(version, serverURLDefault, installURLDefault, appName, statusPortDefault, frontendURL)
+		})
 	}
 }
 

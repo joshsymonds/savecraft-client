@@ -146,7 +146,7 @@ build-tray os arch app_name="savecraft" status_port="9182" frontend_url="https:/
     export GOEXPERIMENT=jsonv2
     mkdir -p dist
     cgo=0
-    ldflags="-s -w -X main.defaultStatusPort={{status_port}} -X main.defaultFrontendURL={{frontend_url}}"
+    ldflags="-s -w -X main.appName={{app_name}} -X main.defaultStatusPort={{status_port}} -X main.defaultFrontendURL={{frontend_url}}"
     output="dist/{{app_name}}-tray-{{os}}-{{arch}}"
     if [[ "{{os}}" == "darwin" ]]; then
         cgo=1

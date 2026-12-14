@@ -9,7 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+
+	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
+
+var appName = "savecraft" // Overridden via ldflags alongside the daemon.
 
 const daemonBinaryName = "savecraftd.exe"
 
@@ -17,6 +21,14 @@ const daemonBinaryName = "savecraftd.exe"
 // process. The daemon binary is located relative to the tray binary (same directory).
 func buildStartDaemonFunc(logger *slog.Logger) func() error {
 	return func() error {
+		running, err := svcmgr.DaemonRunning(appName)
+		if err != nil {
+			return fmt.Errorf("check daemon instance: %w", err)
+		}
+		if running {
+			return errDaemonRunning
+		}
+
 		trayPath, err := os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve tray path: %w", err)

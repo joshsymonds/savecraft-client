@@ -241,3 +241,36 @@ func TestSupervisorToastResetsAfterSuccess(t *testing.T) {
 		t.Fatalf("expected 2 toasts after reset+failure cycle, got %d", toastCalls)
 	}
 }
+
+func TestSupervisorUnresponsiveDaemonThenExit(t *testing.T) {
+	now := time.Unix(100, 0)
+	running := true
+	attempts := 0
+	s := newSupervisor(func() error {
+		attempts++
+		if running {
+			return errDaemonRunning
+		}
+		return nil
+	})
+	s.now = func() time.Time { return now }
+	s.toastFunc = func(_, _, _ string) { t.Fatal("unexpected failed spawn notification") }
+
+	for range supervisorToastAfter + 1 {
+		s.onDaemonUnreachable()
+		s.onDaemonUnreachable()
+		if s.restarting() || s.consecutiveSpawnErr != 0 {
+			t.Fatal("existing daemon counted as a spawn")
+		}
+		now = now.Add(supervisorBackoffMax)
+	}
+	if attempts != supervisorToastAfter+1 {
+		t.Fatalf("backoff ignored, got %d attempts", attempts)
+	}
+
+	running = false
+	s.onDaemonUnreachable()
+	if !s.restarting() {
+		t.Fatal("did not restart after daemon exit")
+	}
+}

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"time"
 )
+
+var errDaemonRunning = errors.New("daemon already running")
 
 const (
 	supervisorBackoffBase = 1 * time.Second
@@ -73,7 +76,15 @@ func (s *supervisor) restarting() bool {
 func (s *supervisor) tryStart(now time.Time) {
 	s.lastAttempt = now
 
-	if err := s.startDaemon(); err != nil {
+	err := s.startDaemon()
+	switch {
+	case errors.Is(err, errDaemonRunning):
+		// The process is alive but /boot is unavailable. Keep backing off
+		// without claiming a restart or counting a failed spawn.
+		s.consecutiveSpawnErr = 0
+		s.toasted = false
+		s.spawned = false
+	case err != nil:
 		s.consecutiveSpawnErr++
 		s.spawned = false
 
@@ -85,7 +96,7 @@ func (s *supervisor) tryStart(now time.Time) {
 			s.toasted = true
 			s.toastFunc("Savecraft", "Daemon failed to start after multiple attempts", "")
 		}
-	} else {
+	default:
 		s.consecutiveSpawnErr = 0
 		s.toasted = false
 		s.spawned = true
