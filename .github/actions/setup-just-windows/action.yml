@@ -1,0 +1,15 @@
+name: Set up just for Windows
+description: Install the verified Windows binary with PowerShell, without requiring unzip.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $version = '1.46.0'
+        $hash = 'f0acf3f8ccbcf360b481baae9cae4c921774c89d5d932012481d3e0bda78ab39'
+        $dest = Join-Path $env:RUNNER_TEMP 'just'
+        Invoke-WebRequest "https://github.com/casey/just/releases/download/$version/just-$version-x86_64-pc-windows-msvc.zip" -OutFile "$dest.zip"
+        if ((Get-FileHash "$dest.zip" -Algorithm SHA256).Hash -ne $hash) { throw 'just checksum mismatch' }
+        Expand-Archive "$dest.zip" -DestinationPath $dest
+        & "$dest/just.exe" --version
+        $dest >> $env:GITHUB_PATH
