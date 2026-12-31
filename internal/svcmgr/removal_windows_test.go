@@ -8,9 +8,118 @@ import (
 	"strings"
 	"testing"
 
-	installer "github.com/joshsymonds/savecraft-client/install/windows"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	installer "github.com/joshsymonds/savecraft-client/install/windows"
 )
+
+func TestScopedRemovalMarker(t *testing.T) {
+	id, err := windows.GenerateGUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := `Software\SavecraftTest-` + id.String()
+	check := func(state string, missing, valid bool) {
+		t.Helper()
+		for _, tc := range []struct {
+			product, action string
+			want            bool
+		}{
+			{"", "install", missing},
+			{"", "remove", missing},
+			{"legacy", "convert", missing},
+			{"scoped", "install", valid},
+			{"scoped", "verify", valid},
+			{"scoped", "repair", missing || valid},
+			{"scoped", "remove", missing || valid},
+		} {
+			err := checkScopedMarker(path, tc.product, tc.action)
+			if (err == nil) != tc.want {
+				t.Errorf("%s, product=%q action=%s: %v", state, tc.product, tc.action, err)
+			}
+		}
+	}
+	check("missing key", true, false)
+	key, existing, err := registry.CreateKey(registry.CURRENT_USER, path, registry.SET_VALUE)
+	if err != nil || existing {
+		t.Fatalf("create isolated marker key: existing=%v err=%v", existing, err)
+	}
+	defer registry.DeleteKey(registry.CURRENT_USER, path)
+	defer key.Close()
+	check("missing value", true, false)
+	if err := key.SetDWordValue("ScopedRemoval", 1); err != nil {
+		t.Fatal(err)
+	}
+	check("DWORD 1", false, true)
+	if err := key.SetDWordValue("ScopedRemoval", 2); err != nil {
+		t.Fatal(err)
+	}
+	check("DWORD 2", false, false)
+	if err := key.SetQWordValue("ScopedRemoval", 1); err != nil {
+		t.Fatal(err)
+	}
+	check("QWORD 1", false, false)
+	if err := key.SetStringValue("ScopedRemoval", "1"); err != nil {
+		t.Fatal(err)
+	}
+	check("string 1", false, false)
+}
+
+func buildSetupImage(t *testing.T, path, app string) {
+	t.Helper()
+	dir := t.TempDir()
+	command := strings.TrimSuffix(filepath.Base(path), ".exe")
+	module := "module github.com/joshsymonds/savecraft-client/cmd/" + command + "\n\ngo 1.26\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(module), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	flags := "-X main.appName=" + app + " -X main.version=1.0.0 -X main.releaseVersion=1.0.0"
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", flags, "-o", path, ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build test image: %v\n%s", err, out)
+	}
+}
+
+func TestUnregisteredRemovalImages(t *testing.T) {
+	dir := t.TempDir()
+	retry := filepath.Join(dir, "retry.exe")
+	installed := windowsInstall{
+		daemon: filepath.Join(dir, "savecraftd.exe"),
+		tray:   filepath.Join(dir, "savecraft-tray.exe"),
+		exe:    retry,
+	}
+	check := func(name, app, action string, want bool) {
+		t.Helper()
+		applied := false
+		_, err := installed.checkImages(app, "", action, "", func() error {
+			applied = true
+			return nil
+		})
+		if applied != want || (err == nil) != want {
+			t.Errorf("%s: applied=%v err=%v", name, applied, err)
+		}
+	}
+	check("clean retry", "savecraft", "remove", true)
+	installed.present = []string{"Savecraft Daemon", "Savecraft Tray"}
+	installed.exe = installed.daemon
+	check("orphaned entries", "savecraft", "remove", false)
+	buildSetupImage(t, installed.daemon, "savecraft")
+	buildSetupImage(t, installed.tray, "savecraft")
+	installed.exe = retry
+	check("copied CLI", "savecraft", "remove", false)
+	installed.exe = installed.daemon
+	check("matching pair", "savecraft", "remove", true)
+	check("different flavor", "savecraft-staging", "remove", false)
+	check("fresh install", "savecraft", "install", false)
+	buildSetupImage(t, installed.tray, "savecraft-staging")
+	check("foreign tray", "savecraft", "remove", false)
+	check("foreign daemon", "savecraft-staging", "remove", false)
+}
 
 func markedProduct(code string) msiProduct {
 	return msiProduct{code: code, query: func(string, string) int32 { return 3 }}

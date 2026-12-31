@@ -113,6 +113,7 @@ func (product msiProduct) launchHelper(shell, base, exe string, out io.Writer, s
 
 type windowsInstall struct {
 	dir, daemon, tray string
+	exe               string
 	helper            bool
 	entries           map[string]string
 	present           []string
@@ -129,11 +130,6 @@ func inspectWindowsInstall(base, exe, code string) (windowsInstall, error) {
 	if code != "" && !helper && !strings.EqualFold(exe, daemon) {
 		return windowsInstall{}, errors.New("run uninstall from the installed Savecraft daemon")
 	}
-	for _, path := range []string{daemon, tray} {
-		if _, err := inspectFile(path); err != nil {
-			return windowsInstall{}, err
-		}
-	}
 	entries := map[string]string{"Savecraft Daemon": `"` + daemon + `" run`, "Savecraft Tray": `"` + tray + `"`}
 	present, err := startupEntries(entries)
 	if err != nil {
@@ -143,6 +139,7 @@ func inspectWindowsInstall(base, exe, code string) (windowsInstall, error) {
 		dir:     install,
 		daemon:  daemon,
 		tray:    tray,
+		exe:     exe,
 		helper:  helper,
 		entries: entries,
 		present: present,
@@ -189,8 +186,8 @@ func uninstallPlatform(cfg Config, paths UninstallPaths, out io.Writer, sys remo
 		if registration.Kind != "scoped" {
 			return ErrMSIUpgradeRequired
 		}
-		if _, err := CheckSetup(base, cfg.AppName, code, "remove", "", nil); err != nil {
-			return err
+		if _, checkErr := install.checkSetup(cfg.AppName, code, removeAction, "", nil); checkErr != nil {
+			return checkErr
 		}
 	}
 	if code != "" && !install.helper {
@@ -243,16 +240,12 @@ func (product msiProduct) finishWindows(
 			return checkErr
 		}
 		if product.code == "" {
-			// An older manually registered install has no MSI. Remove only
-			// recognized values and leave its unmanaged executables in place.
-			var failures []error
-			for _, name := range install.present {
-				if removeErr := uninstall(Config{DisplayName: name}, run); removeErr != nil {
-					failures = append(failures, removeErr)
-				}
-			}
-			if removeErr := errors.Join(failures...); removeErr != nil {
-				return removeErr
+			// Pin the matching unmanaged images through startup removal.
+			_, checkErr := install.checkSetup(app, "", removeAction, "", func() error {
+				return install.removeStartup(run)
+			})
+			if checkErr != nil {
+				return checkErr
 			}
 			fmt.Fprintln(out, "No registered MSI. Unmanaged executables preserved.")
 		}
@@ -266,6 +259,21 @@ func (product msiProduct) finishWindows(
 		return errors.New("daemon shutdown not confirmed")
 	}
 	return err
+}
+
+func (install windowsInstall) removeStartup(run commandRunner) error {
+	// Profile inspection may take time. Check both commands again before
+	// deleting any value and never delete a newly added entry.
+	if _, err := startupEntries(install.entries); err != nil {
+		return err
+	}
+	var failures []error
+	for _, name := range install.present {
+		if err := uninstall(Config{DisplayName: name}, run); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func startDetached(cmd *exec.Cmd) error {

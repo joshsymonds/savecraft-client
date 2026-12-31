@@ -76,14 +76,16 @@ func TestSetupImageScope(t *testing.T) {
 
 func TestComponentFloors(t *testing.T) {
 	for _, tc := range []struct {
-		daemon, tray, refresh string
-		protected             bool
+		incoming, daemon, tray, refresh string
+		protected                       bool
 	}{
-		{"1.1.5", "1.0.0", "RefreshTray", true},
-		{"1.0.0", "1.1.5", "RefreshDaemon", true},
-		{"1.2.0", "1.1.5", "", true},
-		{"1.1.0", "", "", false},
-		{"1.0.0", "1.1.0", "", false},
+		{"1.1.0", "1.1.5", "1.0.0", "RefreshTray", true},
+		{"1.1.0", "1.0.0", "1.1.5", "RefreshDaemon", true},
+		{"1.1.0", "1.2.0", "1.1.5", "", true},
+		{"1.1.0", "1.1.0", "", "", false},
+		{"1.1.0", "1.0.0", "1.1.0", "", false},
+		{"0.0.99", "0.0.0-dev.100.a1b2c3d", "0.0.0-dev.99.abcdef1", "RefreshTray", true},
+		{"0.0.99", "0.0.0-dev.98.a1b2c3d", "0.0.0-dev.100.abcdef1", "RefreshDaemon", true},
 	} {
 		var floors ImageFloors
 		for command, flags := range map[string]string{
@@ -91,7 +93,7 @@ func TestComponentFloors(t *testing.T) {
 			"savecraft-tray": "main.releaseVersion=" + tc.tray,
 		} {
 			info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-ldflags", Value: "-X " + flags}}}
-			if err := floors.check(info, command, "1.1.0"); err != nil {
+			if err := floors.check(info, command, tc.incoming); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -102,6 +104,21 @@ func TestComponentFloors(t *testing.T) {
 		for _, feature := range []string{"RefreshDaemon", "RefreshTray"} {
 			if floors.allows(feature, "omus") != (!tc.protected || feature == tc.refresh) {
 				t.Errorf("wrong refresh %s for %+v", feature, tc)
+			}
+		}
+	}
+}
+
+func TestMissingOnlyRepairFlags(t *testing.T) {
+	for _, floors := range []ImageFloors{{Daemon: true}, {Tray: true}, {Daemon: true, Tray: true}} {
+		for _, mode := range []string{"pmus", "pums", "sMuP", "vpmus", "umVsp"} {
+			if !floors.allows("ALL", mode) {
+				t.Errorf("%+v rejected missing-only mode %q", floors, mode)
+			}
+		}
+		for _, mode := range []string{"", "mus", "pus", "pumsx", "ppums", "poums", "vpmusa", "pemus", "dpmus", "pcmus"} {
+			if floors.allows("ALL", mode) {
+				t.Errorf("%+v accepted unexpected mode %q", floors, mode)
 			}
 		}
 	}

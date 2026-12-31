@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	installer "github.com/joshsymonds/savecraft-client/install/windows"
 )
@@ -56,37 +57,78 @@ func validRegistration(r installer.Registration) bool {
 	return false
 }
 
-// CheckSetup is shared by the bootstrapper, the embedded MSI guard and both
-// CLI processes. Only repair/removal tolerate missing resources. An existing
-// resource must always match. Pin both images during a missing-only recache.
+// CheckSetup runs the bootstrapper and embedded MSI guard through the same
+// ownership checks as CLI removal. Keep both images pinned during apply.
 func CheckSetup(base, app, product, action, incoming string, apply func() error) (ImageFloors, error) {
-	var floors ImageFloors
 	dir := filepath.Join(base, "Savecraft")
 	install, err := inspectWindowsInstall(base, filepath.Join(dir, "savecraftd.exe"), product)
-	if err != nil || install.helper || checkProcesses(dir, scopedDispatch) != nil {
-		return floors, errors.New("cannot verify installation paths or process owners")
+	if err != nil || install.helper {
+		return ImageFloors{}, errors.New("cannot verify installation paths")
 	}
-	allowMissing := action == "repair" || action == "remove"
-	if product == "" {
-		if len(install.present) != 0 {
-			return floors, errors.New("unregistered startup entries")
-		}
-	} else {
+	return install.checkSetup(app, product, action, incoming, apply)
+}
+
+const removeAction = "remove"
+
+func allowMissingResources(action string) bool {
+	return action == "repair" || action == removeAction
+}
+
+func (install windowsInstall) checkSetup(
+	app, product, action, incoming string,
+	apply func() error,
+) (ImageFloors, error) {
+	var floors ImageFloors
+	if err := checkProcesses(install.dir, scopedDispatch); err != nil {
+		return floors, err
+	}
+	if err := checkScopedMarker(`Software\Savecraft`, product, action); err != nil {
+		return floors, err
+	}
+	if product != "" {
 		marker := int32(3)
 		if action == "convert" {
 			marker = -1
 		}
 		if featureState(product, "Main") != 3 || featureState(product, "SavecraftScopedRemovalV1") != marker ||
-			(!allowMissing && len(install.present) != len(install.entries)) {
+			(!allowMissingResources(action) && len(install.present) != len(install.entries)) {
 			return floors, errors.New("unexpected Windows Installer or startup registration")
 		}
 	}
-	for path, command := range map[string]string{install.daemon: "savecraftd", install.tray: "savecraft-tray"} {
-		target, inspectErr := inspectFile(path)
-		if inspectErr != nil || (target.info == nil && product != "" && !allowMissing) || (target.info != nil && product == "") {
+	return install.checkImages(app, product, action, incoming, apply)
+}
+
+// Without an MSI, only the installed daemon can remove startup entries.
+// A copied CLI may retry profile cleanup once all shared resources are gone.
+func (install windowsInstall) requireEmpty(product, action string) bool {
+	return product == "" && (action != removeAction || !strings.EqualFold(install.exe, install.daemon))
+}
+
+func (install windowsInstall) checkImages(
+	app, product, action, incoming string,
+	apply func() error,
+) (ImageFloors, error) {
+	var floors ImageFloors
+	requireEmpty := install.requireEmpty(product, action)
+	if requireEmpty && len(install.present) != 0 {
+		return floors, errors.New("unregistered startup entries")
+	}
+	requireBoth := product != "" && !allowMissingResources(action)
+	for _, image := range []struct {
+		path, command string
+		required      bool
+	}{
+		{install.daemon, "savecraftd", requireBoth || (product == "" && len(install.present) != 0)},
+		{install.tray, "savecraft-tray", requireBoth},
+	} {
+		target, inspectErr := inspectFile(image.path)
+		if inspectErr != nil || (target.info != nil && requireEmpty) {
 			return floors, errors.New("unexpected installed files")
 		}
 		if target.info == nil {
+			if image.required {
+				return floors, errors.New("missing installed executable")
+			}
 			continue
 		}
 		file, openErr := target.open()
@@ -94,7 +136,7 @@ func CheckSetup(base, app, product, action, incoming string, apply func() error)
 			return floors, openErr
 		}
 		defer file.Close()
-		if err := checkInstalledImage(file, app, command, incoming, &floors); err != nil {
+		if err := checkInstalledImage(file, app, image.command, incoming, &floors); err != nil {
 			return floors, err
 		}
 	}
@@ -102,6 +144,28 @@ func CheckSetup(base, app, product, action, incoming string, apply func() error)
 		return floors, apply()
 	}
 	return floors, nil
+}
+
+// The feature describes MSI state. Only an already scoped product owns
+// this value, and only repair or removal can tolerate its loss.
+func checkScopedMarker(path, product, action string) error {
+	owned := product != "" && action != "convert"
+	key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
+	if err == nil {
+		var value uint64
+		var kind uint32
+		value, kind, err = key.GetIntegerValue("ScopedRemoval")
+		if closeErr := key.Close(); closeErr != nil {
+			return errors.New("cannot close scoped removal registry key")
+		}
+		if err == nil && owned && kind == registry.DWORD && value == 1 {
+			return nil
+		}
+	}
+	if errors.Is(err, registry.ErrNotExist) && (!owned || allowMissingResources(action)) {
+		return nil
+	}
+	return errors.New("unexpected scoped removal registry value")
 }
 
 func checkInstalledImage(file *os.File, app, command, incoming string, floors *ImageFloors) error {
@@ -154,7 +218,7 @@ func GuardMSI(app string, args []string) (string, error) {
 	if action == "" {
 		return "", blocked
 	}
-	if action == "remove" {
+	if action == removeAction {
 		version = ""
 	}
 	floors, err := CheckSetup(base, app, r.Product, action, version, nil)

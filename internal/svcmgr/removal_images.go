@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,13 +124,15 @@ func (f *ImageFloors) allows(reinstall, mode string) bool {
 	if !f.Daemon && !f.Tray {
 		return true
 	}
-	switch strings.ToLower(mode) {
-	case "pmus", "vpmus":
-		return true
-	case "omus", "vomus":
+	mode = strings.ToLower(mode)
+	if mode == "omus" || mode == "vomus" {
 		return reinstall != "" && reinstall == f.Refresh()
 	}
-	return false
+	// REINSTALLMODE flags are independent. Accept exactly pmus with
+	// optional recache (v), in any order, without any overwrite flag.
+	flags := []byte(mode)
+	slices.Sort(flags)
+	return string(flags) == "mpsu" || string(flags) == "mpsuv"
 }
 
 func (f *ImageFloors) check(info *debug.BuildInfo, command, incoming string) error {
