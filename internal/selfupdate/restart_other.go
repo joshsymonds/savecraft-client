@@ -51,3 +51,5 @@ func (r *Restart) passLifetime(cmd *exec.Cmd) error {
 	cmd.ExtraFiles = []*os.File{writer}
 	return nil
 }
+
+func capturePredecessor() func() { return nil }

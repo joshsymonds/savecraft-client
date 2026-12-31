@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,7 +22,7 @@ func openUpdateHandle(path string) (windows.Handle, error) {
 	}
 	handle, err := windows.CreateFile(
 		from,
-		windows.DELETE,
+		windows.DELETE|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
@@ -47,10 +48,14 @@ func removeRollback(path string) error {
 		return err
 	}
 	defer closeUpdateHandle(handle)
+	return unlinkHandle(handle)
+}
+
+func unlinkHandle(handle windows.Handle) error {
 	// FILE_DISPOSITION_INFO_EX is a DWORD. A byte array can land at
 	// an unaligned stack address and Windows rejects the buffer.
 	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS)
-	err = windows.SetFileInformationByHandle(
+	err := windows.SetFileInformationByHandle(
 		handle, windows.FileDispositionInfoEx,
 		(*byte)(unsafe.Pointer(&flags)), // #nosec G103 -- pointer to the aligned DWORD for this call.
 		uint32(unsafe.Sizeof(flags)),
@@ -109,4 +114,60 @@ func publish(src, target string) error {
 		return fmt.Errorf("replace running component: %w", err)
 	}
 	return nil
+}
+
+// Capture the live file ID before the parent publishes the ready image.
+// A normal restart and a first installation have no predecessor to reap.
+func capturePredecessor() func() {
+	exe, err := os.Executable()
+	path := StartupPath(exe)
+	if err != nil || path == exe {
+		return nil
+	}
+	f, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return nil
+	}
+	prior, err := f.Stat()
+	_ = f.Close()
+	if err != nil || !prior.Mode().IsRegular() {
+		return nil
+	}
+	return func() {
+		// Windows can deny deletion of the last link until the parent
+		// returns from Finish. Keep the instance lock during the retry.
+		const attempts = 40
+		const retryInterval = 50 * time.Millisecond
+		tick := time.NewTicker(retryInterval)
+		defer tick.Stop()
+		for range attempts {
+			cleanupErr := reapPredecessor(path+rollbackSuffix, prior)
+			if cleanupErr == nil || errors.Is(cleanupErr, os.ErrNotExist) {
+				return
+			}
+			if !errors.Is(cleanupErr, windows.ERROR_ACCESS_DENIED) &&
+				!errors.Is(cleanupErr, windows.ERROR_SHARING_VIOLATION) {
+				break
+			}
+			<-tick.C
+		}
+		fmt.Fprintln(os.Stderr, "could not retire previous daemon image")
+	}
+}
+
+func reapPredecessor(backup string, prior os.FileInfo) error {
+	handle, err := openUpdateHandle(backup)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(handle), backup)
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect retained daemon: %w", err)
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(prior, current) {
+		return errors.New("retained daemon changed")
+	}
+	return unlinkHandle(handle)
 }

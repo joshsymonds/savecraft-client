@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
@@ -79,4 +80,16 @@ func TestComponentInstanceTransfer(t *testing.T) {
 	if running, err := svcmgr.DaemonRunning(name); running || err != nil {
 		t.Errorf("mutex leaked: %v", err)
 	}
+}
+
+func TestReapPredecessorRequiresCapturedIdentity(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "daemon.exe")
+	seedPrevious(t, target)
+	original := installedImageInfo(t, target)
+	backup := target + rollbackSuffix
+	seedPrevious(t, backup)
+	if err := reapPredecessor(backup, original); err == nil {
+		t.Fatal("removed a different file at the rollback path")
+	}
+	assertPrevious(t, backup)
 }

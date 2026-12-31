@@ -122,6 +122,19 @@ func (r *Restart) prepare(ctx context.Context, path string, updated bool) error 
 	return nil
 }
 
+// ConfirmDaemon acknowledges publication before cleaning up the previous
+// Windows image. Only the acknowledged successor can outlive the mapping.
+func ConfirmDaemon() error {
+	after := capturePredecessor()
+	if err := handoff.Ready(); err != nil {
+		return fmt.Errorf("accept daemon replacement: %w", err)
+	}
+	if after != nil {
+		after()
+	}
+	return nil
+}
+
 // Cancel discards a prepared child if an explicit stop won the race
 // with a restart request. Called after the daemon joins its update worker.
 func (r *Restart) Cancel() {

@@ -57,7 +57,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	inherited := InheritLifetime()
-	if handoff.Ready() != nil {
+	if ConfirmDaemon() != nil {
 		os.Exit(2)
 	}
 	if mode == "middle" || mode == "last" {
@@ -343,7 +343,11 @@ func TestComponentRunningImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer child.Abort()
+	defer func() {
+		if child != nil {
+			child.Abort()
+		}
+	}()
 	// Exercise the same retention and publication as a live daemon.
 	// The predecessor stays mapped until the new child has acknowledged.
 	if _, err = stageCopy(target, target); err != nil {
@@ -357,6 +361,9 @@ func TestComponentRunningImage(t *testing.T) {
 	if err = commitImage(next, target, publish); err != nil {
 		t.Fatal(err)
 	}
+	// Model the old daemon returning from Finish after acknowledgment.
+	child.Abort()
+	child = nil
 	if err = next.Wait(); err != nil {
 		t.Fatal(err)
 	}

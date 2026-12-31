@@ -435,7 +435,7 @@ func confirmStartup(ctx context.Context, port string) error {
 			err = json.NewDecoder(resp.Body).Decode(&status)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusServiceUnavailable && err == nil && status.PID == os.Getpid() {
-				if readyErr := handoff.Ready(); readyErr != nil {
+				if readyErr := selfupdate.ConfirmDaemon(); readyErr != nil {
 					return fmt.Errorf("confirm startup: %w", readyErr)
 				}
 				return nil
