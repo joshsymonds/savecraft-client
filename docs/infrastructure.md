@@ -35,9 +35,13 @@ artifact signatures before replacing a binary.
 
 ### Windows x64
 
-Install WiX 5.0.2 and the LLVM resource tools before running
-`just build-windows` on Windows. The build links the current WiX layout
-fingerprint and the Windows file version into both executables.
+Install WiX 5.0.2, `llvm-rc` and either `llvm-cvtres` or MinGW
+`windres` before running `just build-windows` on Windows. The build
+links the current WiX layout fingerprints and Windows file version
+into both executables. The fingerprints cover the maintenance sequence
+for the normal package and the temporary conversion package. To reuse
+them for a cross-build, supply the output of `bash install/windows/layout.sh`
+from the same Windows source revision as `SAVECRAFT_MSI_LAYOUT`.
 Sign the executables before `just build-msi`. Then `just build-setup` embeds the MSI and an as-invoker manifest.
 Authenticode covers the final setup executable, including its MSI resource.
 Only the setup executable is distributed as the installer.
@@ -51,7 +55,10 @@ the ordinary major upgrade. Repeating setup resumes from the registered state.
 The same executable supplies source media for repair. If an installed
 component has a newer Go release, setup uses [missing-only installation](https://learn.microsoft.com/en-us/windows/win32/msi/reinstallmode)
 and refreshes only its sibling. This also protects older builds without a
-Windows file version.
+Windows file version. An older installer cannot safely launch setup from a
+newer daemon that predates the current maintenance protocol. In this case
+setup stops before changing the registration. Ship a higher version than
+every previous public daemon and use that signed installer.
 
 In a clean disposable Windows x64 VM with the loopback CI fixtures,
 `python tests/windows/test_msi_setup.py --disposable --before-login`
@@ -62,8 +69,9 @@ Hosted single-session jobs only replay the login commands.
 For the first rollout, verify the signed `daemon/<app>-setup.exe` object in
 each environment before switching its distribution Worker. The Windows
 browser route and previous MSI links redirect to this object. Verify the
-download against the release checksum. Keep the setup object available
-during a rollback. Serving a historical MSI can stop unrelated processes.
+download against the release checksum. Keep the verified setup object available
+through any rollout pause. Publish fixes with a higher version. Serving
+a historical MSI can stop unrelated processes.
 
 ## Plugin artifacts
 

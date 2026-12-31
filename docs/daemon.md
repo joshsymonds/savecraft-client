@@ -119,7 +119,7 @@ Cross-platform service management replacing `kardianos/service`. The daemon bina
 **Platform backends:**
 - **Linux:** systemd user units (`~/.config/systemd/user/`) with security hardening (ProtectSystem, ProtectHome, ReadWritePaths, NoNewPrivileges, RestrictAddressFamilies)
 - **macOS:** launchd user agents (`~/Library/LaunchAgents/`) with KeepAlive and RunAtLoad
-- **Windows:** Registry `HKCU\Run` key for auto-start. Stop uses `taskkill`. Restart is not supported (user must stop/start manually).
+- **Windows:** Registry `HKCU\Run` key for auto-start. The `stop` command requests shutdown through the local API. Use `start` to run the daemon again.
 
 The `Program` type wraps a `RunFunc` with context cancellation, WaitGroup-based goroutine tracking, and signal handling. `svcmgr.Run()` starts the program, waits for SIGINT/SIGTERM, stops gracefully, and returns any error from the run function.
 
