@@ -252,7 +252,19 @@ if ($legacy) {
         New-Update $path $state.Next
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
-        $state.Digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        # Installer hosts can lack the PowerShell Utility module. Hash
+        # the closed, committed copy directly without buffering the MSI.
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $inputFile = [IO.File]::OpenRead($path)
+            try {
+                $state.Digest = [BitConverter]::ToString($hash.ComputeHash($inputFile)).Replace('-', '')
+            } finally {
+                $inputFile.Dispose()
+            }
+        } finally {
+            $hash.Dispose()
+        }
     } catch {
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
