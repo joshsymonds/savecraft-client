@@ -28,6 +28,19 @@ SHARED_REGISTRATION = (b"SAVECRAFT_AUTH_TOKEN=fixture-secret\nSAVECRAFT_SOURCE_U
 
 
 class FixtureTests(unittest.TestCase):
+    def test_msi_action_survives_property_dump(self):
+        log = ("Action ended 13:15:20: RequireScopedRemoval. Return value 1.\n"
+               "CustomAction VerifySavecraftStartup returned actual error code 1 (note)\n"
+               "Action ended 13:15:24: VerifySavecraftStartup. Return value 3.\n"
+               + "Property(S): UserName = private\n" * 150
+               + "MSI (s): MainEngineThread is returning 1603")
+        self.assertEqual(msi.msi_actions(log), [
+            "Action ended 13:15:20: RequireScopedRemoval. Return value 1",
+            "CustomAction VerifySavecraftStartup returned actual error code 1",
+            "Action ended 13:15:24: VerifySavecraftStartup. Return value 3",
+            "MainEngineThread is returning 1603",
+        ])
+
     def test_still_registered_is_not_a_successful_removal(self):
         with patch.object(msi, "ctypes") as api:
             for result in (0, 5, 259):

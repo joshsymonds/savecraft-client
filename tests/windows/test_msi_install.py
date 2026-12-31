@@ -45,8 +45,21 @@ def find_msi() -> str:
     raise FileNotFoundError("No .msi file found in dist/")
 
 
+def msi_actions(log):
+    # The final property dump can push the failing action out of the log
+    # tail and contains user-specific paths. Retain action results only.
+    pattern = re.compile(
+        r"Action ended [\d:]+: [\w.]+\. Return value \d+"
+        r"|CustomAction [\w.]+ returned actual error code -?\d+"
+        r"|MainEngineThread is returning \d+"
+        r"|(?:Error |Note: 1: )\d{4}\b"
+        r"|SOURCEMGMT: (?:Source is invalid|Source is incorrect|Failed to resolve source)"
+    )
+    return [match.group() for match in pattern.finditer(log)]
+
+
 def _run_msiexec(flag: str, msi_path: str, label: str) -> None:
-    """Run msiexec with verbose logging. flag is '/i' or '/x'. Uses subprocess.run with list args (safe)."""
+    """Run a direct install, repair or removal with verbose logging."""
     log_file = os.path.join(tempfile.gettempdir(), f"msi_{label}.log")
     result = subprocess.run(
         ["msiexec", flag, msi_path, "/qn", "/norestart", "/l*v", log_file],
@@ -62,11 +75,8 @@ def _run_msiexec(flag: str, msi_path: str, label: str) -> None:
         if os.path.isfile(log_file):
             with open(log_file, encoding="utf-16-le", errors="replace") as f:
                 log_content = f.read()
-            lines = log_content.splitlines()
-            print(f"\n--- msiexec log (last 100 of {len(lines)} lines) ---", file=sys.stderr)
-            for line in lines[-100:]:
-                print(line, file=sys.stderr)
-            print("--- end log ---", file=sys.stderr)
+            for action in msi_actions(log_content):
+                print(action, file=sys.stderr)
         raise RuntimeError(f"MSI {label} failed with exit code {result.returncode}")
 
 
