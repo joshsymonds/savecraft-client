@@ -44,6 +44,9 @@ func TestSetupImageScope(t *testing.T) {
 		{"savecraftd", "savecraft", "main.appName=savecraft-staging", false},
 		{"savecraftd", "savecraft", "main.defaultStatusPort=9182", false},
 		{"savecraft-tray", "savecraft", "main.defaultStatusPort=9182", true},
+		{"savecraft-tray", "savecraft", "main.appName=savecraft -X main.defaultStatusPort=9183", false},
+		{"savecraft-tray", "savecraft-staging", "main.appName=savecraft-staging -X main.defaultStatusPort=9182", false},
+		{"savecraft-tray", "savecraft", "main.appName=savecraft -X main.defaultStatusPort=39182", true},
 		{"savecraft-tray", "savecraft-staging", "main.defaultStatusPort=9183", true},
 		{"savecraft-tray", "savecraft", "main.defaultStatusPort=9183", false},
 		{"savecraft-tray", "savecraft", "main.appName=savecraft-staging -X main.defaultStatusPort=9182", false},
@@ -89,7 +92,7 @@ func TestComponentFloors(t *testing.T) {
 	} {
 		var floors ImageFloors
 		for command, flags := range map[string]string{
-			"savecraftd":     "main.version=" + tc.daemon,
+			"savecraftd":     "main.version=" + tc.daemon + " -X github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout=fixture",
 			"savecraft-tray": "main.releaseVersion=" + tc.tray,
 		} {
 			info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-ldflags", Value: "-X " + flags}}}
@@ -121,5 +124,22 @@ func TestMissingOnlyRepairFlags(t *testing.T) {
 				t.Errorf("%+v accepted unexpected mode %q", floors, mode)
 			}
 		}
+	}
+}
+
+func TestHistoricalDaemonRequiresForwardUpgrade(t *testing.T) {
+	info := &debug.BuildInfo{
+		Settings: []debug.BuildSetting{{Key: "-ldflags", Value: "-X main.version=2.5.4 -X main.appName=savecraft"}},
+	}
+	var floors ImageFloors
+	if err := floors.check(info, "savecraftd", "2.5.3"); err == nil || floors.Refresh() != "" {
+		t.Fatal("older installer could retain incompatible setup and overwrite historical tray")
+	}
+	if err := floors.check(info, "savecraftd", "2.5.5"); err != nil {
+		t.Fatal(err)
+	}
+	info.Settings[0].Value = "-X main.releaseVersion=dev"
+	if err := floors.check(info, "savecraft-tray", ""); err != nil {
+		t.Fatalf("removal needs no version floor: %v", err)
 	}
 }

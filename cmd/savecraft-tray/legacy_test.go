@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+
+	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
 func TestLegacyTrayScope(t *testing.T) {
@@ -85,7 +87,7 @@ func TestLegacyTrayReleaseFlags(t *testing.T) {
 		"-X main.appName=savecraft -X main.appName=savecraft-staging":      "",
 	} {
 		info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-ldflags", Value: flags}}}
-		if got := legacyTrayApp(info); got != want {
+		if got := svcmgr.TrayFlavor(info); got != want {
 			t.Errorf("%q: got %q, want %q", flags, got, want)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -37,7 +38,12 @@ func InspectMSI(system, base, source string) (installer.Registration, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Dir = system
 	cmd.WaitDelay = time.Second
-	cmd.Env = append(os.Environ(), "SAVECRAFT_PACKAGE="+source, "SAVECRAFT_LAYOUT="+msiLayout, "SAVECRAFT_FOLDER="+filepath.Join(base, "Savecraft"))
+	cmd.Env = append(
+		os.Environ(),
+		"SAVECRAFT_PACKAGE="+source,
+		"SAVECRAFT_LAYOUT="+msiLayout,
+		"SAVECRAFT_FOLDER="+filepath.Join(base, "Savecraft"),
+	)
 	out, err := cmd.Output()
 	var state installer.Registration
 	if err != nil || json.Unmarshal(out, &state) != nil || !validRegistration(state) {
@@ -168,6 +174,37 @@ func checkScopedMarker(path, product, action string) error {
 	return errors.New("unexpected scoped removal registry value")
 }
 
+// A per-user install is still bound to the current SID by the MSI
+// registration check. Elevated Windows sessions may create files owned by
+// Administrators. Accept that SID only when it is this token's default
+// owner, never merely because the caller is a member of the group.
+func ownWindowsImage(owner *windows.SID) bool {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil || owner == nil {
+		return false
+	}
+	if owner.Equals(user.User.Sid) {
+		return true
+	}
+	if !token.IsElevated() || !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return false
+	}
+	var info struct {
+		sid     *windows.SID
+		storage [68]byte // SECURITY_MAX_SID_SIZE (8 + 15 DWORD subauthorities)
+	}
+	var size uint32
+	err = windows.GetTokenInformation(
+		token,
+		windows.TokenOwner,
+		(*byte)(unsafe.Pointer(&info)), // #nosec G103 -- bounded TOKEN_OWNER buffer with native pointer alignment.
+		uint32(unsafe.Sizeof(info)),
+		&size,
+	)
+	return err == nil && info.sid != nil && owner.Equals(info.sid)
+}
+
 func checkInstalledImage(file *os.File, app, command, incoming string, floors *ImageFloors) error {
 	handle := windows.Handle(file.Fd())
 	var details windows.ByHandleFileInformation
@@ -179,8 +216,7 @@ func checkInstalledImage(file *os.File, app, command, incoming string, floors *I
 		return err
 	}
 	owner, _, err := sd.Owner()
-	self, userErr := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil || userErr != nil || owner == nil || !owner.Equals(self.User.Sid) {
+	if err != nil || !ownWindowsImage(owner) {
 		return errors.New("unexpected Windows executable owner")
 	}
 	exe, err := pe.NewFile(file)

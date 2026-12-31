@@ -329,3 +329,18 @@ func TestRemovalProcessIdentity(t *testing.T) {
 		t.Fatalf("current process: %q owner=%v %v", path, own, err)
 	}
 }
+
+func TestWindowsImageOwner(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownWindowsImage(user.User.Sid) || ownWindowsImage(nil) ||
+		(!system.Equals(user.User.Sid) && ownWindowsImage(system)) {
+		t.Fatal("unexpected executable owner decision")
+	}
+}

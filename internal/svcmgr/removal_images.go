@@ -68,13 +68,60 @@ func setupImage(info *debug.BuildInfo, app, command string) bool {
 		buildSetting(info, "GOOS") != "windows" || buildSetting(info, "GOARCH") != "amd64" {
 		return false
 	}
-	if name := linkedValue(info, "appName"); name != "" {
-		return name == app
+	if command == "savecraft-tray" {
+		// Setup must see an explicit flavor or a historical port.
+		return (linkedValue(info, "appName") != "" || linkedValue(info, "defaultStatusPort") != "") &&
+			TrayFlavor(info) == app
 	}
-	// Before appName the tray used a flavor-specific port.
-	port := linkedValue(info, "defaultStatusPort")
-	return command == "savecraft-tray" && ((app == "savecraft" && port == "9182") ||
-		(app == "savecraft-staging" && port == "9183"))
+	return linkedValue(info, "appName") == app && app != ""
+}
+
+// TrayFlavor resolves both current and historical tray release flags.
+func TrayFlavor(info *debug.BuildInfo) string {
+	var flavor string
+	for _, setting := range info.Settings {
+		if setting.Key != "-ldflags" {
+			continue
+		}
+		var ok bool
+		flavor, ok = trayFlavorFlags(flavor, setting.Value)
+		if !ok {
+			return ""
+		}
+	}
+	if flavor == "" {
+		// The original tray used port 9182 without release flags.
+		return "savecraft"
+	}
+	return flavor
+}
+
+func trayFlavorFlags(flavor, flags string) (string, bool) {
+	const production, staging = "savecraft", "savecraft-staging"
+	for arg := range strings.FieldsSeq(flags) {
+		arg = strings.Trim(strings.TrimPrefix(arg, "-X="), "'\"")
+		key, _, ok := strings.Cut(arg, "=")
+		if !ok || (key != "main.appName" && key != "main.defaultStatusPort") {
+			continue
+		}
+		var value string
+		switch arg {
+		case "main.defaultStatusPort=9182", "main.appName=savecraft":
+			value = production
+		case "main.defaultStatusPort=9183", "main.appName=savecraft-staging":
+			value = staging
+		default:
+			if key == "main.defaultStatusPort" && flavor != "" {
+				continue
+			}
+			return "", false
+		}
+		if flavor != "" && flavor != value {
+			return "", false
+		}
+		flavor = value
+	}
+	return flavor, true
 }
 
 // Match compute-version's mapping from release labels to MSI versions.
@@ -136,12 +183,23 @@ func (f *ImageFloors) allows(reinstall, mode string) bool {
 }
 
 func (f *ImageFloors) check(info *debug.BuildInfo, command, incoming string) error {
+	// Removal needs verified ownership but never overwrites a version.
+	if incoming == "" {
+		return nil
+	}
 	v, err := imageVersion(info, command)
 	if err != nil {
 		return err
 	}
-	if incoming != "" && version.IsNewer(v, incoming) {
+	if version.IsNewer(v, incoming) {
 		if command == "savecraftd" {
+			// The original daemon predates profile-bound startup and MSI
+			// removal. Never run its setup or replace its unlabeled tray
+			// from older media. The current release must supersede it.
+			const layout = "github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout="
+			if !strings.Contains(buildSetting(info, "-ldflags"), layout) {
+				return errors.New("newer daemon requires a newer Savecraft installer")
+			}
 			f.Daemon = true
 		} else {
 			f.Tray = true

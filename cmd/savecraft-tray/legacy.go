@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+
+	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
 // Only inspect handle tables for plausible same-flavor supervisors. A
@@ -42,7 +44,7 @@ func legacyBuildConflict(other *debug.BuildInfo, holdsMutex func() (bool, error)
 	if other.Path != self.Path {
 		return false, nil
 	}
-	flavor := legacyTrayApp(other)
+	flavor := svcmgr.TrayFlavor(other)
 	if flavor != "" && flavor != appName {
 		return false, nil
 	}
@@ -56,51 +58,4 @@ func legacyBuildConflict(other *debug.BuildInfo, holdsMutex func() (bool, error)
 func legacyTrayName(target, name string) bool {
 	return strings.EqualFold(name, filepath.Base(target)) || strings.EqualFold(name, installedTrayName) ||
 		strings.EqualFold(name, stagedTrayName)
-}
-
-func legacyTrayApp(info *debug.BuildInfo) string {
-	var flavor string
-	for _, setting := range info.Settings {
-		if setting.Key != "-ldflags" {
-			continue
-		}
-		var ok bool
-		flavor, ok = trayFlavorFlags(flavor, setting.Value)
-		if !ok {
-			return ""
-		}
-	}
-	if flavor == "" {
-		// The original tray used port 9182 without release flags.
-		return "savecraft"
-	}
-	return flavor
-}
-
-func trayFlavorFlags(flavor, flags string) (string, bool) {
-	const production, staging = "savecraft", "savecraft-staging"
-	for arg := range strings.FieldsSeq(flags) {
-		arg = strings.Trim(strings.TrimPrefix(arg, "-X="), "'\"")
-		key, _, ok := strings.Cut(arg, "=")
-		if !ok || (key != "main.appName" && key != "main.defaultStatusPort") {
-			continue
-		}
-		var value string
-		switch arg {
-		case "main.defaultStatusPort=9182", "main.appName=savecraft":
-			value = production
-		case "main.defaultStatusPort=9183", "main.appName=savecraft-staging":
-			value = staging
-		default:
-			if key == "main.defaultStatusPort" && flavor != "" {
-				continue
-			}
-			return "", false
-		}
-		if flavor != "" && flavor != value {
-			return "", false
-		}
-		flavor = value
-	}
-	return flavor, true
 }
