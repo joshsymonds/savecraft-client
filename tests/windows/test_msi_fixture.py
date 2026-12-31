@@ -28,6 +28,16 @@ SHARED_REGISTRATION = (b"SAVECRAFT_AUTH_TOKEN=fixture-secret\nSAVECRAFT_SOURCE_U
 
 
 class FixtureTests(unittest.TestCase):
+    def test_still_registered_is_not_a_successful_removal(self):
+        with patch.object(msi, "ctypes") as api:
+            for result in (0, 5, 259):
+                api.windll.msi.MsiEnumRelatedProductsW.return_value = result
+                if result == 259:
+                    msi.check_unregistered()
+                else:
+                    with self.assertRaises(AssertionError):
+                        msi.check_unregistered()
+
     def test_setup_probes_bind_the_daemon_to_the_disposable_login(self):
         sid = "S-1-5-21-111-222-333-1001"
         profile = hashlib.sha256((sid + "\0savecraft").encode()).hexdigest()
@@ -140,7 +150,7 @@ class FixtureTests(unittest.TestCase):
                         msi, **native, INSTALL_DIR=str(Path(tmp, "local", "Savecraft")),
                         find_msi=lambda: "fixture.msi", registered_source=source,
                         msi_install=install, msi_uninstall=uninstall, installed_processes=processes,
-                        wait_for_live_pair=passed,
+                        wait_for_live_pair=passed, check_unregistered=passed,
                     ),
                 ):
                     if case == "clean":

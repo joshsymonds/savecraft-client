@@ -235,8 +235,12 @@ def visible_code(pid, code, previous="", *, click=False):
             if (!(VisibleNamed $root $expected)) { continue }
             if ($previous -and (VisibleNamed $root $previous)) { continue }
             if (!$click) { exit 0 }
-            $links = @(VisibleNamed $root 'Link Account' | Where-Object {
-                $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button
+            # WebView2 may expose the CSS-transformed uppercase text.
+            $button = [Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [Windows.Automation.ControlType]::Button)
+            $links = @($root.FindAll($descendants, $button) | Where-Object {
+                !$_.Current.IsOffscreen -and $_.Current.Name -ieq 'Link Account'
             })
             if ($links.Count -ne 1) { continue }
             $invoke = $links[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
@@ -508,6 +512,21 @@ def journey(server, env, folder, args):
             assert not log.exists()
             os.link(save, log)
         if args.interrupted:
+            # Verify the registered predecessor and disposable maintenance
+            # payload separately before racing the actual setup process.
+            with tempfile.TemporaryDirectory() as temp:
+                candidate = Path(temp, "savecraft.msi")
+                shutil.copyfile(setup.with_name("savecraft.msi"), candidate)
+                inspection = subprocess.check_output(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", "internal/svcmgr/package.ps1"],
+                    env=dict(os.environ, SAVECRAFT_PACKAGE=str(candidate), SAVECRAFT_FOLDER=str(folder)),
+                    timeout=60,
+                )
+                registration = json.loads(inspection)
+                assert registration["Kind"] == "legacy"
+                assert registration["Product"] == original
+                assert registration["Next"] != registration["Package"]
+                assert (candidate.parent / "update" / registration["Filename"]).is_file()
             stock = installed_hashes()
             interrupt_after_conversion(setup)
             assert check_installed_marker(True) == original
@@ -623,9 +642,6 @@ def journey(server, env, folder, args):
     with unrelated_processes():
         assert env.read_bytes() == replacement
         test_cli_uninstall(shared_env=env)
-        code = ctypes.create_unicode_buffer(39)
-        assert ctypes.windll.msi.MsiEnumRelatedProductsW(
-            "{ABFD37BD-EE90-4422-8423-2ECCD3326A30}", 0, 0, code) == 259
         assert save.read_bytes() == b"synthetic save" and env.read_bytes() == replacement
 
 

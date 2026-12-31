@@ -12,6 +12,7 @@ runs only the single-session checks.
 """
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -354,7 +355,15 @@ def test_cli_uninstall(shared_env=None):
     check_removed()
 
 
+def check_unregistered():
+    code = ctypes.create_unicode_buffer(39)
+    result = ctypes.windll.msi.MsiEnumRelatedProductsW("{ABFD37BD-EE90-4422-8423-2ECCD3326A30}", 0, 0, code)
+    assert result == 259, "MSI removal did not confirm the absence of related products"
+
+
 def check_removed(processes=None):
+    if processes is None:
+        check_unregistered()
     test_uninstall_removes_daemon()
     test_uninstall_removes_tray()
     test_uninstall_removes_daemon_registry_key()
