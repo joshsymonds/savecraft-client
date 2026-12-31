@@ -138,11 +138,24 @@ func Extract(h *Header, body io.Reader, want func(ObjectHeader) bool, fn func(Ob
 // (if set) fires for every TOC entry. want+dataFn (if set) additionally
 // parse data blobs and fire for matching objects.
 type walker struct {
-	h        *Header
-	headerFn func(ObjectHeader) error
-	want     func(ObjectHeader) bool
-	dataFn   func(Object) error
-	ue5      int32 // save-global UE5 package version
+	h          *Header
+	blobReader *reader
+	headerFn   func(ObjectHeader) error
+	want       func(ObjectHeader) bool
+	dataFn     func(Object) error
+	ue5        int32 // save-global UE5 package version
+}
+
+// Each blob has an independent byte limit. Discard buffered leftovers and
+// reset the logical offset before reusing the buffer for the next level.
+func (w *walker) blob(src io.Reader) *reader {
+	if w.blobReader == nil {
+		w.blobReader = newReader(src)
+	} else {
+		w.blobReader.r.Reset(src)
+		w.blobReader.off = 0
+	}
+	return w.blobReader
 }
 
 func (w *walker) extracting() bool { return w.want != nil }
@@ -284,7 +297,7 @@ func (w *walker) streamDataBlob(r *reader, mask *tocMask) error {
 		return fmt.Errorf("implausible data blob size %d", size)
 	}
 	limited := io.LimitReader(r.r, size)
-	if err := w.emitData(newReader(limited), mask); err != nil {
+	if err := w.emitData(w.blob(limited), mask); err != nil {
 		return err
 	}
 	if _, err := io.Copy(io.Discard, limited); err != nil {
@@ -308,7 +321,7 @@ func (w *walker) walkPersistentLevel(r *reader) error {
 	// Bound all TOC reads to the blob, then drain whatever the object
 	// headers didn't consume (a duplicate destroyed-actors list).
 	limited := io.LimitReader(r.r, tocSize)
-	headers, err := w.collectTOC(newReader(limited), w.h.MapName, w.h.SaveVersion)
+	headers, err := w.collectTOC(w.blob(limited), w.h.MapName, w.h.SaveVersion)
 	if err != nil {
 		return fmt.Errorf("TOC: %w", err)
 	}

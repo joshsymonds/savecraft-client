@@ -20,10 +20,11 @@ const maxFStringBytes = 1 << 24 // 16MB
 // property parsing creates a reader per value, and a bufio buffer each time
 // blew the daemon's 1GiB wasm memory cap on megafactory saves.
 type reader struct {
-	r    *bufio.Reader // streaming source; nil for slice readers
-	data []byte        // in-memory source
-	pos  int
-	off  int64
+	r       *bufio.Reader // streaming source; nil for slice readers
+	data    []byte        // in-memory source
+	scratch [8]byte
+	pos     int
+	off     int64
 }
 
 func newReader(r io.Reader) *reader {
@@ -85,8 +86,21 @@ func (r *reader) discard(n int64, what string) error {
 	return nil
 }
 
+// A scalar is consumed before the next read, unlike the object payloads.
+func (r *reader) scalar(n int, what string) ([]byte, error) {
+	if r.r == nil {
+		return r.bytes(n, what)
+	}
+	buf := r.scratch[:n]
+	if _, err := io.ReadFull(r.r, buf); err != nil {
+		return nil, r.errAt(r.off, what, err)
+	}
+	r.off += int64(n)
+	return buf, nil
+}
+
 func (r *reader) int32(what string) (int32, error) {
-	buf, err := r.bytes(4, what)
+	buf, err := r.scalar(4, what)
 	if err != nil {
 		return 0, err
 	}
@@ -94,7 +108,7 @@ func (r *reader) int32(what string) (int32, error) {
 }
 
 func (r *reader) int64(what string) (int64, error) {
-	buf, err := r.bytes(8, what)
+	buf, err := r.scalar(8, what)
 	if err != nil {
 		return 0, err
 	}
@@ -102,7 +116,7 @@ func (r *reader) int64(what string) (int64, error) {
 }
 
 func (r *reader) byte(what string) (byte, error) {
-	buf, err := r.bytes(1, what)
+	buf, err := r.scalar(1, what)
 	if err != nil {
 		return 0, err
 	}
@@ -114,9 +128,9 @@ func (r *reader) byte(what string) (byte, error) {
 // Length 0 is the empty string with no data bytes.
 func (r *reader) fstring(what string) (string, error) {
 	start := r.off
-	length, err := r.int32(what + " length")
+	length, err := r.int32(what)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("string length: %w", err)
 	}
 
 	switch {
@@ -127,6 +141,14 @@ func (r *reader) fstring(what string) (string, error) {
 		if length > maxFStringBytes {
 			return "", r.errAt(start, what,
 				fmt.Errorf("string length %d exceeds %d byte limit", length, maxFStringBytes))
+		}
+		if r.r != nil && int(length) <= r.r.Buffered() {
+			raw, err := r.r.Peek(int(length))
+			if err != nil {
+				return "", r.errAt(r.off, what, err)
+			}
+			text := strings.TrimRight(string(raw), "\x00")
+			return text, r.discard(int64(length), what)
 		}
 		buf, readErr := r.bytes(int(length), what)
 		if readErr != nil {

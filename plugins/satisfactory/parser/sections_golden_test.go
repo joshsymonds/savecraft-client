@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"reflect"
 	"sort"
@@ -158,9 +159,9 @@ func TestGoldenFactorySectionsMegafactory(t *testing.T) {
 	if len(recipes) != 96 {
 		t.Errorf("byRecipe = %d entries, want 96", len(recipes))
 	}
-	if recipes[0]["recipe"] != "Pure Aluminum Ingot" || recipes[0]["machines"] != 257 {
+	if recipes[0]["recipe"] != "Alternate: Pure Aluminum Ingot" || recipes[0]["machines"] != 257 {
 		t.Errorf(
-			"top recipe = %v %v, want Pure Aluminum Ingot x257",
+			"top recipe = %v %v, want Alternate: Pure Aluminum Ingot x257",
 			recipes[0]["recipe"],
 			recipes[0]["machines"],
 		)
@@ -171,7 +172,7 @@ func TestGoldenFactorySectionsMegafactory(t *testing.T) {
 		t.Errorf("circuits = %v, want 81", power["circuits"])
 	}
 	generators, _ := power["generators"].([]map[string]any)
-	if len(generators) == 0 || generators[0]["building"] != "Generator Coal" ||
+	if len(generators) == 0 || generators[0]["building"] != "Coal-Powered Generator" ||
 		generators[0]["count"] != 384 {
 		t.Errorf("top generators = %v, want 384 coal", generators[0])
 	}
@@ -297,6 +298,7 @@ func TestFixtureSectionSizeBudget(t *testing.T) {
 			originals := map[string]map[string]any{
 				"machines":           state.buildMachinesSection(),
 				"storage":            state.buildStorageSection(),
+				"geography":          state.buildGeographySection(),
 				"flow_balance":       state.buildFlowBalanceSection(),
 				"production_summary": state.buildProductionSection(),
 			}
@@ -310,7 +312,12 @@ func TestFixtureSectionSizeBudget(t *testing.T) {
 				if exceptions["satisfactory/"+name] {
 					t.Logf("section-size exception satisfactory/%s: %d bytes", name, len(encoded))
 				} else if len(encoded) > RESULT_UNIT_BYTES {
-					t.Errorf("satisfactory/%s section data = %d bytes, exceeds RESULT_UNIT_BYTES = %d", name, len(encoded), RESULT_UNIT_BYTES)
+					t.Errorf(
+						"satisfactory/%s section data = %d bytes, exceeds RESULT_UNIT_BYTES = %d",
+						name,
+						len(encoded),
+						RESULT_UNIT_BYTES,
+					)
 				}
 			}
 			for name, original := range originals {
@@ -336,11 +343,22 @@ func TestOversizedResultSectionsSplitAndReassemble(t *testing.T) {
 	for i := range items {
 		items[i] = map[string]any{"name": strings.Repeat("item", 8), "count": i}
 	}
+	bases := []map[string]any{
+		{"base": "West", "items": items, "itemsOmitted": 12},
+		{"base": "West", "items": items[1:]},
+		{"base": "East", "items": items[:1]},
+	}
 	cases := map[string]map[string]any{
 		"machines":           {"totalManufacturers": len(items), "manufacturers": items},
 		"production_summary": {"machinesWithoutRecipe": 0, "byRecipe": items},
-		"flow_balance":       {"bases": items},
-		"storage":            {"itemsInStorage": items, "containers": map[string]int{"Container": 1}},
+		"geography":          {"bases": items, "markers": items},
+		"flow_balance":       {"bases": bases},
+		"storage": {
+			"itemsInStorage":   items,
+			"containers":       map[string]int{"Container": 1},
+			"byBase":           bases,
+			"dimensionalDepot": map[string]any{"items": items},
+		},
 	}
 	for section, original := range cases {
 		t.Run(section, func(t *testing.T) {
@@ -383,7 +401,14 @@ func TestManyMapEntriesHaveBoundedFragmentCount(t *testing.T) {
 	if len(sections) >= len(entries) {
 		t.Fatalf("many-key map emitted one fragment per entry: %d fragments", len(sections))
 	}
-	if got := reassembleResultSection(t, sections, "storage"); !reflect.DeepEqual(got, map[string]any{"containers": entries}) {
+	if got := reassembleResultSection(
+		t,
+		sections,
+		"storage",
+	); !reflect.DeepEqual(
+		got,
+		map[string]any{"containers": entries},
+	) {
 		t.Fatal("bounded map fragments did not reassemble exactly")
 	}
 }
@@ -437,12 +462,74 @@ func reassembleResultSection(t *testing.T, sections map[string]any, name string)
 		data := sections[candidate].(map[string]any)["data"].(map[string]any)
 		mergeResultData(t, out, data)
 	}
+	for _, field := range []string{"bases", "byBase"} {
+		if rows, ok := out[field].([]map[string]any); ok {
+			var groups []map[string]any
+			for _, row := range rows {
+				if offset, ok := row["itemOffset"].(int); ok && offset > 0 {
+					if len(groups) == 0 {
+						t.Fatal("missing initial item page")
+					}
+					appendItemPage(t, groups[len(groups)-1], row)
+				} else {
+					groups = append(groups, maps.Clone(row))
+				}
+			}
+			for _, group := range groups {
+				checkItemPages(t, group)
+			}
+			if len(groups) > 0 {
+				out[field] = groups
+			}
+		}
+	}
+	if depot, ok := out["dimensionalDepot"].(map[string]any); ok {
+		checkItemPages(t, depot)
+	}
 	return out
+}
+
+func appendItemPage(t *testing.T, head, page map[string]any) {
+	t.Helper()
+	items, ok := head["items"].([]map[string]any)
+	more, moreOK := page["items"].([]map[string]any)
+	if !ok || !moreOK || len(more) == 0 {
+		t.Fatal("invalid item page")
+	}
+	if page["itemOffset"] != len(items) || page["itemListLength"] != head["itemListLength"] ||
+		page["base"] != head["base"] || page["itemsOmitted"] != head["itemsOmitted"] {
+		t.Fatal("discontinuous item list or changed group metadata")
+	}
+	head["items"] = append(items, more...)
+}
+
+func checkItemPages(t *testing.T, group map[string]any) {
+	t.Helper()
+	if length, ok := group["itemListLength"].(int); ok {
+		items, valid := group["items"].([]map[string]any)
+		if !valid || group["itemOffset"] != 0 || len(items) != length {
+			t.Fatal("incomplete item list")
+		}
+		delete(group, "itemOffset")
+		delete(group, "itemListLength")
+	}
 }
 
 func mergeResultData(t *testing.T, dst, src map[string]any) {
 	t.Helper()
 	for key, value := range src {
+		if key == "dimensionalDepot" {
+			page, valid := value.(map[string]any)
+			if !valid {
+				t.Fatal("expected depot object")
+			}
+			if head, ok := dst[key].(map[string]any); ok {
+				appendItemPage(t, head, page)
+			} else {
+				dst[key] = maps.Clone(page)
+			}
+			continue
+		}
 		if existing, ok := dst[key]; ok {
 			aValue, bValue := reflect.ValueOf(existing), reflect.ValueOf(value)
 			if aValue.Kind() == reflect.Map && bValue.Kind() == reflect.Map && aValue.Type() == bValue.Type() {

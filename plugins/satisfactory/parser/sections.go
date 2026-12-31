@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -166,6 +167,17 @@ func isMachineInventory(o sav.ObjectHeader) bool {
 }
 
 func (s *saveState) collect(o sav.Object) error {
+	// Belt identity, tier and position are all in the actor header.
+	if o.IsActor && isBelt(o.ClassPath) {
+		class := o.ClassPath[strings.LastIndex(o.ClassPath, ".")+1:]
+		s.belts = append(s.belts, beltRecord{
+			instance:   o.InstanceName,
+			class:      class,
+			position:   o.Translation,
+			throughput: beltThroughput[class],
+		})
+		return nil
+	}
 	od, err := sav.ParseObjectData(o)
 	if err != nil {
 		// One undecodable object must not kill the whole parse; sections
@@ -213,14 +225,6 @@ func (s *saveState) collect(o sav.Object) error {
 		s.resourceNodePos[o.InstanceName] = o.Translation
 	case isMachineInventory(o.ObjectHeader):
 		s.machineInventories[o.InstanceName] = od
-	case isBelt(o.ClassPath):
-		class := o.ClassPath[strings.LastIndex(o.ClassPath, ".")+1:]
-		s.belts = append(s.belts, beltRecord{
-			instance:   o.InstanceName,
-			class:      class,
-			position:   o.Translation,
-			throughput: beltThroughput[class],
-		})
 	case factoryKind(o.ClassPath) != "":
 		s.collectFactory(factoryKind(o.ClassPath), o, od)
 	case logisticsKind(o.ObjectHeader) != "":
@@ -588,10 +592,6 @@ func (s *saveState) buildResult() map[string]any {
 			"description": "Resource extraction: count of occupied resource nodes and extractors by type. Node resource types and purities require static map reference data (not yet included)",
 			"data":        s.buildResourceNodesSection(),
 		},
-		"geography": map[string]any{
-			"description": "Spatial layout: bases (clusters of machines grouped by physical proximity, NOT belt connectivity — see production_lines for connected groups), each named by the nearest player map marker (or a compass sector) with a machine count, per-kind breakdown, and world-coordinate bounds; the player's map markers (name + position); visited biome areas; and resource-node usage (total nodes, and the extractors occupying nodes with the resource each yields — node purity is not in the save). Use to answer 'where is my X' and 'what does my map look like'",
-			"data":        s.buildGeographySection(),
-		},
 		"power": map[string]any{
 			"description": "Power grid: circuit count, generators by type and fuel with producing counts, battery storage charge — use to assess generation mix; MW capacity requires reference data, so counts are what the save provides",
 			"data":        s.buildPowerSection(),
@@ -602,10 +602,36 @@ func (s *saveState) buildResult() map[string]any {
 	// along its natural top-level groups (machine/recipe groups, geography
 	// bases, and storage/depot item groups). Each partial map retains its field
 	// name, and the section suffix identifies that group and its ordinal.
-	emitBoundedSection(sections, "machines", "Built production machines aggregated by building + recipe + clock speed, with producing counts, somersloop-amplified counts, measured productivity (rolling in-game window), and a status breakdown per group; extractors by type — use to assess factory layout and find idle machines. Status is derived from measured productivity, not the instantaneous producing flag (which reads false in saves taken while stopped). status keys: balanced (producing at capacity), input_limited (below capacity, constrained by a thin input — see the per-machine limitingInput in production_lines), output_limited (below capacity, output backing up), blocked_downstream (output fully backed up), starved_upstream (an ingredient ran out), unconfigured (no recipe set), idle (not producing, cause undetermined — the save has no power-outage flag, so a power cause is NOT asserted). A group with no status key is fully balanced.", s.buildMachinesSection())
-	emitBoundedSection(sections, "production_summary", "Machines aggregated per recipe with effective capacity (clock x somersloop boost, in 100%-clock machine equivalents), somersloop counts, measured productivity, and a status breakdown (see the machines section for status keys; idle means cause-undetermined, not a power claim). Do not invent per-minute item rates; effectiveCapacity x recipe base rate from the production_planner reference module gives max output. For a per-base supply/demand/buffer view with computed per-minute rates, use flow_balance instead", s.buildProductionSection())
-	emitBoundedSection(sections, "flow_balance", "Per-base item flow model — for each base (the same proximity clusters as geography), every item's computed production/min (rated AND measured throughput), consumption/min, net balance, in-base storage buffer, and the producing/consuming recipes with their rates. This is the section for 'why is my factory short on X' and 'where does the deficit land': net < 0 means in-base demand exceeds supply; consumers surfaces hidden draws (e.g. an alt recipe quietly eating wire). rawSupplied means an in-base extractor mines the item, so a negative net is fed by mining, not a shortfall. Rates come from recipe durations: somersloop boost amplifies output only, consumption is clock-only. Cross-base belts are not modeled, so a surplus in another base is not netted here. Items are ordered most-imbalanced first", s.buildFlowBalanceSection())
-	emitBoundedSection(sections, "storage", "Stored materials: per-item totals across all storage containers, container counts, and the dimensional depot's uploaded items — use to find available materials beyond the player's pockets", s.buildStorageSection())
+	emitBoundedSection(
+		sections,
+		"geography",
+		"Spatial layout: bases (clusters of machines grouped by physical proximity, NOT belt connectivity — see production_lines for connected groups), each named by the nearest player map marker (or a compass sector) with a machine count, per-kind breakdown, and world-coordinate bounds; the player's map markers (name + position); visited biome areas; and resource-node usage (total nodes, and the extractors occupying nodes with the resource each yields — node purity is not in the save). Use to answer 'where is my X' and 'what does my map look like'",
+		s.buildGeographySection(),
+	)
+	emitBoundedSection(
+		sections,
+		"machines",
+		"Built production machines aggregated by building + recipe + clock speed, with producing counts, somersloop-amplified counts, measured productivity (rolling in-game window), and a status breakdown per group; extractors by type — use to assess factory layout and find idle machines. Status is derived from measured productivity, not the instantaneous producing flag (which reads false in saves taken while stopped). status keys: balanced (producing at capacity), input_limited (below capacity, constrained by a thin input — see the per-machine limitingInput in production_lines), output_limited (below capacity, output backing up), blocked_downstream (output fully backed up), starved_upstream (an ingredient ran out), unconfigured (no recipe set), idle (not producing, cause undetermined — the save has no power-outage flag, so a power cause is NOT asserted). A group with no status key is fully balanced.",
+		s.buildMachinesSection(),
+	)
+	emitBoundedSection(
+		sections,
+		"production_summary",
+		"Machines aggregated per recipe with effective capacity (clock x somersloop boost, in 100%-clock machine equivalents), somersloop counts, measured productivity, and a status breakdown (see the machines section for status keys; idle means cause-undetermined, not a power claim). Do not invent per-minute item rates; effectiveCapacity x recipe base rate from the production_planner reference module gives max output. For a per-base supply/demand/buffer view with computed per-minute rates, use flow_balance instead",
+		s.buildProductionSection(),
+	)
+	emitBoundedSection(
+		sections,
+		"flow_balance",
+		"Per-base item flow model — for each base (the same proximity clusters as geography), every item's computed production/min (rated AND measured throughput), consumption/min, net balance, in-base storage buffer, and the producing/consuming recipes with their rates. This is the section for 'why is my factory short on X' and 'where does the deficit land': net < 0 means in-base demand exceeds supply; consumers surfaces hidden draws (e.g. an alt recipe quietly eating wire). rawSupplied means an in-base extractor mines the item, so a negative net is fed by mining, not a shortfall. Rates come from recipe durations: somersloop boost amplifies output only, consumption is clock-only. Cross-base belts are not modeled, so a surplus in another base is not netted here. Items are ordered most-imbalanced first",
+		s.buildFlowBalanceSection(),
+	)
+	emitBoundedSection(
+		sections,
+		"storage",
+		"Stored materials: per-item totals across all storage containers, container counts, and the dimensional depot's uploaded items — use to find available materials beyond the player's pockets",
+		s.buildStorageSection(),
+	)
 	return map[string]any{
 		"type": "result",
 		"identity": map[string]any{
@@ -643,7 +669,7 @@ func splitSectionData(section string, data map[string]any) []map[string]any {
 
 	var fragments []map[string]any
 	for _, key := range keys {
-		parts := splitSectionField(section, key, data[key])
+		parts := splitSectionField(section, key, data[key], maxSectionFragments-len(fragments))
 		for _, part := range parts {
 			if len(fragments) < maxSectionFragments {
 				fragments = append(fragments, part)
@@ -655,7 +681,7 @@ func splitSectionData(section string, data map[string]any) []map[string]any {
 	return fragments
 }
 
-func splitSectionField(section, key string, value any) []map[string]any {
+func splitSectionField(section, key string, value any, remaining int) []map[string]any {
 	whole := map[string]any{key: value}
 	encoded, marshalErr := json.Marshal(whole)
 	if marshalErr == nil && len(encoded) <= RESULT_UNIT_BYTES {
@@ -665,8 +691,13 @@ func splitSectionField(section, key string, value any) []map[string]any {
 	rv := reflect.ValueOf(value)
 	switch rv.Kind() {
 	case reflect.Slice:
-		return splitSectionSlice(section, key, rv)
+		return splitSectionSlice(section, key, rv, remaining)
 	case reflect.Map:
+		if key == "dimensionalDepot" {
+			if pages := splitItemGroup(section, key, value, remaining); pages != nil {
+				return pages
+			}
+		}
 		return splitSectionMap(section, key, rv)
 	default:
 		if marshalErr == nil {
@@ -676,49 +707,102 @@ func splitSectionField(section, key string, value any) []map[string]any {
 	}
 }
 
-func splitSectionSlice(section, key string, value reflect.Value) []map[string]any {
+// Find the largest fitting prefix, starting with a single element. The caller
+// handles an indivisible element that is too large.
+func sectionEnd(start, length int, fits func(int) bool) int {
+	if !fits(start + 1) {
+		return start
+	}
+	low, high := start+1, start+2
+	for high <= length && fits(high) {
+		low = high
+		high = start + 2*(high-start)
+	}
+	if high > length {
+		high = length + 1
+	}
+	for low+1 < high {
+		mid := low + (high-low)/2
+		if fits(mid) {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	// low is the last encoded boundary that fit.
+	return low
+}
+
+// A single base or depot can itself exceed a section. Keep its identity and
+// omission count on every page. Offsets refer to the emitted list, so two
+// consecutive bases with the same display name remain distinguishable.
+func splitItemGroup(section, key string, raw any, remaining int) []map[string]any {
+	group, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	items, ok := group["items"].([]map[string]any)
+	if !ok || len(items) < 2 || remaining < 2 {
+		return nil
+	}
+	var parts []map[string]any
+	for start := 0; start < len(items); {
+		if len(parts) >= remaining {
+			return nil // Preserve the whole group under the fragment cap.
+		}
+		page := maps.Clone(group)
+		page["itemOffset"], page["itemListLength"] = start, len(items)
+		part := map[string]any{key: page}
+		if key != "dimensionalDepot" {
+			part[key] = []map[string]any{page}
+		}
+		end := sectionEnd(start, len(items), func(end int) bool {
+			page["items"] = items[start:end]
+			encoded, err := json.Marshal(part)
+			return err == nil && len(encoded) <= RESULT_UNIT_BYTES
+		})
+		if end == start {
+			end++
+			page["items"] = items[start:end]
+			if encoded, err := json.Marshal(part); err == nil {
+				logOversizedAtomic(section, len(encoded))
+			}
+		}
+		page["items"] = items[start:end:end]
+		parts = append(parts, part)
+		start = end
+	}
+	return parts
+}
+
+func splitSectionSlice(section, key string, value reflect.Value, remaining int) []map[string]any {
 	var fragments []map[string]any
-	start := 0
-	for start < value.Len() {
-		if len(fragments) == maxSectionFragments-1 {
+	for start := 0; start < value.Len(); {
+		if len(fragments) >= remaining-1 {
 			fragments = append(fragments, map[string]any{key: value.Slice(start, value.Len()).Interface()})
 			break
 		}
-
-		fits := func(end int) bool {
+		end := sectionEnd(start, value.Len(), func(end int) bool {
 			encoded, err := json.Marshal(map[string]any{key: value.Slice(start, end).Interface()})
 			return err == nil && len(encoded) <= RESULT_UNIT_BYTES
-		}
-		if !fits(start + 1) {
-			atomic := map[string]any{key: value.Slice(start, start+1).Interface()}
-			if encoded, err := json.Marshal(atomic); err == nil {
+		})
+		if end == start {
+			if key == "bases" || key == "byBase" {
+				if pages := splitItemGroup(
+					section,
+					key,
+					value.Index(start).Interface(),
+					remaining-len(fragments),
+				); pages != nil {
+					fragments = append(fragments, pages...)
+					start++
+					continue
+				}
+			}
+			end++
+			if encoded, err := json.Marshal(map[string]any{key: value.Slice(start, end).Interface()}); err == nil {
 				logOversizedAtomic(section, len(encoded))
 			}
-			fragments = append(fragments, atomic)
-			start++
-			continue
-		}
-
-		low, high := start+1, start+2
-		for high <= value.Len() && fits(high) {
-			low = high
-			high = start + 2*(high-start)
-		}
-		if high > value.Len() {
-			high = value.Len() + 1
-		}
-		for low+1 < high {
-			mid := low + (high-low)/2
-			if fits(mid) {
-				low = mid
-			} else {
-				high = mid
-			}
-		}
-		end := low
-		// Verify the selected boundary exactly before emitting it.
-		if !fits(end) {
-			end = start + 1
 		}
 		fragments = append(fragments, map[string]any{key: value.Slice(start, end).Interface()})
 		start = end
@@ -785,5 +869,11 @@ func mergeSectionFragment(dst, src map[string]any) {
 }
 
 func logOversizedAtomic(section string, bytes int) {
-	fmt.Fprintf(stderr(), "satisfactory: section %s atomic element is %d bytes (limit %d)\n", section, bytes, RESULT_UNIT_BYTES)
+	fmt.Fprintf(
+		stderr(),
+		"satisfactory: section %s atomic element is %d bytes (limit %d)\n",
+		section,
+		bytes,
+		RESULT_UNIT_BYTES,
+	)
 }

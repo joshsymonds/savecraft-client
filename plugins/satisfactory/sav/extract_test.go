@@ -122,3 +122,40 @@ func TestWalkObjectsStillSkipsData(t *testing.T) {
 		t.Fatalf("got %d objects, want 3", len(got))
 	}
 }
+
+// Reading a short blob can leave its tail in the reader. Reusing the buffer
+// must not join two levels or change retained fields from the first one.
+func TestBlobReaderResetsAtLevelBoundary(t *testing.T) {
+	var w walker
+	var first, second bytes.Buffer
+	writeFString(&first, "West", false)
+	first.WriteString("bodyunused")
+	writeFString(&second, "東", true)
+	writeFString(&second, strings.Repeat("z", 65536), false)
+
+	r := w.blob(&first)
+	name, err := r.fstring("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := r.bytes(4, "value")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = w.blob(&second)
+	if r.off != 0 {
+		t.Fatal("new level retained previous offset")
+	}
+	if next, err := r.fstring("second"); err != nil || next != "東" {
+		t.Fatalf("second name = %q, err = %v", next, err)
+	}
+	if long, err := r.fstring("long"); err != nil || long != strings.Repeat("z", 65536) {
+		t.Fatalf("long name length = %d, err = %v", len(long), err)
+	}
+	if name != "West" || string(body) != "body" {
+		t.Fatal("reusing the buffer changed a retained name or payload")
+	}
+	if _, err := r.int64("missing"); err == nil {
+		t.Fatal("expected end of blob")
+	}
+}
