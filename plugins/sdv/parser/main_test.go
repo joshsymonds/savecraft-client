@@ -318,13 +318,78 @@ func TestSocialSectionPerfectionSave(t *testing.T) {
 		t.Errorf("relationships count = %d, want >= 30", len(relationships))
 	}
 
-	// All should have Points >= 2000 (perfection requirement is 8+ hearts with everyone)
+	byName := map[string]map[string]any{}
 	for _, r := range relationships {
-		pts := r["friendshipPoints"].(int)
-		if pts < 2000 {
+		byName[r["name"].(string)] = r
+		if pts := r["friendshipPoints"].(int); pts < 2000 {
 			t.Errorf("%s friendshipPoints = %d, want >= 2000 for perfection", r["name"], pts)
 		}
 	}
+	for _, tc := range []struct {
+		name           string
+		points, hearts int
+	}{
+		{"Robin", 2749, 10},
+		{"Abigail", 2020, 8},
+	} {
+		r := byName[tc.name]
+		if r["status"] != "Friendly" || r["friendshipPoints"] != tc.points ||
+			r["heartLevel"] != tc.hearts || r["maxHearts"] != tc.hearts {
+			t.Errorf("%s = %v, want Friendly with %d points and %d/%d hearts", tc.name, r, tc.points, tc.hearts, tc.hearts)
+		}
+	}
+}
+
+func TestRelationshipHeartCaps(t *testing.T) {
+	for _, tc := range []struct {
+		name, status             string
+		points, level, maxHearts int
+	}{
+		{"Robin", "Friendly", 3000, 10, 10},
+		{"Abigail", "", 2500, 8, 8},
+		{"Abigail", "Dating", 2250, 9, 10},
+		{"Abigail", "Engaged", 2750, 10, 10},
+		{"Abigail", "Married", 3750, 14, 14},
+		{"Krobus", "Roommate", 3500, 10, 10},
+	} {
+		save := &SaveGame{Player: Player{FriendshipData: []FriendshipItem{
+			{Key: tc.name, Friendship: Friendship{Points: tc.points, Status: tc.status}},
+		}}}
+		r := buildSocialSection(save)["relationships"].([]map[string]any)[0]
+		status := tc.status
+		if status == "" {
+			status = "Friendly"
+		}
+		if r["status"] != status || r["heartLevel"] != tc.level || r["maxHearts"] != tc.maxHearts {
+			t.Errorf("%s = %v, want %s at %d/%d", tc.name, r, status, tc.level, tc.maxHearts)
+		}
+	}
+}
+
+func TestGreatFriendsThresholds(t *testing.T) {
+	save := &SaveGame{Player: Player{FriendshipData: []FriendshipItem{
+		{Key: "Robin", Friendship: Friendship{Points: 2499}},
+		{Key: "Lewis", Friendship: Friendship{Points: 2500}},
+		{Key: "Emily", Friendship: Friendship{Points: 1999}},
+		{Key: "Abigail", Friendship: Friendship{Points: 2000, Status: "Married"}},
+		{Key: "Bouncer", Friendship: Friendship{Points: 2500}},
+	}}}
+	sections := buildSections(save)
+	summary := sections["player_summary"].(map[string]any)["data"].(map[string]any)
+	social := summary["social"].(map[string]any)
+	if social["maxedFriends"] != 2 || social["totalFriends"] != 4 {
+		t.Errorf("summary social = %v, want 2/4 friends", social)
+	}
+	perf := sections["perfection"].(map[string]any)["data"].(map[string]any)
+	for _, category := range perf["categories"].([]map[string]any) {
+		if category["name"] == "Great Friends" {
+			if category["current"] != 2 || category["target"] != 4 || category["earned"] != 5.5 {
+				t.Errorf("Great Friends = %v, want 2/4 for 5.5 points", category)
+			}
+			return
+		}
+	}
+	t.Fatal("missing Great Friends category")
 }
 
 func TestProfessionName(t *testing.T) {
@@ -997,6 +1062,10 @@ func TestPerfectionSectionPerfection(t *testing.T) {
 	catMap := map[string]map[string]any{}
 	for _, cat := range categories {
 		catMap[cat["name"].(string)] = cat
+	}
+
+	if friends := catMap["Great Friends"]; friends["current"] != friends["target"] || friends["earned"] != 11.0 {
+		t.Errorf("Great Friends = %v, want full credit", friends)
 	}
 
 	// Obelisks: 4/4

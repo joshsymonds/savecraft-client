@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -60,21 +62,51 @@ func buildIdentity(gs *GameState) (saveName, displayName string) {
 	return saveName, displayName
 }
 
-func buildOutputSections(gs *GameState) map[string]any {
-	sections := map[string]any{}
+// buildDeckSections emits each list and its summary pointer together. A name
+// is only a fallback for old decks with no ID, never an alias for an ID.
+func buildDeckSections(active *ActiveDecksSection, sections map[string]any) []map[string]any {
+	if active == nil {
+		return nil
+	}
 
-	// Per-deck sections with full card lists.
-	if gs.ActiveDecks != nil {
-		for _, deck := range gs.ActiveDecks.Decks {
-			if deck.Name == "" {
+	byKey := make(map[string]Deck, len(active.Decks))
+	for _, deck := range active.Decks {
+		if deck.Name == "" {
+			continue
+		}
+		key := "deck:" + deck.Name
+		if deck.ID != "" {
+			key = "deck:id:" + deck.ID
+		}
+		if existing, ok := byKey[key]; ok {
+			// A legacy name like "id:abc" can collide with an actual ID.
+			fmt.Fprintf(os.Stderr, "warning: ambiguous deck section %q, retaining stable ID\n", key)
+			if existing.ID != "" {
 				continue
 			}
-			sections["deck:"+deck.Name] = map[string]any{
-				"description": fmt.Sprintf("Deck list for %s (%s) — main deck, sideboard, and command zone cards", deck.Name, deck.Format),
-				"data":        deck,
-			}
 		}
+		byKey[key] = deck
 	}
+
+	index := make([]map[string]any, 0, len(byKey))
+	for _, key := range slices.Sorted(maps.Keys(byKey)) {
+		deck := byKey[key]
+		sections[key] = map[string]any{
+			"description": fmt.Sprintf("Deck list for %s (%s) — main deck, sideboard, and command zone cards", deck.Name, deck.Format),
+			"data":        deck,
+		}
+		index = append(index, map[string]any{
+			"name":    deck.Name,
+			"format":  deck.Format,
+			"section": key,
+		})
+	}
+	return index
+}
+
+func buildOutputSections(gs *GameState) map[string]any {
+	sections := map[string]any{}
+	deckIndex := buildDeckSections(gs.ActiveDecks, sections)
 
 	// Per-match sections with full match metadata (opponent cards seen, rank, game results).
 	if gs.Matches != nil {
@@ -130,7 +162,7 @@ func buildOutputSections(gs *GameState) map[string]any {
 	// after game sections so its pointers describe the names actually emitted.
 	sections["player_summary"] = map[string]any{
 		"description": "Player overview: rank, currencies (gold/gems/wildcards/boosters), deck names, match results, and game log index — start here to understand the player's current state. Note: Magic Arena does not log the player's card collection to Player.log, so owned-card queries cannot be answered from save data. The matches/games indexes only cover matches recorded in the current Player.log — MTGA truncates this log on client restart, so older matches roll off and disappear from these indexes. For cumulative match history (summary stats and trends across all recorded matches, not turn-by-turn logs for rolled-off matches), use the magic match_stats reference module.",
-		"data":        buildPlayerSummaryForSections(gs, sections),
+		"data":        buildPlayerSummaryForSections(gs, sections, deckIndex),
 	}
 
 	return sections
@@ -234,16 +266,10 @@ func serializedSize(value any) int {
 }
 
 func buildPlayerSummary(gs *GameState) map[string]any {
-	return buildPlayerSummaryForSections(gs, buildOutputSectionsWithoutSummary(gs))
+	return buildOutputSections(gs)["player_summary"].(map[string]any)["data"].(map[string]any)
 }
 
-func buildOutputSectionsWithoutSummary(gs *GameState) map[string]any {
-	sections := buildOutputSections(gs)
-	delete(sections, "player_summary")
-	return sections
-}
-
-func buildPlayerSummaryForSections(gs *GameState, sections map[string]any) map[string]any {
+func buildPlayerSummaryForSections(gs *GameState, sections map[string]any, deckIndex []map[string]any) map[string]any {
 	summary := map[string]any{}
 
 	if gs.DisplayName != "" {
@@ -258,20 +284,8 @@ func buildPlayerSummaryForSections(gs *GameState, sections map[string]any) map[s
 		summary["currencies"] = gs.Currencies
 	}
 
-	// Deck index: names, formats, and section pointers (no card lists).
-	if gs.ActiveDecks != nil {
-		deckList := make([]map[string]any, 0, len(gs.ActiveDecks.Decks))
-		for _, deck := range gs.ActiveDecks.Decks {
-			if deck.Name == "" {
-				continue
-			}
-			deckList = append(deckList, map[string]any{
-				"name":    deck.Name,
-				"format":  deck.Format,
-				"section": "deck:" + deck.Name,
-			})
-		}
-		summary["decks"] = deckList
+	if deckIndex != nil {
+		summary["decks"] = deckIndex
 	}
 
 	// Match index: matchId, eventId, opponent, result, and section pointer (no opponent cards).

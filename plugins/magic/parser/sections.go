@@ -86,11 +86,12 @@ func processStartHook(gs *GameState, raw json.RawMessage) {
 
 	// Join Decks + deck summaries to produce complete Deck objects.
 	// Skip precon decks with unlocalized names (MTGA internal localization keys).
-	if len(hook.Decks) > 0 {
+	// An explicit empty snapshot removes all decks. An omitted snapshot leaves them alone.
+	if hook.Decks != nil {
 		section := &ActiveDecksSection{}
 		for deckID, deckData := range hook.Decks {
 			summary := summaryByID[deckID]
-			if strings.HasPrefix(summary.Name, "?=?Loc/") {
+			if summary.Name == "" || strings.HasPrefix(summary.Name, "?=?Loc/") {
 				continue
 			}
 			deck := Deck{
