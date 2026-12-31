@@ -30,10 +30,43 @@ func NewCache(dir string) *Cache {
 const generationFile = "parser.cache"
 
 type generation struct {
-	Version   string `json:"version"`
-	SHA256    string `json:"sha256"`
-	Signature []byte `json:"signature"`
+	Version   string         `json:"version"`
+	SHA256    string         `json:"sha256"`
+	Signature []byte         `json:"signature"`
+	Contract  *inputContract `json:"contract,omitempty"`
 	wasm      []byte
+}
+
+// Only save the input selection contract. Never take a URL or discovery
+// path from the disk cache.
+type inputContract struct {
+	Unit        string   `json:"unit,omitempty"`
+	Members     []string `json:"members,omitempty"`
+	ExcludeDirs []string `json:"exclude_dirs,omitempty"` //nolint:tagliatelle // Existing cache headers use exclude_dirs.
+}
+
+// version reads only metadata for idle checks, even for a large WASM payload.
+func (c *Cache) version(gameID string) (string, error) {
+	dir := filepath.Join(c.dir, gameID)
+	file, err := os.Open(filepath.Clean(filepath.Join(dir, generationFile)))
+	if os.IsNotExist(err) {
+		data, readErr := os.ReadFile(filepath.Clean(filepath.Join(dir, "version.txt")))
+		if readErr != nil {
+			return "", fmt.Errorf("read cached version: %w", readErr)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("open cached generation: %w", err)
+	}
+	defer file.Close()
+	var header struct {
+		Version string `json:"version"`
+	}
+	if decodeErr := json.NewDecoder(file).Decode(&header); decodeErr != nil {
+		return "", fmt.Errorf("read cache header: %w", decodeErr)
+	}
+	return header.Version, nil
 }
 
 func (c *Cache) read(gameID string) (generation, error) {
@@ -77,13 +110,18 @@ func readFlatCache(dir string) (generation, error) {
 	if hashErr != nil {
 		hash = nil
 	}
-	return generation{strings.TrimSpace(string(version)), strings.TrimSpace(string(hash)), sig, wasm}, nil
+	return generation{
+		Version:   strings.TrimSpace(string(version)),
+		SHA256:    strings.TrimSpace(string(hash)),
+		Signature: sig,
+		wasm:      wasm,
+	}, nil
 }
 
 // HasVersion returns true if the cached plugin matches the given version.
 func (c *Cache) HasVersion(gameID, version string) bool {
-	cached, err := c.read(gameID)
-	return err == nil && cached.Version == version
+	cached, err := c.version(gameID)
+	return err == nil && cached == version
 }
 
 // Read returns the cached wasm, sig, and version for a game.
@@ -102,13 +140,25 @@ func (c *Cache) SHA256(gameID string) string {
 }
 
 type stagedGeneration struct {
-	path   string
-	target string
+	path       string
+	target     string
+	createdDir bool
 }
 
 func (s stagedGeneration) discard() {
+	if s.createdDir {
+		// Only remove our own directory if still empty after a failed first install.
+		defer removeEmptyCacheDir(filepath.Dir(s.target))
+	}
 	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 		slog.Default().Warn("failed to remove staged plugin", slog.Any("error", err))
+	}
+}
+
+func removeEmptyCacheDir(dir string) {
+	// A promoted generation or unrelated files can keep the directory nonempty.
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) && !os.IsExist(err) {
+		slog.Default().Warn("failed to remove plugin cache directory", slog.Any("error", err))
 	}
 }
 
@@ -121,14 +171,22 @@ func (s stagedGeneration) promote() error {
 
 func (c *Cache) stage(gameID string, cached generation) (stagedGeneration, error) {
 	dir := filepath.Join(c.dir, gameID)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o750); err != nil {
 		return stagedGeneration{}, fmt.Errorf("create cache dir: %w", err)
 	}
+	err := os.Mkdir(dir, 0o750)
+	if err != nil && !os.IsExist(err) {
+		return stagedGeneration{}, fmt.Errorf("create cache dir: %w", err)
+	}
+	stage := stagedGeneration{target: filepath.Join(dir, generationFile), createdDir: err == nil}
 	file, err := os.CreateTemp(dir, ".parser-*")
 	if err != nil {
+		if stage.createdDir {
+			removeEmptyCacheDir(dir)
+		}
 		return stagedGeneration{}, fmt.Errorf("stage plugin: %w", err)
 	}
-	stage := stagedGeneration{file.Name(), filepath.Join(dir, generationFile)}
+	stage.path = file.Name()
 	if err = json.NewEncoder(file).Encode(cached); err == nil {
 		_, err = file.Write(cached.wasm)
 	}
@@ -148,7 +206,7 @@ func (c *Cache) stage(gameID string, cached generation) (stagedGeneration, error
 // Write stores a complete generation atomically.
 func (c *Cache) Write(gameID, version string, wasm, sig []byte) error {
 	hash := fmt.Sprintf("%x", sha256.Sum256(wasm))
-	stage, err := c.stage(gameID, generation{version, hash, sig, wasm})
+	stage, err := c.stage(gameID, generation{Version: version, SHA256: hash, Signature: sig, wasm: wasm})
 	if err != nil {
 		return err
 	}
@@ -161,9 +219,21 @@ func (c *Cache) Evict(gameID string) error {
 	if err := validateGameID(gameID); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(c.dir, gameID)); err != nil {
-		return fmt.Errorf("evict cached plugin %s: %w", gameID, err)
+	dir := filepath.Join(c.dir, gameID)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
 	}
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("invalid cache directory for %s", gameID)
+	}
+	for _, name := range []string{generationFile, "parser.wasm", "parser.wasm.sig", "version.txt", "sha256.txt"} {
+		if removeErr := os.Remove(filepath.Join(dir, name)); removeErr != nil && !os.IsNotExist(removeErr) {
+			return fmt.Errorf("evict cached plugin %s: %w", gameID, removeErr)
+		}
+	}
+	// The directory may contain unrelated files. Never remove it recursively.
+	removeEmptyCacheDir(dir)
 	return nil
 }
 
@@ -183,7 +253,13 @@ func (c *Cache) UpdateVersion(gameID, version, sha256Hash string) error {
 	if fmt.Sprintf("%x", sha256.Sum256(cached.wasm)) != sha256Hash {
 		return fmt.Errorf("cached plugin hash mismatch")
 	}
-	return c.Write(gameID, version, cached.wasm, cached.Signature)
+	cached.Version, cached.SHA256 = version, sha256Hash
+	stage, err := c.stage(gameID, cached)
+	if err != nil {
+		return err
+	}
+	defer stage.discard()
+	return stage.promote()
 }
 
 // DefaultCacheDir returns the platform-appropriate cache directory for plugins.
@@ -227,7 +303,7 @@ func windowsCacheDir(appName string) string {
 }
 
 func linuxCacheDir(appName string) string {
-	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+	if xdg := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(xdg) {
 		return filepath.Join(xdg, appName, "plugins")
 	}
 	home, err := os.UserHomeDir()
@@ -237,4 +313,74 @@ func linuxCacheDir(appName string) string {
 	return filepath.Join(
 		home, ".local", "share", appName, "plugins",
 	)
+}
+
+// CheckCacheContents prevents granting service writes to an unrelated tree.
+// Accept a new cache or the layout written by Cache.Write and the updater.
+func CheckCacheContents(dir string) error {
+	return CheckServiceCache(dir, "")
+}
+
+// CheckServiceCache also recognizes an empty game directory left before
+// stage creation in the application's own default plugin directory. On
+// arbitrary overrides an empty subdirectory is not evidence of ownership.
+func CheckServiceCache(dir, defaultDir string) error {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect plugin cache: %w", err)
+	}
+	for _, entry := range entries {
+		child := filepath.Join(dir, entry.Name())
+		if !entry.IsDir() || !isCacheDirectory(child, entry.Name() == "updates", dir == defaultDir) {
+			return fmt.Errorf("SAVECRAFT_CACHE_DIR must be dedicated to plugins: %s", dir)
+		}
+	}
+	return nil
+}
+
+// A migration may leave a flat parser alongside a published generation.
+// Validate the whole directory before granting service writes. Signature
+// and digest verification still happen on load.
+func isCacheDirectory(dir string, updates, allowEmpty bool) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	var found, stage, metadata bool
+	for _, entry := range entries {
+		info, statErr := entry.Info()
+		if statErr != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		if updates {
+			switch entry.Name() {
+			case "daemon-update.tmp", "daemon-update.tmp.sig", "tray-release.json", "tray-release.json.tmp":
+				continue
+			default:
+				return false
+			}
+		}
+		switch entry.Name() {
+		case generationFile, "parser.wasm":
+			found = true
+		case "parser.wasm.sig", "sha256.txt", "version.txt":
+			metadata = true
+		default:
+			if !isParserStage(entry.Name()) {
+				return false
+			}
+			stage = true
+		}
+	}
+	return updates || found || (!metadata && (stage || allowEmpty))
+}
+
+// os.CreateTemp uses a decimal suffix. A failed first load may leave
+// only the stage, with no published generation.
+func isParserStage(name string) bool {
+	suffix, ok := strings.CutPrefix(name, ".parser-")
+	return ok && suffix != "" && strings.Trim(suffix, "0123456789") == ""
 }

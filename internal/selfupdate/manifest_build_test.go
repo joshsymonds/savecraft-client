@@ -13,6 +13,7 @@ bbb2  savecraft-daemon-windows-amd64.exe
 ccc3  savecraft-tray-windows-amd64.exe
 ddd4  savecraft-daemon-windows-amd64.exe.sig
 eee5  savecraft.msi
+abc1  savecraft-setup.exe
 fff6  checksums-sha256.txt
 `
 

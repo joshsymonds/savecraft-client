@@ -2,33 +2,57 @@
 
 package main
 
-import "log/slog"
+import (
+	"log/slog"
+	"time"
 
-// dialogFunc is the function used to show the pairing dialog.
-// Replaced in tests to avoid WebView2 dependencies.
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
+)
+
 var dialogFunc = showPairingDialog //nolint:gochecknoglobals // test injection point
 
-// notifyFirstRun opens a branded WebView2 dialog on Windows. If WebView2 is
-// unavailable, it falls back to a toast notification.
-// pairedCh is already created by maybeNotifyFirstRun before this is called.
-func (a *trayApp) notifyFirstRun(linkURL string) {
-	code := a.linkCode.Load()
-	if code == nil || *code == "" {
-		return
+func retired(closed <-chan struct{}) bool {
+	select {
+	case <-closed:
+		return true
+	default:
+		return false
 	}
+}
 
+func activeOffer(link *localapi.LinkResponse, closed <-chan struct{}) bool {
+	return !retired(closed) && validLink(link.LinkCode, link.LinkURL, link.ExpiresAt, time.Now())
+}
+
+// Wait off the polling thread until the previous native window has actually
+// exited its message loop. Skip any queued offer that retired while waiting.
+func (a *trayApp) notifyFirstRun(link *localapi.LinkResponse) {
+	closed, dialog, toast := a.pairedCh, dialogFunc, toastFunc
 	go func() {
-		if err := dialogFunc(*code, linkURL, a.pairedCh); err != nil {
-			a.logger.Error("pairing dialog", slog.String("error", err.Error()))
-
-			// Fall back to toast if WebView2 is unavailable.
-			if toastErr := toastFunc(
+		select {
+		case a.dialog <- struct{}{}:
+			defer func() { <-a.dialog }()
+		case <-closed:
+			return
+		}
+		if !activeOffer(link, closed) {
+			return
+		}
+		clicked, err := dialog(link, closed)
+		if !activeOffer(link, closed) {
+			return
+		}
+		if err != nil {
+			a.logger.Error("pairing dialog", slog.Any("error", err))
+			if toastErr := toast(
 				"Savecraft installed!",
-				"Click to connect your account.",
-				linkURL,
+				"Open Link Account in the Savecraft tray to connect.",
+				"",
 			); toastErr != nil {
-				a.logger.Error("toast fallback", slog.String("error", toastErr.Error()))
+				a.logger.Error("toast fallback", slog.Any("error", toastErr))
 			}
+		} else if clicked {
+			a.openLink(link, openBrowser)
 		}
 	}()
 }

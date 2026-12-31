@@ -3,10 +3,13 @@
 package selfupdate
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/joshsymonds/savecraft-client/internal/daemon"
 )
 
 func deviceOf(t *testing.T, path string) uint64 {
@@ -67,5 +70,87 @@ func TestReplaceBinary_AcrossFilesystems(t *testing.T) {
 	}
 	if _, err := os.Stat(newBinary); !os.IsNotExist(err) {
 		t.Fatalf("downloaded temp file should be consumed, stat err = %v", err)
+	}
+}
+
+func TestComponentConcurrentPublication(t *testing.T) {
+	path := installFixture(t, "ready")
+	original, err := os.Stat(path + stageSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An independent updater has its own mutex and cache but the same target.
+	other := trayRelease(t, "4", "")
+	pair, err := other.Check(t.Context(), "2", windowsPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r Restart
+	if err = r.Prepare(path, true); err != nil {
+		t.Fatal(err)
+	}
+	// The child mapped A. Even a complete, verified B must not replace its
+	// stage before the parent publishes the image that signaled readiness.
+	if err = other.Apply(t.Context(), pair.Daemon, path); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Errorf("expected busy stage while child mapped, got %v", err)
+	}
+	if retry, finishErr := r.Finish(); retry || finishErr != nil {
+		t.Fatalf("handoff: %t %v", retry, finishErr)
+	}
+	live, err := os.Stat(path)
+	if err != nil || !os.SameFile(original, live) || live.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("acknowledged child differs from published image: %v %v", live, err)
+	}
+	err = other.Apply(t.Context(), pair.Daemon, path)
+	if err != nil || !matchesDigest(t.Context(), path+stageSuffix, pair.Daemon.SHA256) {
+		t.Fatalf("retry after confirmation: %v", err)
+	}
+}
+
+func TestComponentLockStorageFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon")
+	if err := os.Mkdir(path+".update.lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u := trayRelease(t, "3", "")
+	pair, err := u.Check(t.Context(), "2", windowsPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = u.Apply(t.Context(), pair.Daemon, path); !errors.Is(err, daemon.ErrUpdateStorage) {
+		t.Fatalf("missing lock storage diagnostic: %v", err)
+	}
+}
+
+func TestComponentStageReservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon")
+	seedPrevious(t, path)
+	var r Restart
+	a, b := trayRelease(t, "3", ""), trayRelease(t, "4", "")
+	a.SetRestart(&r)
+	first, err := a.Check(t.Context(), "2", windowsPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := b.Check(t.Context(), "2", windowsPlatform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Signed, but deliberately not executable. Hold the reservation even
+	// during the gap where the daemon may be attempting the tray update.
+	if err = a.Apply(t.Context(), first.Daemon, path); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.Apply(t.Context(), second.Daemon, path); !errors.Is(err, syscall.EWOULDBLOCK) ||
+		!matchesDigest(t.Context(), path+stageSuffix, first.Daemon.SHA256) {
+		t.Fatalf("stage not reserved before launch: %v", err)
+	}
+	if err = r.Prepare(path, true); !errors.Is(err, syscall.ENOEXEC) {
+		t.Fatalf("expected invalid image: %v", err)
+	}
+	assertPrevious(t, path)
+	err = b.Apply(t.Context(), second.Daemon, path)
+	if err != nil || !matchesDigest(t.Context(), path+stageSuffix, second.Daemon.SHA256) {
+		t.Fatalf("retry after launch failure: %v", err)
 	}
 }

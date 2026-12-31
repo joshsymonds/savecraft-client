@@ -10,7 +10,7 @@ exception. It serves the installer entry point and publishes client artifacts
 through Cloudflare. It does not parse or store game saves.
 
 The install bucket remains private. The Worker mediates reads for installer,
-daemon, tray, MSI, signature, checksum, and update-manifest artifacts.
+daemon, tray, Windows setup, signature, checksum, and update-manifest artifacts.
 
 ## Release workflows
 
@@ -19,7 +19,7 @@ release namespaces:
 
 | Component | Tag | Workflow |
 |---|---|---|
-| Daemon, tray, MSI | `daemon-v*` | `deploy-daemon.yml` |
+| Daemon, tray, Windows setup | `daemon-v*` | `deploy-daemon.yml` |
 | Installer and distribution Worker | `install-v*` | `deploy-install.yml` |
 | Parser plugin | `plugin-{game_id}-v*` | `deploy-plugin.yml` |
 
@@ -29,9 +29,41 @@ from component tags.
 ## Daemon artifacts
 
 The daemon workflow cross-compiles Linux, macOS, and Windows binaries, builds
-the Windows tray and MSI, signs release artifacts, emits checksums, and uploads
+the Windows tray and setup executable, signs release artifacts, emits checksums, and uploads
 a signed daemon update manifest. The self-updater verifies the manifest and
 artifact signatures before replacing a binary.
+
+### Windows x64
+
+Install WiX 5.0.2 and the LLVM resource tools before running
+`just build-windows` on Windows. The build links the current WiX layout
+fingerprint and the Windows file version into both executables.
+Sign the executables before `just build-msi`. Then `just build-setup` embeds the MSI and an as-invoker manifest.
+Authenticode covers the final setup executable, including its MSI resource.
+Only the setup executable is distributed as the installer.
+
+For an older registration, setup checks the current user, component layout,
+installed paths and login entries. It uses a temporary copy of the incoming
+package to apply a [small update](https://learn.microsoft.com/en-us/windows/win32/msi/applying-small-updates-by-reinstalling-the-product)
+through Windows Installer. The installed images stay pinned during this step.
+After confirming the new PackageCode and scoped removal feature, setup runs
+the ordinary major upgrade. Repeating setup resumes from the registered state.
+The same executable supplies source media for repair. If an installed
+component has a newer Go release, setup uses [missing-only installation](https://learn.microsoft.com/en-us/windows/win32/msi/reinstallmode)
+and refreshes only its sibling. This also protects older builds without a
+Windows file version.
+
+In a clean disposable Windows x64 VM with the loopback CI fixtures,
+`python tests/windows/test_msi_setup.py --disposable --before-login`
+stages the conversion and removal check. Sign out, sign back in as the
+same user and run `python tests/windows/test_msi_install.py --after-login`.
+Hosted single-session jobs only replay the login commands.
+
+For the first rollout, verify the signed `daemon/<app>-setup.exe` object in
+each environment before switching its distribution Worker. The Windows
+browser route and previous MSI links redirect to this object. Verify the
+download against the release checksum. Keep the setup object available
+during a rollback. Serving a historical MSI can stop unrelated processes.
 
 ## Plugin artifacts
 

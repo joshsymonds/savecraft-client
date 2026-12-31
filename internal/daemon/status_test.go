@@ -33,7 +33,7 @@ func TestStatus_ReturnsSnapshot(t *testing.T) {
 		cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{},
 		ws, &fakePluginManager{}, nil, testLogger(),
 	)
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	status := d.Status()
 
@@ -145,6 +145,7 @@ func TestStatus_DirectoryUnitGame_ReflectsScannedSaveCount(t *testing.T) {
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	d.scanGame(context.Background(), "palworld", cfg.Games["palworld"], false)
 
 	status := d.Status()
@@ -194,6 +195,7 @@ func TestStatus_GlobFileUnitGame_Watching(t *testing.T) {
 	cfg := sdvConfig()
 
 	d := New(cfg, sdvFS(), newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	d.scanGame(context.Background(), "sdv", cfg.Games["sdv"], false)
 
 	status := d.Status()

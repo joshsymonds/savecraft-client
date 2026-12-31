@@ -4,12 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'cmd/**'
-      - 'internal/**'
-      - 'install/windows/**'
+      # Deploy Daemon calls this workflow on main for all build inputs.
       - 'tests/windows/**'
-      - 'go.mod'
-      - 'go.sum'
       - '.github/workflows/test-windows.yml'
   pull_request:
     paths:
@@ -19,11 +15,13 @@ on:
       - 'tests/windows/**'
       - 'go.mod'
       - 'go.sum'
+      - 'Justfile'
       - '.github/workflows/test-windows.yml'
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: windows-tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -33,11 +31,18 @@ env:
   GOEXPERIMENT: jsonv2
 
 jobs:
-  test-msi:
-    name: MSI Install/Uninstall
+  build-msi:
+    name: Build loopback MSI fixtures
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          ref: 1c5f0a9708a72ea6d67ead205701bf1b2e1950f7
+          path: dist/predecessor
+          sparse-checkout: install/windows
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -45,34 +50,155 @@ jobs:
 
       - uses: ./.github/actions/setup-just-windows
 
-      - name: Build daemon (Windows, CGO)
-        run: just build-daemon windows amd64
-
-      - name: Build tray (Windows)
-        run: just build-tray windows amd64
-
       - name: Install WiX v5
         run: dotnet tool install --global wix --version 5.0.2
 
       - name: Add WixToolset.Util.wixext
         run: wix extension add WixToolset.Util.wixext/5.0.2
 
-      - name: Build MSI
+      - name: Build loopback-only MSI fixtures
         run: |
-          wix build `
-            -arch x64 `
-            -d Version="1.0.0" `
-            -d DaemonPath="dist/savecraft-daemon-windows-amd64.exe" `
-            -d TrayPath="dist/savecraft-tray-windows-amd64.exe" `
-            -o "dist/savecraft.msi" `
-            -ext WixToolset.Util.wixext `
-            install/windows/savecraft.wxs
-          $msi = Get-Item "dist/savecraft.msi"
-          Write-Output "MSI size: $($msi.Length) bytes"
-          if ($msi.Length -lt 1024) { throw "MSI file too small ($($msi.Length) bytes) - build likely failed" }
+          $origin = "http://127.0.0.1:39183"
+          $source = "dist/predecessor/install/windows/savecraft.wxs"
+          if ((git -C dist/predecessor rev-parse HEAD:install/windows/savecraft.wxs) -ne "7e1ada90ce7a66c810449399b9bcbc83a7577d0f") { throw "wrong predecessor" }
+          $hash = (Get-FileHash $source -Algorithm SHA256).Hash
+          if ($hash -ne '34f40264f6e187df6a00c6e2ba3370553e4ef3b05880823c095c0a15f1439d48') {
+            # checkout may normalize LF to CRLF on Windows. Verify the actual WiX input.
+            [IO.File]::WriteAllText($source, [IO.File]::ReadAllText($source).Replace("`r`n", "`n"))
+            if ((Get-FileHash $source).Hash -ne '34f40264f6e187df6a00c6e2ba3370553e4ef3b05880823c095c0a15f1439d48') { throw "wrong WiX source" }
+          }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Disposable Savecraft Test" -CertStoreLocation Cert:\CurrentUser\My
+          function Sign-Fixture($path) {
+            $signed = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
+            if ($signed.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "fixture signing failed" }
+          }
+          # Historical package with two independent WiX-generated product IDs.
+          just build-daemon windows amd64 1.0.0 $origin $origin savecraft 39182 $origin
+          if ($LASTEXITCODE) { throw "daemon build failed" }
+          just build-tray windows amd64 savecraft 39182 $origin 1.0.0
+          if ($LASTEXITCODE) { throw "tray build failed" }
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $ids = @()
+          foreach ($seed in "first","second","foreign") {
+            $inputFile = $source
+            if ($seed -eq "foreign") {
+              # Same UpgradeCode and installed paths, different tray component.
+              $inputFile = "dist/foreign.wxs"
+              $xml = [IO.File]::ReadAllText($source)
+              $xml.Replace('<Component Id="TrayExe">', '<Component Id="TrayExe" Guid="41353B86-91F4-41A3-A237-CA36D2C1451F">') |
+                Set-Content -Encoding utf8NoBOM $inputFile
+            }
+            wix build -arch x64 -d Version=1.0.0 `
+              -d DaemonPath=dist/savecraft-daemon-windows-amd64.exe `
+              -d TrayPath=dist/savecraft-tray-windows-amd64.exe `
+              -o "dist/$seed/savecraft.msi" -ext WixToolset.Util.wixext $inputFile
+            if ($LASTEXITCODE) { throw "legacy fixture failed" }
+            $db = $installer.OpenDatabase((Get-Item "dist/$seed/savecraft.msi").FullName, 0)
+            $view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductCode'")
+            $view.Execute()
+            $ids += $view.Fetch().StringData(1)
+          }
+          if ($ids.Count -ne 3 -or ($ids | Sort-Object -Unique).Count -ne 3) { throw 'missing distinct product codes' }
+
+          # First-generation self-updates carry main.version only.
+          just build-daemon windows amd64 1.1.5 $origin $origin savecraft 39182 $origin
+          if ($LASTEXITCODE) { throw "unversioned self-update build failed" }
+          $old = Get-Item dist/savecraft-daemon-windows-amd64.exe
+          if ($old.VersionInfo.FileVersion) { throw "expected no Windows version resource" }
+          Sign-Fixture $old.FullName
+          Copy-Item $old.FullName dist/first/newer.exe
+
+          foreach ($version in "1.1.0", "1.1.5", "1.2.0") {
+            just build-windows $version $version $origin $origin savecraft 39182 $origin
+            if ($LASTEXITCODE) { throw "component build failed" }
+            foreach ($component in "daemon", "tray") {
+              $path = "dist/savecraft-$component-windows-amd64.exe"
+              if ((Get-Item $path).VersionInfo.FileVersion -ne "$version.0") { throw "wrong file version" }
+              Sign-Fixture $path
+            }
+            if ($version -eq "1.1.5") {
+              Copy-Item dist/savecraft-tray-windows-amd64.exe dist/second/newer.exe
+              continue
+            }
+            just build-msi $version
+            if ($LASTEXITCODE) { throw "MSI build failed" }
+            just build-setup
+            if ($LASTEXITCODE) { throw "setup build failed" }
+            Sign-Fixture dist/savecraft-setup.exe
+            New-Item -ItemType Directory -Path "dist/$version"
+            Move-Item dist/savecraft.msi,dist/savecraft-setup.exe "dist/$version/"
+            (Get-FileHash dist/savecraft-tray-windows-amd64.exe).Hash |
+              Set-Content -Encoding ascii "dist/$version/tray.sha256"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marked-msi
+          path: dist/1.1.0/
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-msis
+          path: |
+            dist/first/
+            dist/second/
+            dist/foreign/
+            dist/1.2.0/
+          if-no-files-found: error
+          retention-days: 1
+
+  test-msi:
+    needs: build-msi
+    name: MSI ${{ matrix.journey }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - journey: setup
+            destination: dist/1.1.0
+          - journey: interactive
+            destination: dist/1.1.0
+          - journey: foreign
+            destination: dist/1.1.0
+          - journey: interrupted
+            destination: dist/1.1.0
+          - journey: install-uninstall
+            destination: dist
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: marked-msi
+          path: ${{ matrix.destination }}
+
+      - uses: actions/download-artifact@v4
+        if: matrix.journey != 'install-uninstall'
+        with:
+          name: upgrade-msis
+          path: dist
+
+      - name: Install loopback fixture dependencies
+        run: python -m pip install websockets==15.0.1 psutil==7.0.0
+
+      - name: Check MSI harness controls
+        if: matrix.journey == 'install-uninstall'
+        run: python -m unittest discover -s tests/windows -p test_msi_fixture.py
 
       - name: Run MSI integration tests
-        run: python tests/windows/test_msi_install.py
+        if: matrix.journey == 'install-uninstall'
+        run: python tests/windows/test_msi_setup.py --disposable --legacy
+
+      - name: Exercise setup, repair, upgrade and login
+        if: matrix.journey == 'setup'
+        run: python tests/windows/test_msi_setup.py --disposable
+
+      - name: Exercise automatic upgrade controls
+        if: matrix.journey == 'interactive' || matrix.journey == 'interrupted' || matrix.journey == 'foreign'
+        run: python tests/windows/test_msi_setup.py --disposable --${{ matrix.journey }}
 
   test-go-windows:
     name: Go Tests (Windows)
@@ -84,8 +210,14 @@ jobs:
         with:
           go-version: "1.26"
 
+      - name: Test setup transitions
+        run: go test -v ./install/windows/...
+
       - name: Run osfs tests
         run: go test -v ./internal/osfs/...
+
+      - name: Check posted resume and shutdown on Windows
+        run: go test -v ./internal/power
 
       - name: Run selfupdate tests
         run: go test -v ./internal/selfupdate/...

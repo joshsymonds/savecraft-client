@@ -76,7 +76,20 @@ describe("install worker", () => {
 		}
 	});
 
-	describe("Windows browser → MSI redirect", () => {
+	describe("Windows browser → setup redirect", () => {
+		it.each(["", "v2.5.4/"])("redirects stale %sMSI downloads", async (prefix) => {
+			const old = `daemon/${prefix}${env.APP_NAME}.msi`;
+			const current = `daemon/${env.APP_NAME}-setup.exe`;
+			await env.INSTALL.put(old, "stale");
+			await env.INSTALL.put(current, FAKE_BINARY);
+			const redirect = await SELF.fetch(`${env.INSTALL_URL}/${old}`, { redirect: "manual" });
+			expect(redirect.status).toBe(302);
+			expect(redirect.headers.get("location")).toBe(`${env.INSTALL_URL}/${current}`);
+			const setup = await SELF.fetch(redirect.headers.get("location")!);
+			expect(setup.headers.get("content-disposition")).toBe(`attachment; filename="${env.APP_NAME}-setup.exe"`);
+			expect(new Uint8Array(await setup.arrayBuffer())).toEqual(FAKE_BINARY);
+		});
+
 		const windowsBrowserAgents = [
 			"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 			"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
@@ -84,19 +97,18 @@ describe("install worker", () => {
 		];
 
 		for (const ua of windowsBrowserAgents) {
-			it(`redirects Windows browser to MSI (${ua.slice(0, 40)}...)`, async () => {
+			it(`redirects Windows browser to setup (${ua.slice(0, 40)}...)`, async () => {
 				const resp = await SELF.fetch("https://install.savecraft.gg/", {
 					headers: { "user-agent": ua },
 					redirect: "manual",
 				});
 				expect(resp.status).toBe(302);
 				const location = resp.headers.get("location")!;
-				expect(location).toContain(`${env.APP_NAME}.msi`);
-				expect(location).toContain(env.INSTALL_URL);
+				expect(location).toBe(`${env.INSTALL_URL}/daemon/${env.APP_NAME}-setup.exe`);
 			});
 		}
 
-		it("does not redirect Windows Phone to MSI", async () => {
+		it("does not redirect Windows Phone to setup", async () => {
 			const resp = await SELF.fetch("https://install.savecraft.gg/", {
 				headers: {
 					"user-agent":

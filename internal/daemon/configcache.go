@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,29 +20,43 @@ func defaultConfigDir() string {
 	return filepath.Join(dir, "savecraft")
 }
 
-// saveConfigCache writes the game config map to configDir/config_cache.json.
-func saveConfigCache(configDir string, games map[string]GameConfig) error {
-	if configDir == "" {
+// Never infer enrollment from an unscoped legacy cache. The server
+// supplies a fresh ConfigUpdate after registration.
+type enrollment struct {
+	SourceUUID string                `json:"sourceUuid"`
+	Games      map[string]GameConfig `json:"games"`
+}
+
+func saveConfigCache(configDir, source string, games map[string]GameConfig) error {
+	if configDir == "" || source == "" {
 		return nil
 	}
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
-	data, err := json.MarshalIndent(games, "", "  ")
+	data, err := json.MarshalIndent(enrollment{source, games}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	path := filepath.Join(configDir, configCacheFile)
-	if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil {
-		return fmt.Errorf("write config cache: %w", writeErr)
+	// Replace the cache entry without truncating a save that shares its inode.
+	staged, err := os.CreateTemp(configDir, ".config-cache-*")
+	if err != nil {
+		return fmt.Errorf("stage config cache: %w", err)
+	}
+	_, writeErr := staged.Write(data)
+	if err = errors.Join(writeErr, staged.Close()); err == nil {
+		err = os.Rename(staged.Name(), filepath.Join(configDir, configCacheFile))
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("write config cache: %w", err), os.Remove(staged.Name()))
 	}
 	return nil
 }
 
 // loadConfigCache reads game config from configDir/config_cache.json.
 // Returns nil if the file doesn't exist, is unreadable, or is corrupt.
-func loadConfigCache(configDir string) map[string]GameConfig {
-	if configDir == "" {
+func loadConfigCache(configDir, source string) map[string]GameConfig {
+	if configDir == "" || source == "" {
 		return nil
 	}
 	path := filepath.Join(configDir, configCacheFile)
@@ -49,9 +64,9 @@ func loadConfigCache(configDir string) map[string]GameConfig {
 	if err != nil {
 		return nil
 	}
-	var games map[string]GameConfig
-	if unmarshalErr := json.Unmarshal(data, &games); unmarshalErr != nil {
+	var cached enrollment
+	if unmarshalErr := json.Unmarshal(data, &cached); unmarshalErr != nil || cached.SourceUUID != source {
 		return nil
 	}
-	return games
+	return cached.Games
 }

@@ -1,0 +1,67 @@
+name: Desktop lifecycle
+
+on:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'cmd/savecraftd/**'
+      - 'cmd/savecraft-tray/**'
+      - 'internal/**'
+      - 'install/install.sh'
+      - 'install/windows/**'
+      - 'install/test/**'
+      - 'plugins/echo/**'
+      - 'proto/**'
+      - 'tests/desktop/**'
+      - 'Justfile'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/test-desktop.yml'
+  pull_request:
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - uses: ./.github/actions/setup-just-windows
+        if: runner.os == 'Windows'
+      - uses: taiki-e/install-action@a3324fb0eb94b8230ec968c3389c1b7929fc2f3b # v2
+        if: runner.os == 'Linux'
+        with:
+          tool: just
+      - name: Exercise signed installation and delivery
+        if: runner.os == 'Linux'
+        run: just test-desktop
+      - name: Exercise MSI-launched upload, resume, upgrade, repair and removal
+        shell: pwsh
+        if: runner.os == 'Windows'
+        env:
+          GOEXPERIMENT: jsonv2
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE) { throw "WiX installation failed" }
+          wix extension add WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE) { throw "WiX extension failed" }
+          go test -tags savecraft_fixture -count=1 -v -skip '^TestInstalledLifecycle$' ./tests/desktop
+      - name: Exercise installer startup and migration
+        if: runner.os == 'Linux'
+        run: bash install/test/startup.sh
+      - name: Check Go packages and race detection
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          GOEXPERIMENT: jsonv2
+        run: |
+          go vet ./...
+          just test-go-race

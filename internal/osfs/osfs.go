@@ -34,6 +34,9 @@ func (*OSFS) ReadDir(path string) ([]fs.DirEntry, error) {
 
 // ReadFile returns the contents of the file at the given path.
 func (*OSFS) ReadFile(path string) ([]byte, error) {
+	if err := saveFile(path); err != nil {
+		return nil, err
+	}
 	return ReadFileShared(path)
 }
 
@@ -46,4 +49,17 @@ func (*OSFS) EvalSymlinks(path string) (string, error) {
 		return "", fmt.Errorf("eval symlinks %s: %w", path, err)
 	}
 	return resolved, nil
+}
+
+// saveFile rejects directory, pipe and symlink notifications, including
+// replacements that occurred after a scan enumerated the directory.
+func saveFile(path string) error {
+	info, err := os.Lstat(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("inspect save: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fs.ErrNotExist
+	}
+	return nil
 }

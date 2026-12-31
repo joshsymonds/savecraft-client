@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 )
 
@@ -522,9 +524,8 @@ func TestEnsurePlugin_LoaderError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "compilation failed") {
 		t.Fatalf("error = %v, want compilation failure", err)
 	}
-	entries, readErr := os.ReadDir(filepath.Join(dir, "d2r"))
-	if readErr != nil || len(entries) != 0 {
-		t.Fatalf("failed first install left files: %v, %v", entries, readErr)
+	if err := CheckCacheContents(dir); err != nil {
+		t.Fatalf("failed install blocks reinstall: %v", err)
 	}
 	loader.loadErr = nil
 	if err := mgr.EnsurePlugin(t.Context(), "d2r"); err != nil || !cache.HasVersion("d2r", "1.0.0") {
@@ -661,6 +662,14 @@ func TestEnsurePlugin_LocalOverrideWithSig(t *testing.T) {
 		t.Fatalf("EnsurePlugin: %v", err)
 	}
 
+	// A known WASM hash cannot stand in for a valid signature on reconnect.
+	if err := os.WriteFile(sigPath, signing.Sign(priv, []byte("other parser")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsurePlugin(t.Context(), "d2r"); err == nil {
+		t.Fatal("unchanged override accepted a mismatched signature")
+	}
+
 	loader.mu.Lock()
 	loaded := append([]string{}, loader.loaded...)
 	loader.mu.Unlock()
@@ -784,8 +793,8 @@ func TestCheckForUpdates_DownloadFailure(t *testing.T) {
 		reg, cache, &fakeLoader{}, nil, testLogger(),
 	)
 	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "d2r") {
+		t.Fatalf("expected d2r update failure, got %v", err)
 	}
 	// Download fails, so d2r should not be in updated list.
 	if len(updated) != 0 {
@@ -840,8 +849,8 @@ func TestCheckForUpdates_UpdateSigDownloadFailure(t *testing.T) {
 		reg, cache, &fakeLoader{}, nil, testLogger(),
 	)
 	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "d2r") {
+		t.Fatalf("expected d2r update failure, got %v", err)
 	}
 	if len(updated) != 0 {
 		t.Errorf("updated = %v, want empty (sig download failed)", updated)
@@ -882,8 +891,8 @@ func TestCheckForUpdates_UpdateVerificationFailure(t *testing.T) {
 		reg, cache, &fakeLoader{}, pub, testLogger(),
 	)
 	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "d2r") {
+		t.Fatalf("expected d2r update failure, got %v", err)
 	}
 	if len(updated) != 0 {
 		t.Errorf("updated = %v, want empty (verification failed)", updated)
@@ -924,8 +933,8 @@ func TestCheckForUpdates_LoaderFailure(t *testing.T) {
 	}
 	mgr := NewManager(reg, cache, loader, pub, testLogger())
 	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "d2r") {
+		t.Fatalf("expected d2r update failure, got %v", err)
 	}
 	if len(updated) != 0 {
 		t.Errorf("updated = %v, want empty (loader failed)", updated)
@@ -980,50 +989,6 @@ func TestManifests_FetchesAndCaches(t *testing.T) {
 	}
 	if reg.fetchCount != 1 {
 		t.Errorf("fetchCount = %d after second call, want 1 (should be cached)", reg.fetchCount)
-	}
-}
-
-func TestCheckForUpdates_StaleVersion(t *testing.T) {
-	pub, priv := generateTestKeys(t)
-
-	oldWasm := []byte("old wasm")
-	oldSig := signing.Sign(priv, oldWasm)
-
-	newWasm := []byte("new wasm v2")
-	newSig, newHash := signAndHash(t, priv, newWasm)
-
-	cacheDir := t.TempDir()
-	cache := NewCache(cacheDir)
-	if err := cache.Write("d2r", "1.0.0", oldWasm, oldSig); err != nil {
-		t.Fatalf("cache write: %v", err)
-	}
-
-	reg := &fakeRegistry{
-		manifest: map[string]PluginInfo{
-			"d2r": {
-				GameID:  "d2r",
-				Version: "2.0.0",
-				SHA256:  newHash,
-				URL:     pluginURL,
-			},
-		},
-		files: map[string][]byte{
-			pluginURL:          newWasm,
-			pluginURL + ".sig": newSig,
-		},
-	}
-
-	loader := &fakeLoader{}
-	mgr := NewManager(reg, cache, loader, pub, testLogger())
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
-	}
-	if len(updated) != 1 || updated[0].GameID != "d2r" {
-		t.Errorf("updated = %v, want [d2r]", updated)
-	}
-	if !cache.HasVersion("d2r", "2.0.0") {
-		t.Error("cache should have version 2.0.0 after update")
 	}
 }
 
@@ -1453,6 +1418,9 @@ func TestEnsurePlugin_CacheHit_SHA256Mismatch(t *testing.T) {
 	if err := mgr.EnsurePlugin(context.Background(), "d2r"); err == nil {
 		t.Fatal("expected sha256-mismatch error on cache-hit path")
 	}
+	if !cache.HasVersion("d2r", "1.0.0") {
+		t.Fatal("failed repair removed the existing cache")
+	}
 	loader.mu.Lock()
 	n := len(loader.loaded)
 	loader.mu.Unlock()
@@ -1464,14 +1432,17 @@ func TestEnsurePlugin_CacheHit_SHA256Mismatch(t *testing.T) {
 func TestEnsurePlugin_MissingFromManifest_LoadsVerifiedCache(t *testing.T) {
 	pub, priv := generateTestKeys(t)
 	wasm := []byte("cached d2r wasm")
-	sig, _ := signAndHash(t, priv, wasm)
+	sig, hash := signAndHash(t, priv, wasm)
 	cache := NewCache(t.TempDir())
-	if err := cache.Write("d2r", "1.0.0", wasm, sig); err != nil {
-		t.Fatalf("cache Write: %v", err)
+	v1 := &fakeRegistry{manifest: map[string]PluginInfo{"d2r": {
+		Version: "1.0.0", SHA256: hash, URL: pluginURL, Unit: "directory", Members: []string{"world.sav"},
+	}}, files: map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig}}
+	if err := NewManager(v1, cache, &fakeLoader{}, pub, testLogger()).EnsurePlugin(t.Context(), "d2r"); err != nil {
+		t.Fatal(err)
 	}
 	loader := &fakeLoader{}
-	var logs bytes.Buffer
-	mgr := NewManager(&fakeRegistry{manifest: map[string]PluginInfo{}}, cache, loader, pub, warningLogger(&logs))
+	ring := localapi.NewDaemonRingBuffer(5, slog.NewJSONHandler(&bytes.Buffer{}, nil), "2.0.0")
+	mgr := NewManager(&fakeRegistry{}, cache, loader, pub, slog.New(ring))
 
 	if err := mgr.EnsurePlugin(context.Background(), "d2r"); err != nil {
 		t.Fatalf("EnsurePlugin: %v", err)
@@ -1479,8 +1450,14 @@ func TestEnsurePlugin_MissingFromManifest_LoadsVerifiedCache(t *testing.T) {
 	if got := loader.loadedBytes["d2r"]; len(got) != 1 || !bytes.Equal(got[0], wasm) {
 		t.Fatalf("loaded bytes = %q, want exactly %q", got, wasm)
 	}
-	if !strings.Contains(logs.String(), "missing from manifest") {
-		t.Fatalf("logs = %q, want missing-from-manifest warning", logs.String())
+	view, err := mgr.Manifests(t.Context())
+	if err != nil || view["d2r"].Unit != "directory" || !slices.Equal(view["d2r"].Members, []string{"world.sav"}) {
+		t.Fatalf("missing cached input contract: %v %v", view, err)
+	}
+	preview := localapi.FormatDiagnostics(ring.Entries())
+	if !strings.Contains(preview, "missing from manifest") || !strings.Contains(preview, "component=plugins") ||
+		strings.Contains(preview, "d2r") || strings.Contains(preview, "1.0.0") {
+		t.Fatalf("logs = %q, want missing-from-manifest warning", preview)
 	}
 }
 
@@ -1552,7 +1529,8 @@ func TestEnsurePlugin_MissingFromManifest_CorruptCache_Fails(t *testing.T) {
 	}{
 		{"signature", func(t *testing.T, dir string) {
 			t.Helper()
-			if err := os.WriteFile(filepath.Join(dir, "d2r", "parser.wasm"), []byte("tampered"), 0o600); err != nil {
+			path := filepath.Join(dir, "d2r", "parser.wasm.sig")
+			if err := os.WriteFile(path, make([]byte, ed25519.SignatureSize), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -1572,9 +1550,20 @@ func TestEnsurePlugin_MissingFromManifest_CorruptCache_Fails(t *testing.T) {
 			writeFlatCache(t, dir, "d2r", "1.0.0", wasm, sig)
 			tc.corrupt(t, dir)
 			loader := &fakeLoader{}
-			mgr := NewManager(&fakeRegistry{manifest: map[string]PluginInfo{}}, cache, loader, pub, testLogger())
+			var logs bytes.Buffer
+			mgr := NewManager(
+				&fakeRegistry{manifest: map[string]PluginInfo{}},
+				cache,
+				loader,
+				pub,
+				warningLogger(&logs),
+			)
 			if err := mgr.EnsurePlugin(context.Background(), "d2r"); err == nil {
 				t.Fatal("EnsurePlugin = nil, want error")
+			}
+			// Flat caches would also fail later because they lack an input contract.
+			if !strings.Contains(logs.String(), "cached verification failed") {
+				t.Fatalf("expected verification failure, got %s", &logs)
 			}
 			if len(loader.loaded) != 0 {
 				t.Fatalf("loader invoked %d times, want 0", len(loader.loaded))
@@ -1615,25 +1604,26 @@ func TestEnsurePlugin_CacheHit_BadSignature_RedownloadsFreshBytes(t *testing.T) 
 func testCacheHitRedownloadsFreshBytes(t *testing.T, corruptSignature bool) {
 	t.Helper()
 	pub, priv := generateTestKeys(t)
-	oldWasm := []byte("old wasm")
-	oldSig, _ := signAndHash(t, priv, oldWasm)
+	cachedWasm := []byte("old wasm")
+	cachedSig, _ := signAndHash(t, priv, cachedWasm)
 	newWasm := []byte("new wasm")
 	newSig, newHash := signAndHash(t, priv, newWasm)
 	if corruptSignature {
-		oldSig = []byte("bad signature")
+		// Only the signature is stale. The bytes and cached digest are current.
+		cachedWasm = newWasm
 	}
 	cache := NewCache(t.TempDir())
-	if err := cache.Write("d2r", "1.0.0", oldWasm, oldSig); err != nil {
+	if err := cache.Write("d2r", "1.0.0", cachedWasm, cachedSig); err != nil {
 		t.Fatal(err)
 	}
 	stalePath := filepath.Join(cache.dir, "d2r", "stale.txt")
 	if err := os.WriteFile(stalePath, []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reg := &fakeRegistry{
+	reg := &countingRegistry{fakeRegistry: fakeRegistry{
 		manifest: map[string]PluginInfo{"d2r": {GameID: "d2r", Version: "1.0.0", SHA256: newHash, URL: pluginURL}},
 		files:    map[string][]byte{pluginURL: newWasm, pluginURL + ".sig": newSig},
-	}
+	}}
 	loader := &fakeLoader{}
 	mgr := NewManager(reg, cache, loader, pub, testLogger())
 	if err := mgr.EnsurePlugin(context.Background(), "d2r"); err != nil {
@@ -1642,11 +1632,18 @@ func testCacheHitRedownloadsFreshBytes(t *testing.T, corruptSignature bool) {
 	if got := loader.loadedBytes["d2r"]; len(got) != 1 || !bytes.Equal(got[0], newWasm) {
 		t.Fatalf("loaded bytes = %q, want exactly fresh %q", got, newWasm)
 	}
-	if got := cache.SHA256("d2r"); got != newHash {
-		t.Fatalf("cache SHA256 = %q, want %q", got, newHash)
+	repaired, err := cache.read("d2r")
+	if err != nil || reg.downloadCount != 2 || repaired.SHA256 != newHash ||
+		!bytes.Equal(repaired.wasm, newWasm) || !bytes.Equal(repaired.Signature, newSig) {
+		t.Fatalf(
+			"expected a fresh parser and signature, downloads=%d cache=%+v err=%v",
+			reg.downloadCount,
+			repaired,
+			err,
+		)
 	}
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Fatalf("stale cache file survived eviction: %v", err)
+	if data, err := os.ReadFile(stalePath); err != nil || string(data) != "stale" {
+		t.Fatalf("unrelated file changed: %v", err)
 	}
 }
 
@@ -1693,7 +1690,7 @@ func TestEnsurePlugin_CacheHit_LoaderError_NoEvictNoRedownload(t *testing.T) {
 	}
 }
 
-func TestEnsurePlugin_CacheHit_EvictionFailure_IsFatal_NoDownload(t *testing.T) {
+func TestEnsurePlugin_UnsafeGameID_NoDownload(t *testing.T) {
 	pub, priv := generateTestKeys(t)
 	gameID := "d2r/legacy"
 	wasm := []byte("cached wasm")
@@ -1726,10 +1723,10 @@ func TestEnsurePlugin_CacheHit_EvictionFailure_IsFatal_NoDownload(t *testing.T) 
 	}
 	gotWasm, gotSig, gotVersion, readErr := cache.Read(gameID)
 	if readErr != nil {
-		t.Fatalf("read cache after failed eviction: %v", readErr)
+		t.Fatalf("read cache after refused game ID: %v", readErr)
 	}
 	if !bytes.Equal(gotWasm, wasm) || !bytes.Equal(gotSig, sig) || gotVersion != "1.0.0" {
-		t.Fatalf("cached files changed after failed eviction: wasm=%q sig=%q version=%q", gotWasm, gotSig, gotVersion)
+		t.Fatalf("cached files changed after refused game ID: wasm=%q sig=%q version=%q", gotWasm, gotSig, gotVersion)
 	}
 }
 
@@ -1980,20 +1977,23 @@ func TestManifests_MinDaemonVersionGuard_NoOpForNonNumericDaemonVersion(t *testi
 // TestCheckForUpdates_MinDaemonVersionGuard_ExcludesGatedPlugin confirms the
 // guard also applies to the remote-update check path, not just Manifests().
 func TestCheckForUpdates_MinDaemonVersionGuard_ExcludesGatedPlugin(t *testing.T) {
-	reg := &fakeRegistry{manifest: twoGamesManifest("2.0.0")}
-	mgr := NewManager(
-		reg, NewCache(t.TempDir()), &fakeLoader{}, nil, testLogger(),
-		WithDaemonVersion("1.5.0"),
-	)
-
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err != nil {
-		t.Fatalf("CheckForUpdates: %v", err)
-	}
-	for _, update := range updated {
-		if update.GameID == "palworld" {
-			t.Error("palworld should not appear in CheckForUpdates: gated by min_daemon_version")
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("signed")
+	sig, hash := signAndHash(t, priv, wasm)
+	cache := NewCache(t.TempDir())
+	reg := &fakeRegistry{manifest: twoGamesManifest("2.0.0"), files: map[string][]byte{}}
+	for id, info := range reg.manifest {
+		if err := cache.Write(id, "0.5", []byte("old"), nil); err != nil {
+			t.Fatal(err)
 		}
+		info.SHA256 = hash
+		reg.manifest[id] = info
+		reg.files[info.URL], reg.files[info.URL+".sig"] = wasm, sig
+	}
+	mgr := NewManager(reg, cache, &fakeLoader{}, pub, testLogger(), WithDaemonVersion("1.5.0"))
+	updated, err := mgr.CheckForUpdates(t.Context())
+	if err != nil || len(updated) != 1 || updated[0].GameID != "d2r" || !cache.HasVersion("palworld", "0.5") {
+		t.Fatalf("gated update: %v, %v", updated, err)
 	}
 }
 
@@ -2042,7 +2042,7 @@ func TestRetagRequiresVerifiedSuccessfulLoad(t *testing.T) {
 	check := func(wantVersion string, loads int) {
 		t.Helper()
 		changed, err := mgr.CheckForUpdates(t.Context())
-		if err != nil || len(changed) != 0 || !cache.HasVersion("game", wantVersion) ||
+		if (err != nil) != (wantVersion == "1") || len(changed) != 0 || !cache.HasVersion("game", wantVersion) ||
 			reg.downloadCount != 0 || len(loader.loaded) != loads {
 			t.Fatalf(
 				"updates=%v err=%v downloads=%d loads=%v want version %s",
@@ -2056,7 +2056,7 @@ func TestRetagRequiresVerifiedSuccessfulLoad(t *testing.T) {
 	}
 	writeFlatCache(t, dir, "game", "1", wasm, []byte("invalid signature"))
 	changed, err := mgr.CheckForUpdates(t.Context())
-	if err != nil || len(changed) != 0 || len(loader.loaded) != 0 || !cache.HasVersion("game", "1") ||
+	if err == nil || len(changed) != 0 || len(loader.loaded) != 0 || !cache.HasVersion("game", "1") ||
 		reg.downloadCount != 1 {
 		t.Fatal("invalid signature must force a fresh download and preserve the old version on failure")
 	}
@@ -2099,7 +2099,7 @@ func TestRemoteUpdatesRespectUnchangedAndFailedOverrides(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if changed, err := mgr.CheckForUpdates(t.Context()); err != nil || len(changed) != 0 {
+		if changed, err := mgr.CheckForUpdates(t.Context()); (err != nil) != broken || len(changed) != 0 {
 			t.Fatalf("periodic check: %v, %v", changed, err)
 		}
 		if activated, err := mgr.ActivateAvailable(t.Context(), "game", "2"); err != nil || activated != "" {
@@ -2120,12 +2120,10 @@ func TestEnsurePlugin_StagingFailureDoesNotLoad(t *testing.T) {
 		files:    map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig},
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "game"), []byte("blocked"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	loader := &fakeLoader{}
-	mgr := NewManager(reg, NewCache(dir), loader, pub, testLogger())
-	if err := mgr.EnsurePlugin(t.Context(), "game"); err == nil || len(loader.loaded) != 0 {
+	mgr := NewManager(blockStageRegistry{reg, dir}, NewCache(dir), loader, pub, testLogger())
+	err := mgr.EnsurePlugin(t.Context(), "game")
+	if err == nil || !strings.Contains(err.Error(), "stage plugin") || len(loader.loaded) != 0 {
 		t.Fatalf("staging failure: err=%v, loads=%v", err, loader.loaded)
 	}
 }
@@ -2136,8 +2134,10 @@ func TestEnsurePlugin_RejectsCorruptGenerationOnFallback(t *testing.T) {
 	sig, hash := signAndHash(t, priv, wasm)
 	for _, corrupt := range []generation{
 		{Version: "1", SHA256: "wrong", Signature: sig, wasm: wasm},
-		{Version: "1", SHA256: hash, Signature: []byte("wrong"), wasm: wasm},
+		{Version: "1", SHA256: hash, Signature: signing.Sign(priv, []byte("other")), wasm: wasm},
 	} {
+		// Both fixtures must be loadable if verification is skipped.
+		corrupt.Contract = &inputContract{Unit: "file"}
 		cache := NewCache(t.TempDir())
 		stage, err := cache.stage("game", corrupt)
 		if err != nil {
@@ -2149,7 +2149,24 @@ func TestEnsurePlugin_RejectsCorruptGenerationOnFallback(t *testing.T) {
 		loader := &fakeLoader{}
 		mgr := NewManager(&fakeRegistry{manifest: map[string]PluginInfo{}}, cache, loader, pub, testLogger())
 		if err := mgr.EnsurePlugin(t.Context(), "game"); err == nil || len(loader.loaded) != 0 {
-			t.Fatalf("invalid cached generation accepted: %+v", corrupt)
+			t.Errorf("invalid cached generation accepted: %+v", corrupt)
 		}
+	}
+}
+
+type diagnosticProbeError struct{ calls int }
+
+func (p *diagnosticProbeError) Error() string {
+	p.calls++
+	return "/home/CANARY"
+}
+
+func TestCacheDiagnostics(t *testing.T) {
+	ring := localapi.NewDaemonRingBuffer(5, slog.NewJSONHandler(&bytes.Buffer{}, nil), "2.0.0")
+	mgr := NewManager(&fakeRegistry{}, NewCache(t.TempDir()), &fakeLoader{}, nil, slog.New(ring))
+	probe := &diagnosticProbeError{}
+	mgr.reportFailedCache(t.Context(), "d2r", probe)
+	if probe.calls != 0 || !strings.Contains(localapi.FormatDiagnostics(ring.Entries()), "cached plugin failed") {
+		t.Fatalf("formatted error %d times, entries %v", probe.calls, ring.Entries())
 	}
 }

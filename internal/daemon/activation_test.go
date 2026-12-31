@@ -101,11 +101,11 @@ func TestPluginAvailableSignedRefresh(t *testing.T) {
 			}
 			ws, runner := newFakeWSClient(), d2rRunner()
 			d := New(Config{Games: map[string]GameConfig{
-				"d2r": {SavePath: "/saves/d2r", FileExtensions: []string{".d2s"}},
+				"d2r": {Enabled: true, SavePath: "/saves/d2r", FileExtensions: []string{".d2s"}},
 			}}, d2rFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
-			d.watchedDirs["/saves/d2r"] = "d2r"
-			d.parseFailures["sentinel"] = parseFailure{gameID: "d2r"}
-			d.parseFailures["other"] = parseFailure{gameID: "other"}
+			d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
+			d.parseFailures[gamePath{"d2r", "sentinel"}] = parseFailure{gameID: "d2r"}
+			d.parseFailures[gamePath{"other", "other"}] = parseFailure{gameID: "other"}
 			publish(tc.manifest, tc.minDaemon)
 			if tc.badSignature {
 				files["/plugins/manifest.json.sig"] = []byte("bad")
@@ -139,8 +139,8 @@ func TestPluginAvailableSignedRefresh(t *testing.T) {
 				if countEventType(ws, "pluginDownloadFailed") != 1 {
 					t.Fatal("missing failure event")
 				}
-				if _, err := d.UpdatePlugins(ctx); err != nil {
-					t.Fatal(err)
+				if _, err := d.UpdatePlugins(ctx); err == nil {
+					t.Fatal("manual check masked transient failure")
 				}
 				checkUnchanged()
 				loader.fail = false
@@ -160,7 +160,7 @@ func TestPluginAvailableSignedRefresh(t *testing.T) {
 				countEventType(ws, "pluginUpdated") != 1 || len(d.pluginUpdateResetCh) != 0 ||
 				d.pluginGenerations["d2r"] != 1 || len(runner.calls) != 1 || runner.calls[0].GameID != "d2r" ||
 				loader.active != "parser 2" || !cache.HasVersion("d2r", "2") || len(d.parseFailures) != 1 ||
-				d.parseFailures["other"].gameID != "other" {
+				d.parseFailures[gamePath{"other", "other"}].gameID != "other" {
 				t.Fatalf(
 					"expected one v2 activation and rescan: update=%v calls=%v events=%v",
 					updated,

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -25,8 +26,10 @@ func TestRenderDialogHTMLContainsEmbeddedFonts(t *testing.T) {
 	}
 
 	// Fonts must be base64-encoded data URIs, not external URLs.
-	if !strings.Contains(html, "data:font/woff2;base64,") {
-		t.Error("rendered HTML should contain base64 font data URIs")
+	for _, font := range [][]byte{fontPressStart2P, fontRajdhani600, fontRajdhani700} {
+		if !strings.Contains(html, "data:font/woff2;base64,"+base64.StdEncoding.EncodeToString(font)) {
+			t.Error("missing or corrupted embedded font")
+		}
 	}
 
 	// Must not reference Google Fonts or any external URL.

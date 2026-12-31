@@ -10,10 +10,9 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/joshsymonds/savecraft-client/internal/envfile"
 	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
-
-var appName = "savecraft" // Overridden via ldflags alongside the daemon.
 
 const daemonBinaryName = "savecraftd.exe"
 
@@ -42,6 +41,10 @@ func buildStartDaemonFunc(logger *slog.Logger) func() error {
 		logger.Info("supervisor: spawning daemon", slog.String("path", daemonPath))
 
 		cmd := exec.Command(daemonPath, "run")
+		cmd.Env, err = envfile.ChildEnvironment(envfile.EnvFilePath(appName))
+		if err != nil {
+			return fmt.Errorf("prepare daemon environment: %w", err)
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
 		}

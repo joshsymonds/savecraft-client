@@ -9,7 +9,16 @@ import (
 	"testing"
 )
 
+func clearServiceEnvironment(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("SAVECRAFT_CACHE_DIR", "")
+}
+
 func TestUnitFileContent_SecurityDirectives(t *testing.T) {
+	clearServiceEnvironment(t)
 	cfg := Config{
 		Name:        "savecraft-daemon",
 		DisplayName: "Savecraft Daemon",
@@ -28,6 +37,7 @@ func TestUnitFileContent_SecurityDirectives(t *testing.T) {
 		"RestartSec=5",
 		"EnvironmentFile=-%h/.config/savecraft/env",
 		"ProtectSystem=strict",
+		"ProtectHome=read-only",
 		"ReadWritePaths=%h/.config/savecraft %h/.cache/savecraft /home/user/.local/bin",
 		"NoNewPrivileges=yes",
 		"PrivateTmp=yes",
@@ -56,6 +66,7 @@ func TestUnitFileContent_ExecStartUsesRunSubcommand(t *testing.T) {
 }
 
 func TestUnitFilePath(t *testing.T) {
+	clearServiceEnvironment(t)
 	cfg := Config{Name: "savecraft-daemon"}
 	path := unitFilePath(cfg)
 
@@ -67,6 +78,7 @@ func TestUnitFilePath(t *testing.T) {
 func TestInstall_WritesUnitAndCallsSystemctl(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	clearServiceEnvironment(t)
 
 	var commands []string
 	fakeRunner := func(name string, args ...string) ([]byte, error) {
@@ -117,58 +129,6 @@ func TestInstall_WritesUnitAndCallsSystemctl(t *testing.T) {
 	}
 }
 
-func TestUninstall_DisablesAndRemovesUnit(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	// Create a fake unit file to remove.
-	unitDir := filepath.Join(home, ".config", "systemd", "user")
-	if mkErr := os.MkdirAll(unitDir, 0o755); mkErr != nil {
-		t.Fatal(mkErr)
-	}
-
-	unitPath := filepath.Join(unitDir, "test-daemon.service")
-	if writeErr := os.WriteFile(unitPath, []byte("fake"), 0o644); writeErr != nil {
-		t.Fatal(writeErr)
-	}
-
-	var commands []string
-	fakeRunner := func(name string, args ...string) ([]byte, error) {
-		commands = append(commands, name+" "+strings.Join(args, " "))
-
-		return nil, nil
-	}
-
-	cfg := Config{Name: "test-daemon", AppName: "test"}
-
-	err := uninstall(cfg, fakeRunner)
-	if err != nil {
-		t.Fatalf("uninstall: %v", err)
-	}
-
-	// Verify unit file was removed.
-	if _, statErr := os.Stat(unitPath); !os.IsNotExist(statErr) {
-		t.Error("unit file should have been removed")
-	}
-
-	// Verify systemctl commands: disable, stop, daemon-reload.
-	if len(commands) != 3 {
-		t.Fatalf("expected 3 systemctl calls, got %d: %v", len(commands), commands)
-	}
-
-	if commands[0] != "systemctl --user disable test-daemon.service" {
-		t.Errorf("commands[0] = %q", commands[0])
-	}
-
-	if commands[1] != "systemctl --user stop test-daemon.service" {
-		t.Errorf("commands[1] = %q", commands[1])
-	}
-
-	if commands[2] != "systemctl --user daemon-reload" {
-		t.Errorf("commands[2] = %q", commands[2])
-	}
-}
-
 func TestServiceStart_CallsSystemctl(t *testing.T) {
 	var commands []string
 	fakeRunner := func(name string, args ...string) ([]byte, error) {
@@ -186,128 +146,6 @@ func TestServiceStart_CallsSystemctl(t *testing.T) {
 
 	if len(commands) != 1 || commands[0] != "systemctl --user start test-daemon.service" {
 		t.Errorf("commands = %v", commands)
-	}
-}
-
-func TestDoUninstall_RemovesEverything(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	// Create fake directories and binary.
-	configDir := filepath.Join(home, ".config", "test")
-	cacheDir := filepath.Join(home, ".cache", "test")
-	dataDir := filepath.Join(home, ".local", "share", "test")
-	binaryPath := filepath.Join(home, ".local", "bin", "test-daemon")
-
-	for _, dir := range []string{configDir, cacheDir, dataDir, filepath.Dir(binaryPath)} {
-		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
-			t.Fatal(mkErr)
-		}
-	}
-
-	// Write some files inside dirs to verify recursive removal.
-	os.WriteFile(filepath.Join(configDir, "env"), []byte("token=secret"), 0o600)
-	os.WriteFile(binaryPath, []byte("fake-binary"), 0o755)
-
-	// Create a fake systemd unit so uninstall has something to remove.
-	unitDir := filepath.Join(home, ".config", "systemd", "user")
-	os.MkdirAll(unitDir, 0o755)
-	os.WriteFile(filepath.Join(unitDir, "test-daemon.service"), []byte("fake"), 0o644)
-
-	var commands []string
-	fakeRunner := func(name string, args ...string) ([]byte, error) {
-		commands = append(commands, name+" "+strings.Join(args, " "))
-		return nil, nil
-	}
-
-	cfg := Config{Name: "test-daemon", AppName: "test"}
-	paths := UninstallPaths{
-		ConfigDir: configDir,
-		CacheDir:  cacheDir,
-		DataDir:   dataDir,
-		Binary:    binaryPath,
-	}
-
-	var buf strings.Builder
-	err := doUninstall(cfg, paths, &buf, fakeRunner)
-	if err != nil {
-		t.Fatalf("doUninstall: %v", err)
-	}
-
-	// Verify all directories and binary are gone.
-	for _, path := range []string{configDir, cacheDir, dataDir, binaryPath} {
-		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-			t.Errorf("path should have been removed: %s", path)
-		}
-	}
-
-	// Verify systemctl commands were called (disable, stop, daemon-reload).
-	if len(commands) != 3 {
-		t.Fatalf("expected 3 systemctl calls, got %d: %v", len(commands), commands)
-	}
-
-	// Verify output mentions each removal.
-	output := buf.String()
-	for _, want := range []string{"Removed OS service", configDir, cacheDir, dataDir, binaryPath} {
-		if !strings.Contains(output, want) {
-			t.Errorf("output missing %q\n\nFull output:\n%s", want, output)
-		}
-	}
-}
-
-func TestDoUninstall_MissingDirsAreWarnings(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	fakeRunner := func(_ string, _ ...string) ([]byte, error) {
-		return nil, nil
-	}
-
-	cfg := Config{Name: "test-daemon", AppName: "test"}
-	paths := UninstallPaths{
-		ConfigDir: filepath.Join(home, "nonexistent-config"),
-		CacheDir:  filepath.Join(home, "nonexistent-cache"),
-		DataDir:   filepath.Join(home, "nonexistent-data"),
-		Binary:    filepath.Join(home, "nonexistent-binary"),
-	}
-
-	var buf strings.Builder
-	err := doUninstall(cfg, paths, &buf, fakeRunner)
-	if err != nil {
-		t.Fatalf("doUninstall should not return error for missing paths: %v", err)
-	}
-
-	// RemoveAll on nonexistent dir succeeds (returns nil), so they show as "Removed".
-	// Remove on nonexistent binary also succeeds (we handle IsNotExist).
-	// The key assertion: no error returned.
-}
-
-func TestDoUninstall_EmptyLogDir_Skipped(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	configDir := filepath.Join(home, "config")
-	os.MkdirAll(configDir, 0o755)
-
-	fakeRunner := func(_ string, _ ...string) ([]byte, error) {
-		return nil, nil
-	}
-
-	cfg := Config{Name: "test-daemon", AppName: "test"}
-	paths := UninstallPaths{
-		ConfigDir: configDir,
-		LogDir:    "", // empty — should be skipped
-	}
-
-	var buf strings.Builder
-	err := doUninstall(cfg, paths, &buf, fakeRunner)
-	if err != nil {
-		t.Fatalf("doUninstall: %v", err)
-	}
-
-	output := buf.String()
-	if strings.Contains(output, "log") {
-		t.Errorf("should not mention log dir when empty\n\nFull output:\n%s", output)
 	}
 }
 
@@ -374,5 +212,184 @@ func TestControl_Restart(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("command runner was not called")
+	}
+}
+
+func TestMigrateLoginUnit(t *testing.T) {
+	clearServiceEnvironment(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := Config{Name: "testd", AppName: "test"}
+	run := func(string, ...string) ([]byte, error) { return nil, nil }
+	old := unitFilePath(cfg)
+	if err := install(cfg, home+"/.local/bin/testd", run); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", home+"/new config")
+	unit := unitFilePath(cfg)
+	wants := filepath.Dir(old) + "/default.target.wants/testd.service"
+	for range 2 {
+		if err := install(cfg, home+"/.local/bin/testd", run); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{old, wants} {
+			if target, err := filepath.EvalSymlinks(path); err != nil || target != unit {
+				t.Fatalf("%s resolves to %q (%v)", path, target, err)
+			}
+		}
+	}
+	// The next manager searches only the new root. Reinstall must
+	// retire both previous links before a later uninstall or login.
+	run = func(_ string, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "--property=UnitPath") {
+			return []byte(filepath.Dir(unit)), nil
+		}
+		return []byte("FragmentPath=" + unit + "\nActiveState=inactive\nDropInPaths=\n"), nil
+	}
+	if err := install(cfg, home+"/.local/bin/testd", run); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeLinuxService(cfg, run, t.TempDir(), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{unit, old, wants} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("left unit %s", path)
+		}
+	}
+}
+
+func TestRedirectedServicePaths(t *testing.T) {
+	for _, path := range []string{".cache/test", ".local/share/test/plugins", "custom", "custom/updates", "bin"} {
+		t.Run(path, func(t *testing.T) {
+			clearServiceEnvironment(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			if strings.HasPrefix(path, "custom") {
+				t.Setenv("SAVECRAFT_CACHE_DIR", home+"/custom")
+			}
+			link := filepath.Join(home, path)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(home, link); err != nil {
+				t.Fatal(err)
+			}
+			if err := install(
+				Config{Name: "testd", AppName: "test"},
+				home+"/bin/testd",
+				func(string, ...string) ([]byte, error) { return nil, nil },
+			); err == nil {
+				t.Fatal("allowed redirect")
+			}
+			if _, err := os.Stat(home + "/updates"); !os.IsNotExist(err) {
+				t.Error("created updates outside cache")
+			}
+		})
+	}
+}
+
+func TestServiceCacheChoice(t *testing.T) {
+	clearServiceEnvironment(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home+"/xdg")
+	t.Setenv("SAVECRAFT_CACHE_DIR", home+"/ambient")
+	cfg := Config{Name: "testd", AppName: "test"}
+	run := func(string, ...string) ([]byte, error) { return nil, nil }
+	env := home + "/xdg/test/env"
+	if err := os.MkdirAll(filepath.Dir(env), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, choice := range []struct{ value, want string }{
+		{`"` + home + `/chosen cache"`, home + "/chosen cache"},
+		{"", home + "/.local/share/test/plugins"},
+	} {
+		if err := os.WriteFile(env, []byte("SAVECRAFT_CACHE_DIR="+choice.value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := install(cfg, home+"/bin/testd", run); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(choice.want + "/updates"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(home + "/ambient"); !os.IsNotExist(err) {
+			t.Error("created shadowed cache")
+		}
+	}
+}
+
+func TestInstallPreservesCustomizedUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		xdg, legacy, retire bool
+	}{
+		{name: "default"},
+		{name: "migration", xdg: true},
+		{name: "retirement", xdg: true, legacy: true, retire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearServiceEnvironment(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			cfg := Config{Name: "testd", AppName: "savecraft"}
+			exe := home + "/my bin/testd"
+			login := unitFilePath(cfg)
+			content := UnitFileContent(cfg, exe)
+			if tc.legacy {
+				content = baselineUnit(cfg, exe)
+			}
+			content = strings.Replace(content, "Restart=always", "ExecStop=/bin/false\nRestart=always", 1)
+			writeFixture(t, login, content)
+			wants := wantsUnit(login)
+			linkFixture(t, wants, login)
+			if tc.xdg {
+				t.Setenv("XDG_CONFIG_HOME", home+"/new")
+			}
+			unit := unitFilePath(cfg)
+			calls := 0
+			err := install(cfg, exe, func(string, ...string) ([]byte, error) {
+				calls++
+				if tc.retire {
+					return []byte(filepath.Dir(unit)), nil
+				}
+				return nil, nil
+			})
+			if err == nil || calls != 0 {
+				t.Errorf("expected refusal before systemctl, got %v and %d calls", err, calls)
+			}
+			if got, readErr := os.ReadFile(login); readErr != nil || string(got) != content {
+				t.Errorf("customized unit changed or missing: %v", readErr)
+			}
+			if target, linkErr := os.Readlink(wants); linkErr != nil || target != login {
+				t.Errorf("enablement changed to %q: %v", target, linkErr)
+			}
+			if tc.xdg {
+				if _, statErr := os.Lstat(unit); !os.IsNotExist(statErr) {
+					t.Errorf("unexpected publication: %v", statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestInstallMigratesLegacyUnit(t *testing.T) {
+	clearServiceEnvironment(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := Config{Name: "testd", AppName: "savecraft"}
+	exe := home + "/bin/testd"
+	login := unitFilePath(cfg)
+	writeFixture(t, login, baselineUnit(cfg, exe))
+	linkFixture(t, wantsUnit(login), login)
+	t.Setenv("XDG_CONFIG_HOME", home+"/new")
+	if err := install(cfg, exe, func(string, ...string) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{login, wantsUnit(login)} {
+		if target, err := os.Readlink(path); err != nil || target != unitFilePath(cfg) {
+			t.Errorf("unexpected link %s -> %q: %v", path, target, err)
+		}
 	}
 }

@@ -2,56 +2,53 @@ package main
 
 import "testing"
 
-func TestToastSkipsWhenNoURL(t *testing.T) {
-	var calls int
+func assertFirstRunSkipped(t *testing.T, app *trayApp) {
+	t.Helper()
 
+	var calls int
 	original := toastFunc
 	toastFunc = func(_, _, _ string) error {
 		calls++
 		return nil
 	}
-	t.Cleanup(func() { toastFunc = original })
+	defer func() { toastFunc = original }()
 
-	app := &trayApp{}
+	// Block native Windows dialogs even on regression. Retiring the offer
+	// releases any queued dialog without displaying it.
+	app.dialog = make(chan struct{})
+	defer app.setLink(nil)
 
-	// No URL stored — should not fire.
+	notified, notice := app.notifiedFirstRun, app.lastNotice
 	app.maybeNotifyFirstRun()
 
 	if calls != 0 {
-		t.Fatalf("expected 0 toast calls with no URL, got %d", calls)
+		t.Errorf("expected 0 toast calls, got %d", calls)
 	}
-
-	if app.notifiedFirstRun {
-		t.Error("notifiedFirstRun should remain false when no URL")
+	// Both platforms record the notice before dispatching the toast or dialog.
+	if app.lastNotice != notice || app.pairedCh != nil {
+		t.Error("unexpected first-run notification scheduled")
 	}
-
-	// Empty URL — should not fire either.
-	empty := ""
-	app.linkURL.Store(&empty)
-	app.maybeNotifyFirstRun()
-
-	if calls != 0 {
-		t.Fatalf("expected 0 toast calls with empty URL, got %d", calls)
+	if app.notifiedFirstRun != notified {
+		t.Errorf("notifiedFirstRun changed from %t to %t", notified, app.notifiedFirstRun)
 	}
 }
 
+func TestToastSkipsWhenNoURL(t *testing.T) {
+	t.Run("no offer", func(t *testing.T) {
+		assertFirstRunSkipped(t, &trayApp{})
+	})
+
+	t.Run("empty URL", func(t *testing.T) {
+		link := testLink("ABC123")
+		link.LinkURL = ""
+		app := &trayApp{}
+		app.link.Store(link)
+		assertFirstRunSkipped(t, app)
+	})
+}
+
 func TestToastSkipsWhenAlreadyNotified(t *testing.T) {
-	var calls int
-
-	original := toastFunc
-	toastFunc = func(_, _, _ string) error {
-		calls++
-		return nil
-	}
-	t.Cleanup(func() { toastFunc = original })
-
 	app := &trayApp{notifiedFirstRun: true}
-	url := "https://my.savecraft.gg/link/ABC123"
-	app.linkURL.Store(&url)
-
-	app.maybeNotifyFirstRun()
-
-	if calls != 0 {
-		t.Fatalf("expected 0 toast calls when already notified, got %d", calls)
-	}
+	app.link.Store(testLink("ABC123"))
+	assertFirstRunSkipped(t, app)
 }

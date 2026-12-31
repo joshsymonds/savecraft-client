@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
 	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
+	"github.com/joshsymonds/savecraft-client/internal/wsconn"
 )
 
 func testLogger() *slog.Logger {
@@ -75,6 +77,7 @@ func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
 func testAllSaveRoots() []string { return []string{string(filepath.Separator)} }
 
 type fakeFS struct {
+	sizes         map[string]int64
 	files         map[string][]byte   // full path -> contents
 	dirs          map[string][]string // dir path -> file names
 	symlinks      map[string]string   // path -> resolved target (symlink escape tests)
@@ -107,6 +110,9 @@ func (f *fakeFS) Stat(path string) (fs.FileInfo, error) {
 	}
 	if _, ok := f.dirs[path]; ok {
 		return &fakeFileInfo{name: filepath.Base(path), dir: true}, nil
+	}
+	if size, ok := f.sizes[path]; ok {
+		return &fakeFileInfo{name: filepath.Base(path), size: size}, nil
 	}
 	if data, ok := f.files[path]; ok {
 		return &fakeFileInfo{name: filepath.Base(path), size: int64(len(data))}, nil
@@ -144,6 +150,18 @@ func (f *fakeFS) ReadFile(path string) ([]byte, error) {
 		return nil, os.ErrNotExist
 	}
 	return data, nil
+}
+
+func (f *fakeFS) ReadSave(_ context.Context, path string, dst []byte, _ func(string) bool) error {
+	b, err := f.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(b) != len(dst) {
+		return io.ErrUnexpectedEOF
+	}
+	copy(dst, b)
+	return nil
 }
 
 type fakeFileInfo struct {
@@ -298,7 +316,7 @@ func (r *fakeRunner) Run(
 }
 
 type fakeWSClient struct {
-	messages      chan []byte
+	messages      chan wsconn.Frame
 	connected     chan struct{}
 	sent          [][]byte
 	isConnected   bool
@@ -310,7 +328,7 @@ type fakeWSClient struct {
 
 func newFakeWSClient() *fakeWSClient {
 	return &fakeWSClient{
-		messages:  make(chan []byte, 10),
+		messages:  make(chan wsconn.Frame, 10),
 		connected: make(chan struct{}, 1),
 	}
 }
@@ -432,7 +450,7 @@ func TestParseAndPush_ParseFailureDeduplication(t *testing.T) {
 		r := &fakeRunner{errors: map[string]error{"d2r": errors.New("bad")}}
 		d := newDaemon(ws, r)
 		d.parseAndPush(context.Background(), "d2r", path, "bad.d2s", []byte("same"), true)
-		if _, ok := d.parseFailures[path]; ok {
+		if _, ok := d.parseFailures[gamePath{"d2r", path}]; ok {
 			t.Fatal("failed ParseFailed delivery recorded suppression")
 		}
 		d.parseAndPush(context.Background(), "d2r", path, "bad.d2s", []byte("same"), true)
@@ -451,32 +469,34 @@ func TestParseAndPush_DropsStalePluginGeneration(t *testing.T) {
 	d := New(d2rConfig(), &fakeFS{files: map[string][]byte{
 		"/saves/Hero.d2s": []byte("save"),
 	}}, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs = map[string]string{}
+	d.watchedDirs = map[string]map[string]bool{}
 	done := make(chan struct{})
 	go func() {
 		d.parseAndPush(context.Background(), "d2r", "/saves/Hero.d2s", "Hero.d2s", nil, true)
 		close(done)
 	}()
 	<-runner.started
-	d.pluginChanged(context.Background(), "d2r", d.cfg.Games["d2r"])
+	d.handlePluginReload(t.Context(), "d2r")
 	close(runner.release)
 	<-done
 	if got := countEventType(ws, "pushSave"); got != 0 {
 		t.Fatalf("stale pushSave count = %d, want 0", got)
 	}
-	if _, ok := d.lastPushedSectionHashes["/saves/Hero.d2s"]; ok {
+	if _, ok := d.lastPushedSectionHashes[gamePath{"d2r", "/saves/Hero.d2s"}]; ok {
 		t.Fatal("stale parse repopulated section cache")
 	}
-	if _, ok := d.parseFailures["/saves/Hero.d2s"]; ok {
+	if _, ok := d.parseFailures[gamePath{"d2r", "/saves/Hero.d2s"}]; ok {
 		t.Fatal("stale parse repopulated failure record")
 	}
 }
 
-func (ws *fakeWSClient) Messages() <-chan []byte    { return ws.messages }
-func (ws *fakeWSClient) Connected() <-chan struct{} { return ws.connected }
-func (ws *fakeWSClient) ForceReconnect()            {}
-func (ws *fakeWSClient) Close() error               { return nil }
-func (ws *fakeWSClient) IsConnected() bool          { return ws.isConnected }
+func (ws *fakeWSClient) receive(data []byte) { ws.messages <- wsconn.Frame{Data: data} }
+
+func (ws *fakeWSClient) Messages() <-chan wsconn.Frame { return ws.messages }
+func (ws *fakeWSClient) Connected() <-chan struct{}    { return ws.connected }
+func (ws *fakeWSClient) ForceReconnect()               {}
+func (ws *fakeWSClient) Close() error                  { return nil }
+func (ws *fakeWSClient) IsConnected() bool             { return ws.isConnected }
 
 // protoTypeName returns the oneof case name for a proto Message (e.g. "sourceOnline").
 func protoTypeName(msg *pb.Message) string {
@@ -688,10 +708,14 @@ func waitFor(t *testing.T, condition func() bool) {
 // --- Fixtures ---
 
 func newD2RState() *GameState {
+	return newFixtureState("d2r")
+}
+
+func newFixtureState(game string) *GameState {
 	return &GameState{
 		Identity: Identity{
 			SaveName: "Hammerdin",
-			GameID:   "d2r",
+			GameID:   game,
 			Extra:    map[string]any{"class": "Paladin", "level": float64(89)},
 		},
 		Summary: "Hammerdin, Level 89 Paladin",
@@ -731,7 +755,7 @@ func TestHandleFileEvent_RegexPatternGuard(t *testing.T) {
 	d := New(Config{Games: map[string]GameConfig{
 		"d2r": {FilePatterns: []string{"regex:^.+_[0-9]+$"}, Enabled: true},
 	}}, &fakeFS{}, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 	d.handleFileEvent(context.Background(), FileEvent{
 		Path: "/saves/d2r/Farmer_123456789_old",
 		Op:   FileModify,
@@ -963,8 +987,8 @@ func TestScanGame_NoMatchingFiles(t *testing.T) {
 	if !slices.Contains(types, "scanCompleted") {
 		t.Error("missing scanCompleted")
 	}
-	if !slices.Contains(types, "gameNotFound") {
-		t.Error("missing gameNotFound")
+	if slices.Contains(types, "gameNotFound") || !slices.Contains(types, "watching") {
+		t.Errorf("expected live empty watch, got %v", types)
 	}
 	if slices.Contains(types, "gameDetected") {
 		t.Error("unexpected gameDetected")
@@ -976,13 +1000,11 @@ func TestScanGame_NoMatchingFiles(t *testing.T) {
 func TestHandleFileEvent_ParseAndPush(t *testing.T) {
 	ws := newFakeWSClient()
 	runner := d2rRunner()
-	fsys := &fakeFS{
-		files: map[string][]byte{"/saves/d2r/Hammerdin.d2s": []byte("save data")},
-	}
+	fsys := d2rFS()
 	cfg := d2rConfig()
 
 	d := New(cfg, fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	d.handleFileEvent(context.Background(), FileEvent{
 		Path: "/saves/d2r/Hammerdin.d2s",
@@ -1010,7 +1032,7 @@ func TestHandleFileEvent_PreloadedDataBypassesReadFile(t *testing.T) {
 	cfg := d2rConfig()
 
 	d := New(cfg, fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	preloaded := []byte("preloaded save data")
 	d.handleFileEvent(context.Background(), FileEvent{
@@ -1033,20 +1055,22 @@ func TestHandleFileEvent_PreloadedDataBypassesReadFile(t *testing.T) {
 func TestHandleFileEvent_IgnoresNonMatchingExtension(t *testing.T) {
 	ws := newFakeWSClient()
 	cfg := d2rConfig()
+	files := d2rFS()
+	files.files["/saves/d2r/readme.txt"] = []byte("notes")
 
 	d := New(
-		cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{},
+		cfg, files, newFakeWatcher(), d2rRunner(),
 		ws, &fakePluginManager{}, nil, testLogger(),
 	)
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	d.handleFileEvent(context.Background(), FileEvent{
 		Path: "/saves/d2r/readme.txt",
 		Op:   FileModify,
 	})
 
-	if len(ws.sentEventTypes()) != 0 {
-		t.Error("should not send events for non-matching extension")
+	if files.readFileCount != 0 || len(ws.sentEventTypes()) != 0 {
+		t.Error("should not read or send events for non-matching extension")
 	}
 }
 
@@ -1057,7 +1081,7 @@ func TestHandleFileEvent_IgnoresRemove(t *testing.T) {
 		Config{}, &fakeFS{}, newFakeWatcher(), &fakeRunner{},
 		ws, &fakePluginManager{}, nil, testLogger(),
 	)
-	d.parseFailures["/saves/d2r/Hammerdin.d2s"] = parseFailure{gameID: "d2r"}
+	d.parseFailures[gamePath{"d2r", "/saves/d2r/Hammerdin.d2s"}] = parseFailure{gameID: "d2r"}
 	d.handleFileEvent(context.Background(), FileEvent{
 		Path: "/saves/d2r/Hammerdin.d2s",
 		Op:   FileRemove,
@@ -1066,7 +1090,7 @@ func TestHandleFileEvent_IgnoresRemove(t *testing.T) {
 	if len(ws.sentEventTypes()) != 0 {
 		t.Error("should not send events for file removal")
 	}
-	if _, ok := d.parseFailures["/saves/d2r/Hammerdin.d2s"]; ok {
+	if _, ok := d.parseFailures[gamePath{"d2r", "/saves/d2r/Hammerdin.d2s"}]; ok {
 		t.Fatal("file removal retained parse failure")
 	}
 }
@@ -1185,22 +1209,23 @@ func TestParseAndPush_PluginError(t *testing.T) {
 }
 
 func TestParseAndPush_FileReadError(t *testing.T) {
-	ws := newFakeWSClient()
-	// Present but unreadable (permission denied, sharing violation): unlike a
-	// vanished file, this IS reported — the save exists and could not be read.
-	fsys := &fakeFS{readErrs: map[string]error{"/saves/d2r/locked.d2s": os.ErrPermission}}
-	cfg := d2rConfig()
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.FromSlash("/saves/d2r/locked.d2s")
+		fsys := &fakeFS{
+			files:    map[string][]byte{path: {}},
+			readErrs: map[string]error{path: os.ErrPermission},
+		}
+		ws, runner := newFakeWSClient(), &fakeRunner{}
+		d := New(d2rConfig(), fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
+		d.parseAndPush(t.Context(), "d2r", path, filepath.Base(path), nil, false)
 
-	d := New(cfg, fsys, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, nil, testLogger())
-	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/locked.d2s", "locked.d2s", nil, false)
-
-	types := ws.sentEventTypes()
-	if !slices.Contains(types, "parseFailed") {
-		t.Error("missing parseFailed")
-	}
-	if slices.Contains(types, "pluginStatus") {
-		t.Error("unexpected pluginStatus -- runner should not have been called")
-	}
+		if fsys.readFileCount != 3 || len(runner.calls) != 0 {
+			t.Fatalf("reads=%d parses=%d, want three reads and no parse", fsys.readFileCount, len(runner.calls))
+		}
+		if events := ws.sentEventTypes(); !slices.Equal(events, []string{"parseFailed"}) {
+			t.Fatalf("expected one read failure, got %v", events)
+		}
+	})
 }
 
 func TestPushState_RejectsPartialSnapshot(t *testing.T) {
@@ -1425,7 +1450,7 @@ func TestConfigUpdate_DisablesGame(t *testing.T) {
 
 	d := New(cfg, d2rFS(), watcher, d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
 	d.allowedSaveRoots = testAllSaveRoots()
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_ConfigUpdate{ConfigUpdate: &pb.ConfigUpdate{
 		Games: map[string]*pb.GameConfig{
@@ -1458,7 +1483,7 @@ func TestConfigUpdate_RemovesGame(t *testing.T) {
 	cfg := d2rConfig()
 
 	d := New(cfg, d2rFS(), watcher, d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	// Send empty config -- d2r is no longer present.
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_ConfigUpdate{ConfigUpdate: &pb.ConfigUpdate{
@@ -1492,7 +1517,7 @@ func TestConfigUpdate_ChangesPath(t *testing.T) {
 
 	d := New(cfg, fsys, watcher, runner, ws, &fakePluginManager{}, nil, testLogger())
 	d.allowedSaveRoots = testAllSaveRoots()
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_ConfigUpdate{ConfigUpdate: &pb.ConfigUpdate{
 		Games: map[string]*pb.GameConfig{
@@ -1616,12 +1641,13 @@ func TestRun_FileEventTriggersParseAndPush(t *testing.T) {
 	watcher := newFakeWatcher()
 	runner := d2rRunner()
 	fsys := &fakeFS{
+		// Existing empty directory receives its first notification after startup.
+		dirs:  map[string][]string{"/saves/d2r": {}},
 		files: map[string][]byte{"/saves/d2r/Hammerdin.d2s": []byte("save data")},
 	}
 	cfg := d2rConfig()
 
 	d := New(cfg, fsys, watcher, runner, ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1630,7 +1656,7 @@ func TestRun_FileEventTriggersParseAndPush(t *testing.T) {
 	go func() { done <- d.Run(ctx) }()
 
 	waitFor(t, func() bool {
-		return slices.Contains(ws.sentEventTypes(), "sourceOnline")
+		return slices.Contains(ws.sentEventTypes(), "watching")
 	})
 
 	watcher.events <- FileEvent{Path: "/saves/d2r/Hammerdin.d2s", Op: FileModify}
@@ -1678,7 +1704,7 @@ func TestRun_WSCommandHandled(t *testing.T) {
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_RescanGame{RescanGame: &pb.RescanGame{
 		GameId: "d2r",
 	}}})
-	ws.messages <- cmd
+	ws.receive(cmd)
 
 	waitFor(t, func() bool {
 		return slices.Contains(ws.sentEventTypes(), "scanStarted")
@@ -1763,9 +1789,9 @@ func TestRun_EnsurePluginFailed_SkipsGame(t *testing.T) {
 	}
 }
 
-// --- Tests: zombie config removal on plugin failure ---
+// --- Tests: recovering enabled games after plugin failure ---
 
-func TestConfigUpdate_NewGame_PluginFailure_RemovesFromConfig(t *testing.T) {
+func TestConfigUpdate_NewGame_PluginFailure_RetriesEnrollment(t *testing.T) {
 	ws := newFakeWSClient()
 	fsys := d2rFS()
 	cfg := Config{SourceID: "deck", Version: "0.1.0", Games: map[string]GameConfig{}}
@@ -1788,9 +1814,15 @@ func TestConfigUpdate_NewGame_PluginFailure_RemovesFromConfig(t *testing.T) {
 	}}})
 	d.handleCommand(context.Background(), cmd)
 
-	// Game should be removed from config after plugin failure.
-	if _, ok := d.cfg.Games["d2r"]; ok {
-		t.Error("d2r should be removed from config after plugin download failure")
+	if len(d.watchedDirs) != 0 || configResultGame(t, ws, "d2r").Success {
+		t.Fatal("monitored before successful activation")
+	}
+	pm.ensureErr = nil
+	pm.updateResult = []pluginmgr.Activation{{GameID: "d2r", Version: "1"}}
+	if _, err := d.UpdatePlugins(t.Context()); err != nil ||
+		!d.watchedDirs["/saves/d2r"]["d2r"] ||
+		countEventType(ws, "parseCompleted") != 1 {
+		t.Fatalf("failed to restore enrollment: %v %v %v", err, d.watchedDirs, ws.sentEventTypes())
 	}
 
 	if !slices.Contains(ws.sentEventTypes(), "pluginDownloadFailed") {
@@ -1798,7 +1830,7 @@ func TestConfigUpdate_NewGame_PluginFailure_RemovesFromConfig(t *testing.T) {
 	}
 }
 
-func TestConfigUpdate_PathChange_PluginFailure_RemovesFromConfig(t *testing.T) {
+func TestConfigUpdate_PathChange_PluginFailure_RetriesEnrollment(t *testing.T) {
 	ws := newFakeWSClient()
 	watcher := newFakeWatcher()
 	fsys := &fakeFS{
@@ -1813,7 +1845,7 @@ func TestConfigUpdate_PathChange_PluginFailure_RemovesFromConfig(t *testing.T) {
 
 	d := New(cfg, fsys, watcher, d2rRunner(), ws, pm, nil, testLogger())
 	d.allowedSaveRoots = testAllSaveRoots()
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_ConfigUpdate{ConfigUpdate: &pb.ConfigUpdate{
 		Games: map[string]*pb.GameConfig{
@@ -1826,9 +1858,15 @@ func TestConfigUpdate_PathChange_PluginFailure_RemovesFromConfig(t *testing.T) {
 	}}})
 	d.handleCommand(context.Background(), cmd)
 
-	// Game should be removed from config after plugin failure on path change.
-	if _, ok := d.cfg.Games["d2r"]; ok {
-		t.Error("d2r should be removed from config after plugin download failure on path change")
+	if len(d.watchedDirs) != 0 || configResultGame(t, ws, "d2r").Success {
+		t.Fatal("monitored before successful activation")
+	}
+	pm.ensureErr = nil
+	pm.updateResult = []pluginmgr.Activation{{GameID: "d2r", Version: "1"}}
+	if _, err := d.UpdatePlugins(t.Context()); err != nil ||
+		!d.watchedDirs["/new/path"]["d2r"] ||
+		countEventType(ws, "parseCompleted") != 1 {
+		t.Fatalf("failed to restore enrollment: %v %v %v", err, d.watchedDirs, ws.sentEventTypes())
 	}
 
 	// Old path should have been unwatched.
@@ -1932,7 +1970,7 @@ func TestConfigResult_DisabledGame(t *testing.T) {
 		ws, &fakePluginManager{}, nil, testLogger(),
 	)
 	d.allowedSaveRoots = testAllSaveRoots()
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_ConfigUpdate{ConfigUpdate: &pb.ConfigUpdate{
 		Games: map[string]*pb.GameConfig{
@@ -1957,7 +1995,7 @@ func TestPushSaveResult_GameRemoved_UnwatchesAndRemoves(t *testing.T) {
 	cfg := d2rConfig()
 
 	d := New(cfg, d2rFS(), watcher, d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
 
 	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, true)
 	push := ws.sentProto("pushSave", 0).GetPushSave()
@@ -1994,9 +2032,9 @@ func TestPushSaveResult_GameRemoved_EvictsStickySaveNames(t *testing.T) {
 	cfg := d2rConfig()
 
 	d := New(cfg, d2rFS(), watcher, d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
-	d.watchedDirs["/saves/d2r"] = "d2r"
-	d.lastKnownSaveNames["/saves/d2r/Hammerdin.d2s"] = "Hammerdin"
-	d.lastKnownSaveNames["/saves/other/Sorceress.d2s"] = "Sorceress"
+	d.watchedDirs["/saves/d2r"] = map[string]bool{"d2r": true}
+	d.lastKnownSaveNames[gamePath{"d2r", "/saves/d2r/Hammerdin.d2s"}] = "Hammerdin"
+	d.lastKnownSaveNames[gamePath{"other", "/saves/other/Sorceress.d2s"}] = "Sorceress"
 
 	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, true)
 	push := ws.sentProto("pushSave", 0).GetPushSave()
@@ -2009,12 +2047,12 @@ func TestPushSaveResult_GameRemoved_EvictsStickySaveNames(t *testing.T) {
 	d.handleCommand(context.Background(), cmd)
 
 	// The sticky name under the unwatched game's directory should be evicted.
-	if _, ok := d.lastKnownSaveNames["/saves/d2r/Hammerdin.d2s"]; ok {
+	if _, ok := d.lastKnownSaveNames[gamePath{"d2r", "/saves/d2r/Hammerdin.d2s"}]; ok {
 		t.Error("lastKnownSaveNames still contains /saves/d2r/Hammerdin.d2s after GAME_REMOVED")
 	}
 
 	// The sticky name under an unrelated directory should survive.
-	if name, ok := d.lastKnownSaveNames["/saves/other/Sorceress.d2s"]; !ok || name != "Sorceress" {
+	if name, ok := d.lastKnownSaveNames[gamePath{"other", "/saves/other/Sorceress.d2s"}]; !ok || name != "Sorceress" {
 		t.Errorf("lastKnownSaveNames[/saves/other/Sorceress.d2s] = %q, %v, want \"Sorceress\", true", name, ok)
 	}
 }
@@ -2212,6 +2250,7 @@ func TestDiscoverGames_StardewGlobAndPattern(t *testing.T) {
 		Config{Games: map[string]GameConfig{}}, fsys, newFakeWatcher(), &fakeRunner{},
 		newFakeWSClient(), pm, nil, testLogger(),
 	)
+	d.allowedSaveRoots = []string{root}
 	d.discoverGames(context.Background())
 	fakeWS, ok := d.ws.(*fakeWSClient)
 	if !ok {
@@ -2530,9 +2569,39 @@ func TestHandleCommand_DiscoverGames(t *testing.T) {
 
 // --- Tests: daemon self-update ---
 
+func recordUpdateRestart(t *testing.T, d *Daemon, ws *fakeWSClient, cfg Config) func() {
+	t.Helper()
+	var calls []string
+	d.restartFunc = func(daemonPath, trayPath string) error {
+		calls = append(calls, "restart")
+		if daemonPath != cfg.BinaryPath || trayPath != cfg.TrayBinaryPath {
+			t.Errorf("restartFunc(%q, %q), want (%q, %q)", daemonPath, trayPath, cfg.BinaryPath, cfg.TrayBinaryPath)
+		}
+		if n := countEventType(ws, "sourceOffline"); n != 0 {
+			t.Errorf("sourceOffline count before restart = %d, want 0", n)
+		}
+		return nil
+	}
+	d.exitFunc = func(code int) {
+		calls = append(calls, fmt.Sprintf("exit(%d)", code))
+		if n := countEventType(ws, "sourceOffline"); n != 1 {
+			t.Errorf("sourceOffline count at exit = %d, want 1", n)
+		}
+	}
+	return func() {
+		t.Helper()
+		if want := []string{"restart", "exit(0)"}; !slices.Equal(calls, want) {
+			t.Errorf("update callbacks = %v, want %v", calls, want)
+		}
+		if n := countEventType(ws, "sourceOffline"); n != 1 {
+			t.Errorf("total sourceOffline count = %d, want 1", n)
+		}
+	}
+}
+
 func TestHandleCommand_DaemonUpdateAvailable(t *testing.T) {
 	ws := newFakeWSClient()
-	updater := &fakeUpdater{}
+	updater := &fakeUpdater{checkResult: &CheckResult{Daemon: &UpdateInfo{Version: "0.2.0"}}}
 	cfg := Config{
 		SourceID:   "deck",
 		Version:    "0.1.0",
@@ -2550,8 +2619,7 @@ func TestHandleCommand_DaemonUpdateAvailable(t *testing.T) {
 		updater,
 		testLogger(),
 	)
-	var exitCode int
-	d.exitFunc = func(code int) { exitCode = code }
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	cmd, _ := proto.Marshal(
 		&pb.Message{Payload: &pb.Message_SourceUpdateAvailable{SourceUpdateAvailable: &pb.SourceUpdateAvailable{
@@ -2562,6 +2630,7 @@ func TestHandleCommand_DaemonUpdateAvailable(t *testing.T) {
 		}}},
 	)
 	d.handleCommand(context.Background(), cmd)
+	d.waitForUpdates()
 
 	if !slices.Contains(ws.sentEventTypes(), "sourceUpdateStarted") {
 		t.Error("missing sourceUpdateStarted event")
@@ -2569,9 +2638,7 @@ func TestHandleCommand_DaemonUpdateAvailable(t *testing.T) {
 	if !slices.Contains(ws.sentEventTypes(), "sourceOffline") {
 		t.Error("missing sourceOffline after successful update")
 	}
-	if exitCode != 0 {
-		t.Errorf("exitFunc called with %d, want 0", exitCode)
-	}
+	checkRestart()
 
 	updater.mu.Lock()
 	calls := len(updater.applyCalls)
@@ -2589,7 +2656,10 @@ func TestHandleCommand_DaemonUpdateAvailable(t *testing.T) {
 
 func TestHandleCommand_DaemonUpdateFailed(t *testing.T) {
 	ws := newFakeWSClient()
-	updater := &fakeUpdater{applyErr: fmt.Errorf("disk full")}
+	updater := &fakeUpdater{
+		checkResult: &CheckResult{Daemon: &UpdateInfo{Version: "0.2.0"}},
+		applyErr:    fmt.Errorf("%w: disk full", ErrUpdateStorage),
+	}
 	cfg := Config{
 		SourceID:   "deck",
 		Version:    "0.1.0",
@@ -2617,6 +2687,7 @@ func TestHandleCommand_DaemonUpdateFailed(t *testing.T) {
 		}}},
 	)
 	d.handleCommand(context.Background(), cmd)
+	d.waitForUpdates()
 
 	if !slices.Contains(ws.sentEventTypes(), "sourceUpdateStarted") {
 		t.Error("missing sourceUpdateStarted event")
@@ -2630,8 +2701,8 @@ func TestHandleCommand_DaemonUpdateFailed(t *testing.T) {
 		t.Fatal("missing sourceUpdateFailed")
 	}
 	failed := msg.GetSourceUpdateFailed()
-	if failed.Message != "disk full" {
-		t.Errorf("message = %v, want 'disk full'", failed.Message)
+	if !strings.Contains(failed.Message, "disk space and permissions") {
+		t.Errorf("unexpected update diagnostic %q", failed.Message)
 	}
 }
 
@@ -2686,8 +2757,7 @@ func TestCheckSelfUpdate_StoresAndApplyPendingTriggers(t *testing.T) {
 	}
 
 	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	var exitCode int
-	d.exitFunc = func(code int) { exitCode = code }
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	// Phase 1: check stores but does not apply.
 	d.checkSelfUpdate(context.Background())
@@ -2702,7 +2772,7 @@ func TestCheckSelfUpdate_StoresAndApplyPendingTriggers(t *testing.T) {
 	updater.mu.Unlock()
 
 	// Phase 2: explicit apply triggers the update.
-	d.ApplyPendingUpdate(context.Background())
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	if !slices.Contains(ws.sentEventTypes(), "sourceUpdateStarted") {
 		t.Error("missing sourceUpdateStarted event after ApplyPendingUpdate")
@@ -2710,9 +2780,7 @@ func TestCheckSelfUpdate_StoresAndApplyPendingTriggers(t *testing.T) {
 	if !slices.Contains(ws.sentEventTypes(), "sourceOffline") {
 		t.Error("missing sourceOffline after ApplyPendingUpdate")
 	}
-	if exitCode != 0 {
-		t.Errorf("exitFunc called with %d, want 0", exitCode)
-	}
+	checkRestart()
 
 	updater.mu.Lock()
 	calls := len(updater.applyCalls)
@@ -2830,7 +2898,8 @@ func TestApplyDaemonUpdate_SingleFlight(t *testing.T) {
 	first := make(chan struct{})
 	go func() {
 		defer close(first)
-		d.applyDaemonUpdate(context.Background(), result)
+		d.StorePendingUpdate(result)
+		_, _ = d.ApplyPendingUpdate(context.Background())
 	}()
 	waitFor(t, func() bool {
 		updater.mu.Lock()
@@ -2844,7 +2913,8 @@ func TestApplyDaemonUpdate_SingleFlight(t *testing.T) {
 	second := make(chan struct{})
 	go func() {
 		defer close(second)
-		d.applyDaemonUpdate(context.Background(), result)
+		d.StorePendingUpdate(result)
+		_, _ = d.ApplyPendingUpdate(context.Background())
 	}()
 	waitFor(t, func() bool {
 		select {
@@ -2889,8 +2959,7 @@ func TestApplyDaemonUpdate_UpdatesTrayBinary(t *testing.T) {
 		updater,
 		testLogger(),
 	)
-	var exitCode int
-	d.exitFunc = func(code int) { exitCode = code }
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	result := &CheckResult{
 		Daemon: &UpdateInfo{
@@ -2904,7 +2973,8 @@ func TestApplyDaemonUpdate_UpdatesTrayBinary(t *testing.T) {
 			SHA256:  "def",
 		},
 	}
-	d.applyDaemonUpdate(context.Background(), result)
+	d.StorePendingUpdate(result)
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	updater.mu.Lock()
 	calls := len(updater.applyCalls)
@@ -2918,9 +2988,7 @@ func TestApplyDaemonUpdate_UpdatesTrayBinary(t *testing.T) {
 	if updater.applyCalls[1].BinaryPath != "/usr/local/bin/savecraft-tray" {
 		t.Errorf("second apply binaryPath = %s, want tray", updater.applyCalls[1].BinaryPath)
 	}
-	if exitCode != 0 {
-		t.Errorf("exitFunc called with %d, want 0", exitCode)
-	}
+	checkRestart()
 }
 
 func TestApplyDaemonUpdate_TrayFailureDoesNotBlockDaemon(t *testing.T) {
@@ -2959,7 +3027,8 @@ func TestApplyDaemonUpdate_TrayFailureDoesNotBlockDaemon(t *testing.T) {
 		Daemon: &UpdateInfo{Version: "0.2.0", URL: "https://example.com/daemon", SHA256: "abc"},
 		Tray:   &UpdateInfo{Version: "0.2.0", URL: "https://example.com/tray", SHA256: "def"},
 	}
-	d.applyDaemonUpdate(context.Background(), result)
+	d.StorePendingUpdate(result)
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	// Daemon update succeeded, so exit should still be called.
 	if !exitCalled {
@@ -3002,14 +3071,14 @@ func TestApplyDaemonUpdate_SkipsTrayWhenNoTrayPath(t *testing.T) {
 	}
 
 	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	var exitCode int
-	d.exitFunc = func(code int) { exitCode = code }
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	result := &CheckResult{
 		Daemon: &UpdateInfo{Version: "0.2.0", URL: "https://example.com/daemon", SHA256: "abc"},
 		Tray:   &UpdateInfo{Version: "0.2.0", URL: "https://example.com/tray", SHA256: "def"},
 	}
-	d.applyDaemonUpdate(context.Background(), result)
+	d.StorePendingUpdate(result)
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	updater.mu.Lock()
 	calls := len(updater.applyCalls)
@@ -3018,9 +3087,7 @@ func TestApplyDaemonUpdate_SkipsTrayWhenNoTrayPath(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("updater.Apply called %d times, want 1 (daemon only, no tray path)", calls)
 	}
-	if exitCode != 0 {
-		t.Errorf("exitFunc called with %d, want 0", exitCode)
-	}
+	checkRestart()
 }
 
 func TestApplyDaemonUpdate_CallsRestartFunc(t *testing.T) {
@@ -3035,57 +3102,14 @@ func TestApplyDaemonUpdate_CallsRestartFunc(t *testing.T) {
 	}
 
 	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	var exitCalled bool
-	d.exitFunc = func(code int) { exitCalled = true; _ = code }
-	var restartDaemonPath, restartTrayPath string
-	d.restartFunc = func(daemonPath, trayPath string) error {
-		restartDaemonPath = daemonPath
-		restartTrayPath = trayPath
-		return nil
-	}
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	result := &CheckResult{
 		Daemon: &UpdateInfo{Version: "0.2.0", URL: "https://example.com/daemon", SHA256: "abc"},
 	}
-	d.applyDaemonUpdate(context.Background(), result)
-
-	if restartDaemonPath != "/usr/local/bin/savecraft-daemon" {
-		t.Errorf("restartFunc daemonPath = %q, want /usr/local/bin/savecraft-daemon", restartDaemonPath)
-	}
-	if restartTrayPath != "/usr/local/bin/savecraft-tray" {
-		t.Errorf("restartFunc trayPath = %q, want /usr/local/bin/savecraft-tray", restartTrayPath)
-	}
-	if !exitCalled {
-		t.Error("exitFunc should be called after restart")
-	}
-}
-
-func TestApplyDaemonUpdate_CallsRestartFuncWithEmptyTray(t *testing.T) {
-	ws := newFakeWSClient()
-	updater := &fakeUpdater{}
-	cfg := Config{
-		SourceID:   "deck",
-		Version:    "0.1.0",
-		BinaryPath: "/usr/local/bin/savecraft-daemon",
-		Games:      map[string]GameConfig{},
-	}
-
-	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	d.exitFunc = func(int) {}
-	var restartTrayPath string
-	d.restartFunc = func(_, trayPath string) error {
-		restartTrayPath = trayPath
-		return nil
-	}
-
-	result := &CheckResult{
-		Daemon: &UpdateInfo{Version: "0.2.0", URL: "https://example.com/daemon", SHA256: "abc"},
-	}
-	d.applyDaemonUpdate(context.Background(), result)
-
-	if restartTrayPath != "" {
-		t.Errorf("restartFunc trayPath = %q, want empty string when TrayBinaryPath not set", restartTrayPath)
-	}
+	d.StorePendingUpdate(result)
+	_, _ = d.ApplyPendingUpdate(context.Background())
+	checkRestart()
 }
 
 func TestSendEvent_HeartbeatWireFormat(t *testing.T) {
@@ -3131,17 +3155,31 @@ func TestRun_AnnouncesOnFirstConnectSignal(t *testing.T) {
 	ws := newFakeWSClient()
 	ws.manualConnect = true // connection is not available yet
 	cfg := Config{
-		SourceID: "deck",
-		Version:  "0.1.0",
-		Games:    map[string]GameConfig{},
+		ConfigDir: t.TempDir(),
+		SourceID:  "deck",
+		Version:   "0.1.0",
+		Games:     map[string]GameConfig{},
 	}
 
 	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{},
 		ws, &fakePluginManager{}, nil, testLogger())
+	if d.configDir == defaultConfigDir() {
+		t.Fatal("readiness must use a disposable game cache")
+	}
+
+	ready := make(chan struct{})
+	d.SetLinkCallbacks(LinkCallbacks{OnReady: func() { close(ready) }})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- d.Run(ctx) }()
+
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("local readiness waited for a network connection")
+	}
 
 	// While disconnected, the daemon must not announce online and must not exit.
 	time.Sleep(50 * time.Millisecond)
@@ -3167,92 +3205,53 @@ func TestRun_AnnouncesOnFirstConnectSignal(t *testing.T) {
 }
 
 func TestRun_ReconnectReannounces(t *testing.T) {
-	ws := newFakeWSClient()
-	cfg := Config{
-		SourceID: "deck",
-		Version:  "0.1.0",
-		Games: map[string]GameConfig{
-			"d2r": {
-				SavePath:       "/saves/d2r",
-				Enabled:        true,
-				FileExtensions: []string{".d2s"},
-			},
-		},
-	}
-	fsys := &fakeFS{
-		dirs:  map[string][]string{"/saves/d2r": {"test.d2s"}},
-		files: map[string][]byte{"/saves/d2r/test.d2s": []byte("data")},
-	}
-
-	d := New(cfg, fsys, newFakeWatcher(), &fakeRunner{
-		results: map[string]*GameState{"d2r": newD2RState()},
-	}, ws, &fakePluginManager{}, nil, testLogger())
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- d.Run(ctx) }()
-
-	// Wait for initial sourceOnline.
-	waitFor(t, func() bool {
-		return slices.Contains(ws.sentEventTypes(), "sourceOnline")
-	})
-
-	// Count initial sourceOnline events.
-	initialCount := 0
-	for _, et := range ws.sentEventTypes() {
-		if et == "sourceOnline" {
-			initialCount++
+	synctest.Test(t, func(t *testing.T) {
+		f := newSyncFixture("d2r")
+		d, ws := f.d, f.ws
+		d.hasAnnounced = false
+		clear(d.watchedDirs)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- d.Run(ctx) }()
+		defer func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		ws.receive(ackBytes(t, f.push(t, 0)))
+		synctest.Wait()
+		if f.d.lastPushedSectionHashes[f.key()] == nil {
+			t.Fatal("initial receipt not handled")
 		}
-	}
-
-	waitFor(t, func() bool { return countEventType(ws, "pushSave") == 1 })
-	ws.messages <- ackBytes(t, ws.sentProto("pushSave", 0).GetPushSave())
-	waitFor(t, func() bool {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-		return len(d.lastPushedSectionHashes) == 1
-	})
-
-	// Simulate reconnect.
-	ws.connected <- struct{}{}
-
-	// Wait for second sourceOnline.
-	waitFor(t, func() bool {
-		count := 0
-		for _, et := range ws.sentEventTypes() {
-			if et == "sourceOnline" {
-				count++
+		ws.signalConnected()
+		// Wait for the event loop and worker to go idle after the quiet scan.
+		synctest.Wait()
+		if f.fs.readFileCount != 2 || len(f.runner.calls) != 1 {
+			t.Fatalf("reads %d, parses %d", f.fs.readFileCount, len(f.runner.calls))
+		}
+		counts := map[string]int{}
+		for _, frame := range ws.sent {
+			msg, err := decodeProto(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts[protoTypeName(msg)]++
+			if online := msg.GetSourceOnline(); online != nil &&
+				(online.Version != d.cfg.Version || online.Platform == "") {
+				t.Fatalf("bad announcement: %v", online)
 			}
 		}
-		return count > initialCount
-	})
-
-	// Verify re-announced after reconnect.
-	// The second sourceOnline should have version and platform but no sourceId.
-	onlineMsg := ws.sentProto("sourceOnline", 1)
-	if onlineMsg == nil {
-		t.Fatal("second sourceOnline event not found")
-	}
-	online := onlineMsg.GetSourceOnline()
-	if online.Version != "0.1.0" {
-		t.Errorf("reconnect sourceOnline version = %v, want 0.1.0", online.Version)
-	}
-
-	// On reconnect with unchanged games/files, only sourceOnline should be
-	// re-sent. All discovery, scan, watch, parse, and push messages should
-	// be suppressed because nothing changed.
-	for _, suppressed := range []string{
-		"gamesDiscovered", "scanStarted", "scanCompleted",
-		"gameDetected", "watching", "parseStarted", "parseCompleted", "pushSave",
-	} {
-		count := countEventType(ws, suppressed)
-		if count != 1 {
-			t.Errorf("%s sent %d times, want 1 (should not re-send on reconnect)", suppressed, count)
+		if counts["sourceOnline"] != 2 {
+			t.Fatal(counts)
 		}
-	}
-
-	cancel()
-	<-done
+		for _, event := range []string{"gamesDiscovered", "scanStarted", "scanCompleted", "gameDetected", "watching", "parseStarted", "parseCompleted", "pushSave"} {
+			if counts[event] != 1 {
+				t.Errorf("%s sent %d times, want 1", event, counts[event])
+			}
+		}
+	})
 }
 
 // --- Tests: link state ---
@@ -3320,31 +3319,6 @@ func TestHandleRefreshLinkCodeResult_UpdatesCodeAndCallsBack(t *testing.T) {
 	}
 }
 
-func TestRefreshLinkCodeResult_DeliversToPendingChannel(t *testing.T) {
-	ws := newFakeWSClient()
-	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
-
-	expiry := time.Now().Add(20 * time.Minute).Truncate(time.Second)
-	msg := &pb.Message{Payload: &pb.Message_RefreshLinkCodeResult{RefreshLinkCodeResult: &pb.RefreshLinkCodeResult{
-		LinkCode:  "111111",
-		ExpiresAt: timestamppb.New(expiry),
-	}}}
-	data, err := proto.Marshal(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.handleCommand(context.Background(), data)
-
-	select {
-	case result := <-d.pendingLinkCode:
-		if result.Code != "111111" {
-			t.Errorf("pending code = %q, want 111111", result.Code)
-		}
-	default:
-		t.Error("expected result on pendingLinkCode channel")
-	}
-}
-
 func TestMaybeRefreshLinkCode_SendsWhenNearExpiry(t *testing.T) {
 	ws := newFakeWSClient()
 	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
@@ -3393,15 +3367,24 @@ func TestRequestUnlink_SendsAndBlocksForResult(t *testing.T) {
 	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
 
 	ws.isConnected = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	d.handleSourceLinked(t.Context(), "")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-
 	expiry := time.Now().Add(20 * time.Minute).Truncate(time.Second)
 
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		d.pendingLinkCode <- linkCodeResult{Code: "999999", ExpiresAt: expiry}
+		for ctx.Err() == nil {
+			if slices.Contains(ws.sentEventTypes(), "unlinkSource") {
+				// A duplicate from the old account must not complete the repair.
+				d.handleSourceLinked(ctx, "")
+				d.handleRefreshLinkCodeResult(
+					ctx,
+					&pb.RefreshLinkCodeResult{LinkCode: "999999", ExpiresAt: timestamppb.New(expiry)},
+				)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}()
 
 	code, gotExpiry, err := d.RequestUnlink(ctx)
@@ -3415,28 +3398,19 @@ func TestRequestUnlink_SendsAndBlocksForResult(t *testing.T) {
 		t.Errorf("expiry = %v, want %v", gotExpiry, expiry)
 	}
 
+	if d.linked {
+		t.Fatal("manual re-pair left the daemon linked")
+	}
+	d.mu.Lock()
+	d.linkExpiry = time.Now().Add(-time.Minute)
+	d.mu.Unlock()
+	d.maybeRefreshLinkCode(ctx)
+	if countEventType(ws, "unlinkSource") != 1 || countEventType(ws, "refreshLinkCode") != 1 {
+		t.Fatal("expected one manual unlink followed by refresh only")
+	}
 	types := ws.sentEventTypes()
 	if !slices.Contains(types, "unlinkSource") {
 		t.Errorf("expected unlinkSource sent, got %v", types)
-	}
-}
-
-func TestRequestUnlink_TimesOut(t *testing.T) {
-	ws := newFakeWSClient()
-	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
-
-	ws.isConnected = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	// No goroutine delivers to pendingLinkCode — context should expire.
-	_, _, err := d.RequestUnlink(ctx)
-	if err == nil {
-		t.Fatal("expected error from RequestUnlink with expired context")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("err = %v, want context.DeadlineExceeded", err)
 	}
 }
 
@@ -3471,38 +3445,6 @@ func TestParseAndPush_FirstParseAlwaysPushes(t *testing.T) {
 	types := ws.sentEventTypes()
 	if !slices.Contains(types, "pushSave") {
 		t.Error("first parse should always produce pushSave")
-	}
-}
-
-func TestParseAndPush_SkipsPushWhenOutputUnchanged(t *testing.T) {
-	ws := newFakeWSClient()
-	runner := d2rRunner()
-	fsys := d2rFS()
-	cfg := d2rConfig()
-
-	d := New(cfg, fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-
-	// First parse — should push.
-	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
-	ackPush(t, d, ws, 0)
-
-	pushCount1 := countEventType(ws, "pushSave")
-	if pushCount1 != 1 {
-		t.Fatalf("after first parse: pushSave count = %d, want 1", pushCount1)
-	}
-
-	// Second parse with identical output — should skip push.
-	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", []byte("edited"), false)
-
-	pushCount2 := countEventType(ws, "pushSave")
-	if pushCount2 != 1 {
-		t.Errorf("after second identical parse: pushSave count = %d, want 1 (should skip)", pushCount2)
-	}
-
-	// parseStarted still fires (we still parse, just skip the push).
-	parseStartedCount := countEventType(ws, "parseStarted")
-	if parseStartedCount != 2 {
-		t.Errorf("parseStarted count = %d, want 2", parseStartedCount)
 	}
 }
 
@@ -3565,7 +3507,7 @@ func TestParseAndPush_HashUpdatedOnlyAfterSuccessfulPush(t *testing.T) {
 		if len(d.lastPushedSectionHashes) != 1 {
 			t.Fatalf("lastPushedSectionHashes has %d entries, want 1", len(d.lastPushedSectionHashes))
 		}
-		cached, ok := d.lastPushedSectionHashes["/saves/d2r/Hammerdin.d2s"]
+		cached, ok := d.lastPushedSectionHashes[gamePath{"d2r", "/saves/d2r/Hammerdin.d2s"}]
 		if !ok {
 			t.Fatal("lastPushedSectionHashes missing entry for /saves/d2r/Hammerdin.d2s")
 		}
@@ -3592,7 +3534,7 @@ func TestParseAndPush_HashUpdatedOnlyAfterSuccessfulPush(t *testing.T) {
 	})
 }
 
-func TestParseAndPush_OnlyChangedSectionsSent(t *testing.T) {
+func TestParseAndPush_EditIncludesUnchangedSectionsWithoutRemoteRevision(t *testing.T) {
 	ws := newFakeWSClient()
 
 	state1 := &GameState{
@@ -3645,32 +3587,14 @@ func TestParseAndPush_OnlyChangedSectionsSent(t *testing.T) {
 	runner.results["magic"] = state2
 	runner.mu.Unlock()
 
-	// Second push — only game_log should be sent.
+	// Another device may have replaced the baseline. Send the full current snapshot.
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
 
 	push2 := ws.sentProto("pushSave", 1)
 	if push2 == nil {
 		t.Fatal("second push not sent")
 	}
-	ps2 := push2.GetPushSave()
-	if len(ps2.Sections) != 1 {
-		t.Errorf("second push: got %d sections, want 1 (only changed)", len(ps2.Sections))
-	}
-	if ps2.Sections[0].Name != "game_log" {
-		t.Errorf("second push: section name = %q, want %q", ps2.Sections[0].Name, "game_log")
-	}
-
-	// AllSectionNames should always contain all 3 names, even on partial push.
-	allNames := ps2.GetAllSectionNames()
-	if len(allNames) != 3 {
-		t.Errorf("second push: AllSectionNames has %d entries, want 3", len(allNames))
-	}
-	wantNames := map[string]bool{"decks": true, "game_log": true, "rank": true}
-	for _, n := range allNames {
-		if !wantNames[n] {
-			t.Errorf("unexpected section name in AllSectionNames: %q", n)
-		}
-	}
+	checkSnapshotSections(t, push2.GetPushSave(), state2.Sections)
 }
 
 // TestParseAndPush_CrossIdentityDelta_FullPushOnIdentityChange guards against
@@ -3868,12 +3792,7 @@ func TestParseAndPush_StickyIdentity_EmptySaveNameDeltasAgainstLastKnownName(t *
 	if ps2.Identity.Name != "Player A" {
 		t.Errorf("second push saveName = %q, want %q (sticky substitution)", ps2.Identity.Name, "Player A")
 	}
-	if got := len(ps2.Sections); got != 1 {
-		t.Fatalf("second push: got %d sections, want 1 (delta against the same save, not a fork)", got)
-	}
-	if ps2.Sections[0].Name != "rank" {
-		t.Errorf("second push changed section = %q, want %q", ps2.Sections[0].Name, "rank")
-	}
+	checkSnapshotSections(t, ps2, runner.results["magic"].Sections)
 }
 
 // TestParseAndPush_EmptySaveNameFallsBackToUnknownPlayer covers the case
@@ -4080,27 +3999,27 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 	}
 	pm := &fakePluginManager{updateResult: []pluginmgr.Activation{{GameID: "d2r"}}}
 	d := New(Config{Games: map[string]GameConfig{
-		"d2r": {SavePath: "/saves", FileExtensions: []string{".d2s"}},
+		"d2r": {SavePath: "/saves", FileExtensions: []string{".d2s"}, Enabled: true},
 	}}, fsys, newFakeWatcher(), runner, ws, pm, nil, testLogger())
-	d.watchedDirs["/saves"] = "d2r"
+	d.watchedDirs["/saves"] = map[string]bool{"d2r": true}
 	d.parseAndPush(t.Context(), "d2r", "/saves/Hero.d2s", "Hero.d2s", nil, true)
 	ackPush(t, d, ws, 0)
 	if got := countEventType(ws, "pushSave"); got != 1 {
 		t.Fatalf("initial pushSave count = %d, want 1", got)
 	}
-	d.lastPushedSectionHashes["/other/save"] = &sectionHashCache{
+	d.lastPushedSectionHashes[gamePath{"other", "/other/save"}] = &sectionHashCache{
 		gameID: "other", saveName: "Other", hashes: map[string][32]byte{"x": {1}},
 	}
-	d.parseFailures["/saves/Hero.d2s"] = parseFailure{gameID: "d2r"}
-	d.parseFailures["/other/save"] = parseFailure{gameID: "other"}
+	d.parseFailures[gamePath{"d2r", "/saves/Hero.d2s"}] = parseFailure{gameID: "d2r"}
+	d.parseFailures[gamePath{"other", "/other/save"}] = parseFailure{gameID: "other"}
 	if _, err := d.UpdatePlugins(context.Background()); err != nil {
 		t.Fatalf("UpdatePlugins() error: %v", err)
 	}
 	ackPush(t, d, ws, 1)
-	if _, ok := d.lastPushedSectionHashes["/saves/Hero.d2s"]; !ok {
+	if _, ok := d.lastPushedSectionHashes[gamePath{"d2r", "/saves/Hero.d2s"}]; !ok {
 		t.Fatal("expected rescanned save to repopulate its cache")
 	}
-	if _, ok := d.lastPushedSectionHashes["/other/save"]; !ok {
+	if _, ok := d.lastPushedSectionHashes[gamePath{"other", "/other/save"}]; !ok {
 		t.Fatal("plugin change deleted another game's cache")
 	}
 	if got := countEventType(ws, "pushSave"); got != 2 {
@@ -4110,19 +4029,19 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 	if len(second.Sections) != 2 || len(second.AllSectionNames) != 2 {
 		t.Fatalf("plugin repush sections = %d names = %d, want 2/2", len(second.Sections), len(second.AllSectionNames))
 	}
-	if _, ok := d.parseFailures["/saves/Hero.d2s"]; ok {
+	if _, ok := d.parseFailures[gamePath{"d2r", "/saves/Hero.d2s"}]; ok {
 		t.Fatal("plugin change retained changed game's parse failure")
 	}
-	if _, ok := d.parseFailures["/other/save"]; !ok {
+	if _, ok := d.parseFailures[gamePath{"other", "/other/save"}]; !ok {
 		t.Fatal("plugin change deleted another game's parse failure")
 	}
 	if len(runner.calls) != 2 {
 		t.Fatalf("rescan runner calls = %d, want 2", len(runner.calls))
 	}
-	d.lastPushedSectionHashes["/saves/Hero.d2s"] = &sectionHashCache{gameID: "d2r"}
+	d.lastPushedSectionHashes[gamePath{"d2r", "/saves/Hero.d2s"}] = &sectionHashCache{gameID: "d2r"}
 	delete(d.watchedDirs, "/saves")
 	d.handlePluginAvailable(context.Background(), &pb.PluginAvailable{GameId: "d2r", Version: "2.0.0"})
-	if _, ok := d.lastPushedSectionHashes["/saves/Hero.d2s"]; ok {
+	if _, ok := d.lastPushedSectionHashes[gamePath{"d2r", "/saves/Hero.d2s"}]; ok {
 		t.Fatal("server-notified plugin change retained cache entry")
 	}
 }
@@ -4132,10 +4051,10 @@ func TestUnwatchGameEvictsParseFailures(t *testing.T) {
 		Config{}, &fakeFS{dirs: map[string][]string{"/saves": {"a.sav"}}},
 		newFakeWatcher(), &fakeRunner{}, newFakeWSClient(), nil, nil, testLogger(),
 	)
-	d.parseFailures["/saves/a.sav"] = parseFailure{gameID: "game"}
-	d.lastPushedSectionHashes["/saves/a.sav"] = &sectionHashCache{gameID: "game"}
-	d.unwatchGame(context.Background(), "/saves")
-	if _, ok := d.parseFailures["/saves/a.sav"]; ok {
+	d.parseFailures[gamePath{"game", "/saves/a.sav"}] = parseFailure{gameID: "game"}
+	d.lastPushedSectionHashes[gamePath{"game", "/saves/a.sav"}] = &sectionHashCache{gameID: "game"}
+	d.unwatchGame(context.Background(), "game")
+	if _, ok := d.parseFailures[gamePath{"game", "/saves/a.sav"}]; ok {
 		t.Fatal("unwatch retained parse failure")
 	}
 }
@@ -4143,18 +4062,17 @@ func TestUnwatchGameEvictsParseFailures(t *testing.T) {
 // TestUnwatchGame_DirectoryUnit_EvictsSnapshotHashAndRedispatches closes the
 // Q3 coverage gap: scanning a palworld-style directory-unit fixture seeds
 // lastPushedSectionHashes for the resolved save directory (see
-// dispatchDirectoryUnit); unwatchGame must evict that entry
-// (evictUnwatchedPathCaches already handles lastPushedSectionHashes, but
-// nothing exercised the directory-unit path specifically), and a later
+// dispatchDirectoryUnit). unwatchGame must evict that entry and a later
 // re-scan with byte-identical on-disk content must still re-dispatch, since
 // the aggregate dedup has nothing left to compare against.
 func TestUnwatchGame_DirectoryUnit_EvictsSnapshotHashAndRedispatches(t *testing.T) {
 	ws := newFakeWSClient()
-	runner := &fakeRunner{results: map[string]*GameState{"palworld": newD2RState()}}
+	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	d.scanGame(context.Background(), "palworld", cfg.Games["palworld"], false)
 	if len(runner.calls) != 1 {
 		t.Fatalf("setup: runner called %d times, want 1", len(runner.calls))
@@ -4162,16 +4080,16 @@ func TestUnwatchGame_DirectoryUnit_EvictsSnapshotHashAndRedispatches(t *testing.
 
 	ackPush(t, d, ws, 0)
 	d.mu.RLock()
-	_, seeded := d.lastPushedSectionHashes[palworldSaveDir]
+	_, seeded := d.lastPushedSectionHashes[gamePath{"palworld", palworldSaveDir}]
 	d.mu.RUnlock()
 	if !seeded {
 		t.Fatal("setup: lastPushedSectionHashes not seeded by the initial scan")
 	}
 
-	d.unwatchGame(context.Background(), cfg.Games["palworld"].SavePath)
+	d.unwatchGame(context.Background(), "palworld")
 
 	d.mu.RLock()
-	_, stillThere := d.lastPushedSectionHashes[palworldSaveDir]
+	_, stillThere := d.lastPushedSectionHashes[gamePath{"palworld", palworldSaveDir}]
 	d.mu.RUnlock()
 	if stillThere {
 		t.Error("unwatchGame did not evict the directory-unit snapshot hash")
@@ -4537,8 +4455,7 @@ func TestApplyPendingUpdate_ConsumesStoredResult(t *testing.T) {
 	}
 
 	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	var exitCode int
-	d.exitFunc = func(code int) { exitCode = code }
+	checkRestart := recordUpdateRestart(t, d, ws, cfg)
 
 	// Store a pending update.
 	d.StorePendingUpdate(&CheckResult{
@@ -4550,7 +4467,7 @@ func TestApplyPendingUpdate_ConsumesStoredResult(t *testing.T) {
 		},
 	})
 
-	d.ApplyPendingUpdate(context.Background())
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	// Should have applied.
 	updater.mu.Lock()
@@ -4568,9 +4485,7 @@ func TestApplyPendingUpdate_ConsumesStoredResult(t *testing.T) {
 		t.Errorf("PendingVersion() after apply = %q, want empty", v)
 	}
 
-	if exitCode != 0 {
-		t.Errorf("exitFunc called with %d, want 0", exitCode)
-	}
+	checkRestart()
 }
 
 func TestApplyPendingUpdate_NoopWhenNoPending(t *testing.T) {
@@ -4585,7 +4500,7 @@ func TestApplyPendingUpdate_NoopWhenNoPending(t *testing.T) {
 	d.exitFunc = func(_ int) {}
 
 	// Call with no pending update — should be a no-op.
-	d.ApplyPendingUpdate(context.Background())
+	_, _ = d.ApplyPendingUpdate(context.Background())
 
 	updater.mu.Lock()
 	calls := len(updater.applyCalls)
@@ -4596,52 +4511,29 @@ func TestApplyPendingUpdate_NoopWhenNoPending(t *testing.T) {
 }
 
 func TestCheckSelfUpdate_AutoApplyTimerFires(t *testing.T) {
-	// Shorten the grace period for testing.
-	orig := autoApplyGracePeriod
-	autoApplyGracePeriod = 50 * time.Millisecond
-	t.Cleanup(func() { autoApplyGracePeriod = orig })
+	synctest.Test(t, func(t *testing.T) {
+		updater := &fakeUpdater{checkResult: &CheckResult{Daemon: &UpdateInfo{Version: "0.4.0"}}}
+		cfg := Config{Version: "0.2.0", BinaryPath: "daemon"}
+		d := New(cfg, nil, nil, nil, newFakeWSClient(), nil, updater, testLogger())
+		stops := 0
+		d.SetUpdateShutdown(func() { stops++ })
+		d.checkSelfUpdate(t.Context())
 
-	ws := newFakeWSClient()
-	updater := &fakeUpdater{
-		checkResult: &CheckResult{
-			Daemon: &UpdateInfo{
-				Version:      "0.4.0",
-				URL:          "https://example.com/daemon",
-				SignatureURL: "https://example.com/daemon.sig",
-				SHA256:       "deadbeef",
-			},
-		},
-	}
-
-	cfg := Config{
-		SourceID:   "deck",
-		Version:    "0.2.0",
-		BinaryPath: "/usr/local/bin/savecraft-daemon",
-		Games:      map[string]GameConfig{},
-	}
-
-	d := New(cfg, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, &fakePluginManager{}, updater, testLogger())
-	d.exitFunc = func(_ int) {}
-
-	d.checkSelfUpdate(context.Background())
-
-	// Pending update should be stored immediately.
-	if v := d.PendingVersion(); v != "0.4.0" {
-		t.Fatalf("PendingVersion() = %q, want 0.4.0", v)
-	}
-
-	// Wait for the auto-apply timer to fire and Apply to be called.
-	// We wait on applyCalls rather than PendingVersion because PendingVersion
-	// clears before Apply is invoked, causing a race.
-	waitFor(t, func() bool {
+		time.Sleep(15*time.Minute - time.Nanosecond)
+		synctest.Wait()
 		updater.mu.Lock()
-		n := len(updater.applyCalls)
+		early := len(updater.applyCalls)
 		updater.mu.Unlock()
-		return n == 1
+		if d.PendingVersion() != "0.4.0" || early != 0 {
+			t.Fatal("update did not remain pending for the full grace period")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(updater.applyCalls) != 1 || updater.applyCalls[0].Info.Version != "0.4.0" ||
+			stops != 1 || d.PendingVersion() != "" {
+			t.Fatalf("automatic update: %+v, stops %d, pending %q", updater.applyCalls, stops, d.PendingVersion())
+		}
 	})
-	if updater.applyCalls[0].Info.Version != "0.4.0" {
-		t.Errorf("applied version = %s, want 0.4.0", updater.applyCalls[0].Info.Version)
-	}
 }
 
 func TestCheckSelfUpdate_NoTimerWhenNoUpdate(t *testing.T) {
@@ -4839,7 +4731,7 @@ func readTarEntries(t *testing.T, tarBytes []byte) (names []string, contents map
 
 // TestReadThenTarDirectoryUnitMembers_MembersRelativeSortedExcluded covers
 // the tar dispatch success criteria directly, through the P3-split pipeline
-// (directoryUnitMembers walk -> readDirectoryUnitMembers hash-only pass ->
+// (directoryUnitMembers walk -> planDirectoryUnitMembers size check ->
 // tarFromDirUnitMembers) that replaced the old monolithic
 // buildDirectoryUnitTar: member paths relative to the save root,
 // deterministic sorted order, correct contents, the excluded backup/
@@ -4850,21 +4742,21 @@ func TestReadThenTarDirectoryUnitMembers_MembersRelativeSortedExcluded(t *testin
 		newFakeWSClient(), &fakePluginManager{}, nil, testLogger(),
 	)
 
-	relPaths := d.directoryUnitMembers(palworldSaveDir, palworldMembers(), []string{"backup"})
+	relPaths := d.directoryUnitMembers(t.Context(), palworldSaveDir, palworldMembers(), []string{"backup"})
 	want := []string{"Level.sav", "LevelMeta.sav", "Players/player1.sav"}
 	if !slices.Equal(relPaths, want) {
 		t.Fatalf("directoryUnitMembers = %v, want %v (sorted, relative to save root)", relPaths, want)
 	}
 
-	members, err := d.readDirectoryUnitMembers(context.Background(), palworldSaveDir, relPaths)
+	members, err := d.planDirectoryUnitMembers(context.Background(), palworldSaveDir, relPaths)
 	if err != nil {
-		t.Fatalf("readDirectoryUnitMembers: %v", err)
+		t.Fatalf("planDirectoryUnitMembers: %v", err)
 	}
 	if len(members) != 3 {
 		t.Fatalf("members = %d entries, want 3", len(members))
 	}
 
-	tarBytes, err := tarFromDirUnitMembers(members)
+	tarBytes, _, err := d.tarFromDirUnitMembers(t.Context(), palworldSaveDir, members)
 	if err != nil {
 		t.Fatalf("tarFromDirUnitMembers: %v", err)
 	}
@@ -4884,38 +4776,14 @@ func TestReadThenTarDirectoryUnitMembers_MembersRelativeSortedExcluded(t *testin
 	}
 }
 
-// TestReadDirectoryUnitMembers_MemberOverSizeCapSkipped proves S3: a single
-// member whose content exceeds dirUnitMemberSizeCap is skipped (logged
-// warning) rather than aborting the whole read, and a normal-sized sibling
-// member still comes through.
-func TestReadDirectoryUnitMembers_MemberOverSizeCapSkipped(t *testing.T) {
-	logger, records := newRecordingLogger()
-	oversized := make([]byte, dirUnitMemberSizeCap+1)
+func TestMemberOverSizeCapRejectsEntireUnit(t *testing.T) {
 	fsys := &fakeFS{
-		dirs: map[string][]string{"/saves/unit": {"Big.sav", "Small.sav"}},
-		files: map[string][]byte{
-			"/saves/unit/Big.sav":   oversized,
-			"/saves/unit/Small.sav": []byte("small"),
-		},
+		sizes: map[string]int64{"/saves/unit/Big.sav": dirUnitMemberSizeCap + 1, "/saves/unit/Small.sav": 5},
 	}
-	d := New(Config{}, fsys, newFakeWatcher(), &fakeRunner{}, newFakeWSClient(), &fakePluginManager{}, nil, logger)
-
-	members, err := d.readDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"Big.sav", "Small.sav"})
-	if err != nil {
-		t.Fatalf("readDirectoryUnitMembers: %v", err)
-	}
-	if len(members) != 1 || members[0].rel != "Small.sav" {
-		t.Fatalf("members = %+v, want only Small.sav (Big.sav must be skipped for exceeding the size cap)", members)
-	}
-
-	var warned bool
-	for _, r := range records() {
-		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "size cap") {
-			warned = true
-		}
-	}
-	if !warned {
-		t.Error("expected a logged warning for the over-cap member")
+	d := New(Config{}, fsys, newFakeWatcher(), &fakeRunner{}, newFakeWSClient(), nil, nil, testLogger())
+	_, err := d.planDirectoryUnitMembers(t.Context(), "/saves/unit", []string{"Big.sav", "Small.sav"})
+	if !errors.Is(err, errArchiveSize) || fsys.readFileCount != 0 {
+		t.Fatalf("reads=%d error=%v", fsys.readFileCount, err)
 	}
 }
 
@@ -4925,13 +4793,13 @@ func TestReadDirectoryUnitMembers_MemberOverSizeCapSkipped(t *testing.T) {
 // under the per-member cap (exactly at it, in fact) and would otherwise be
 // accepted.
 func TestReadDirectoryUnitMembers_TotalOverCapAborts(t *testing.T) {
-	atCap := make([]byte, dirUnitMemberSizeCap) // exactly at the per-member cap: allowed individually
+	const atCap = dirUnitMemberSizeCap
 	fsys := &fakeFS{
 		dirs: map[string][]string{"/saves/unit": {"A.sav", "B.sav", "C.sav"}},
-		files: map[string][]byte{
+		sizes: map[string]int64{
 			"/saves/unit/A.sav": atCap,
 			"/saves/unit/B.sav": atCap,
-			"/saves/unit/C.sav": []byte("x"), // tips the running total past dirUnitTotalSizeCap
+			"/saves/unit/C.sav": 1, // tips the running total past dirUnitTotalSizeCap
 		},
 	}
 	d := New(
@@ -4945,44 +4813,31 @@ func TestReadDirectoryUnitMembers_TotalOverCapAborts(t *testing.T) {
 		testLogger(),
 	)
 
-	_, err := d.readDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"A.sav", "B.sav", "C.sav"})
+	_, err := d.planDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"A.sav", "B.sav", "C.sav"})
 	if err == nil {
 		t.Fatal("expected error once the running total exceeds the directory-unit total size cap")
 	}
 }
 
-// TestReadDirectoryUnitMembers_UnreadableMemberSkippedWithWarning proves S4:
-// a single member that fails to read (e.g. a live race against the game
-// process still writing it) is skipped with a logged warning instead of
-// aborting the whole snapshot, and the archive is still built from whatever
-// did read successfully.
-func TestReadDirectoryUnitMembers_UnreadableMemberSkippedWithWarning(t *testing.T) {
+// Rotation is normal. A vanished sibling must not leave a warning.
+func TestDirectoryUnitRotatedSibling(t *testing.T) {
 	logger, records := newRecordingLogger()
-	fsys := &fakeFS{
-		dirs: map[string][]string{"/saves/unit": {"Good.sav", "Missing.sav"}},
-		files: map[string][]byte{
-			"/saves/unit/Good.sav": []byte("good data"),
-			// Missing.sav intentionally has no fixture entry, so ReadFile fails.
-		},
+	fsys := &fakeFS{files: map[string][]byte{"/saves/unit/Good.sav": []byte("good data")}}
+	ws := newFakeWSClient()
+	d := New(Config{}, fsys, newFakeWatcher(), &fakeRunner{}, ws, nil, nil, logger)
+	paths := []string{"Good.sav", "Missing.sav"}
+	d.dispatchDirectoryUnit(t.Context(), fileJob{game: "game", path: "/saves/unit"}, paths)
+	if countEventType(ws, "parseFailed") != 0 || countEventType(ws, "pushSave") != 0 {
+		t.Fatal("rotation triggered failure or partial upload")
 	}
-	d := New(Config{}, fsys, newFakeWatcher(), &fakeRunner{}, newFakeWSClient(), &fakePluginManager{}, nil, logger)
-
-	members, err := d.readDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"Good.sav", "Missing.sav"})
-	if err != nil {
-		t.Fatalf("readDirectoryUnitMembers: %v", err)
+	members, err := d.planDirectoryUnitMembers(t.Context(), "/saves/unit", paths)
+	if err != nil || len(members) != 1 || members[0].rel != "Good.sav" {
+		t.Fatalf("got %v, %v", members, err)
 	}
-	if len(members) != 1 || members[0].rel != "Good.sav" {
-		t.Fatalf("members = %+v, want only Good.sav (archive still built without the unreadable member)", members)
-	}
-
-	var warned bool
 	for _, r := range records() {
-		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "unreadable") {
-			warned = true
+		if r.Level >= slog.LevelWarn {
+			t.Fatalf("unexpected warning %v", r.Message)
 		}
-	}
-	if !warned {
-		t.Error("expected a logged warning for the unreadable member")
 	}
 }
 
@@ -5004,7 +4859,7 @@ func TestReadDirectoryUnitMembers_AllUnreadableAborts(t *testing.T) {
 		testLogger(),
 	)
 
-	_, err := d.readDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"A.sav", "B.sav"})
+	_, err := d.planDirectoryUnitMembers(context.Background(), "/saves/unit", []string{"A.sav", "B.sav"})
 	if err == nil {
 		t.Fatal("expected error when every candidate member fails to read (zero members remain)")
 	}
@@ -5017,12 +4872,13 @@ func TestScanGame_DirectoryUnit_SaveCountIsOnePerDirectory(t *testing.T) {
 	ws := newFakeWSClient()
 	watcher := newFakeWatcher()
 	runner := &fakeRunner{
-		results: map[string]*GameState{"palworld": newD2RState()},
+		results: map[string]*GameState{"palworld": newFixtureState("palworld")},
 	}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), watcher, runner, ws, pm, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	d.scanGame(context.Background(), "palworld", cfg.Games["palworld"], false)
 
 	detected := ws.sentProto("gameDetected", 0)
@@ -5055,10 +4911,10 @@ func TestScanGame_DirectoryUnit_SaveCountIsOnePerDirectory(t *testing.T) {
 	}
 
 	d.mu.RLock()
-	gameID, watched := d.watchedDirs[palworldSaveDir]
+	owners, watched := d.watchedDirs[palworldSaveDir]
 	d.mu.RUnlock()
-	if !watched || gameID != "palworld" {
-		t.Errorf("watchedDirs[%q] = (%q, %v), want (palworld, true)", palworldSaveDir, gameID, watched)
+	if !watched || !owners["palworld"] {
+		t.Errorf("watchedDirs[%q] = (%v, %v), want (palworld, true)", palworldSaveDir, owners, watched)
 	}
 }
 
@@ -5071,12 +4927,12 @@ func TestScanGame_DirectoryUnit_SaveCountIsOnePerDirectory(t *testing.T) {
 // that root event.
 func TestHandleFileEvent_DirectoryUnit_RootRoutesAndDispatches(t *testing.T) {
 	ws := newFakeWSClient()
-	runner := &fakeRunner{results: map[string]*GameState{"palworld": newD2RState()}}
+	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
-	d.watchedDirs[palworldSaveDir] = "palworld"
+	d.watchedDirs[palworldSaveDir] = map[string]bool{"palworld": true}
 
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 
@@ -5097,12 +4953,12 @@ func TestHandleFileEvent_DirectoryUnit_RootRoutesAndDispatches(t *testing.T) {
 // identical on-disk content re-parses only once.
 func TestHandleFileEvent_DirectoryUnit_AggregateDedup_UnchangedSkipsReparse(t *testing.T) {
 	ws := newFakeWSClient()
-	runner := &fakeRunner{results: map[string]*GameState{"palworld": newD2RState()}}
+	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
-	d.watchedDirs[palworldSaveDir] = "palworld"
+	d.watchedDirs[palworldSaveDir] = map[string]bool{"palworld": true}
 
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 	ackPush(t, d, ws, 0)
@@ -5117,13 +4973,13 @@ func TestHandleFileEvent_DirectoryUnit_AggregateDedup_UnchangedSkipsReparse(t *t
 // confirms a genuine content change to one member re-triggers the parse.
 func TestHandleFileEvent_DirectoryUnit_AggregateDedup_ChangedMemberReparses(t *testing.T) {
 	ws := newFakeWSClient()
-	runner := &fakeRunner{results: map[string]*GameState{"palworld": newD2RState()}}
+	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 	fsys := palworldFS()
 
 	d := New(cfg, fsys, newFakeWatcher(), runner, ws, pm, nil, testLogger())
-	d.watchedDirs[palworldSaveDir] = "palworld"
+	d.watchedDirs[palworldSaveDir] = map[string]bool{"palworld": true}
 
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 	fsys.files[palworldSaveDir+"/Level.sav"] = []byte("level data v2")
@@ -5148,6 +5004,7 @@ func TestDiscoverGames_DirectoryUnit_CountsDirectoriesNotMembers(t *testing.T) {
 
 	pm := palworldPluginManager()
 	d := New(Config{Games: map[string]GameConfig{}}, fsys, newFakeWatcher(), &fakeRunner{}, ws, pm, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	d.discoverGames(context.Background())
 
 	gd := ws.sentProto("gamesDiscovered", 0).GetGamesDiscovered()
@@ -5159,21 +5016,15 @@ func TestDiscoverGames_DirectoryUnit_CountsDirectoriesNotMembers(t *testing.T) {
 	}
 }
 
-// TestPluginChanged_DirectoryUnit_DispatchesOneTarNoPerFileEvents proves
-// pluginChanged branches directory-unit games to rescanQuietDirectoryUnit
-// (mirroring scanGame) instead of unconditionally calling rescanQuiet, whose
-// ReadDir+filterSaveFiles path would dispatch raw member files under file
-// identities to a plugin that expects one tar archive under the directory
-// identity. It also proves the stale lastPushedSectionHashes entry for the
-// save directory is invalidated, so the forced re-parse below isn't itself
-// suppressed by the aggregate dedup.
+// Reload must reparse even a confirmed, unchanged directory as a single tar.
 func TestPluginChanged_DirectoryUnit_DispatchesOneTarNoPerFileEvents(t *testing.T) {
 	ws := newFakeWSClient()
-	runner := &fakeRunner{results: map[string]*GameState{"palworld": newD2RState()}}
+	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	cfg := palworldConfig()
 	pm := palworldPluginManager()
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
+	d.allowedSaveRoots = []string{"/saves"}
 	// Initial scan watches the save directory and dispatches the initial
 	// tar, seeding lastPushedSectionHashes with the current (unchanged) content.
 	d.scanGame(context.Background(), "palworld", cfg.Games["palworld"], false)
@@ -5182,11 +5033,11 @@ func TestPluginChanged_DirectoryUnit_DispatchesOneTarNoPerFileEvents(t *testing.
 		t.Fatalf("setup: runner called %d times, want 1", len(runner.calls))
 	}
 
-	d.pluginChanged(context.Background(), "palworld", cfg.Games["palworld"])
+	d.handlePluginReload(t.Context(), "palworld")
 
 	if len(runner.calls) != 2 {
 		t.Fatalf(
-			"runner called %d times after pluginChanged, want 2 (exactly one forced re-dispatch)",
+			"runner called %d times after reload, want 2 (exactly one forced re-dispatch)",
 			len(runner.calls),
 		)
 	}
@@ -5239,7 +5090,7 @@ func TestDirectoryUnitMembers_RecursesRealDirsSkipsSymlinks(t *testing.T) {
 	}
 	d := &Daemon{fs: fsys}
 
-	got := d.directoryUnitMembers("/root", nil, nil)
+	got := d.directoryUnitMembers(t.Context(), "/root", nil, nil)
 
 	if !slices.Contains(got, "realsub/a.sav") {
 		t.Errorf("members = %v, want to contain realsub/a.sav (real subdirectory must recurse)", got)
@@ -5276,7 +5127,7 @@ func TestDirectoryUnitMembers_SkipsFileSymlink(t *testing.T) {
 	}
 	d := &Daemon{fs: fsys}
 
-	got := d.directoryUnitMembers("/root", nil, nil)
+	got := d.directoryUnitMembers(t.Context(), "/root", nil, nil)
 
 	if !slices.Contains(got, "Level.sav") {
 		t.Errorf("members = %v, want to contain the real file Level.sav", got)
@@ -5398,7 +5249,7 @@ func TestDiscoverGames_ZomboidDirectoryLayout(t *testing.T) {
 
 	wantMembers := []string{"WorldDictionaryReadable.lua", "mods.txt", "players.db", "players.db-journal"}
 	for _, saveDir := range wantResolved {
-		members := d.directoryUnitMembers(saveDir, info.Members, info.ExcludeDirs)
+		members := d.directoryUnitMembers(t.Context(), saveDir, info.Members, info.ExcludeDirs)
 		if !slices.Equal(members, wantMembers) {
 			t.Errorf("members for %s = %v, want %v", saveDir, members, wantMembers)
 		}
@@ -5428,5 +5279,206 @@ func TestParseAndPush_VanishedFile_ReportsNothing(t *testing.T) {
 
 	if got := ws.sentEventTypes(); len(got) != 0 {
 		t.Fatalf("vanished file sent %v, want no messages at all", got)
+	}
+}
+
+func TestDelayedRefreshAfterConfirmation(t *testing.T) {
+	d := New(
+		d2rConfig(),
+		d2rFS(),
+		newFakeWatcher(),
+		d2rRunner(),
+		newFakeWSClient(),
+		&fakePluginManager{},
+		nil,
+		testLogger(),
+	)
+	count := 0
+	d.SetLinkCallbacks(LinkCallbacks{OnLinkCode: func(string, time.Time) { count++ }})
+	stale := &pb.RefreshLinkCodeResult{LinkCode: "654321", ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))}
+	d.handleRefreshLinkCodeResult(t.Context(), stale)
+	d.handleSourceLinked(t.Context(), "")
+	d.handleSourceLinked(t.Context(), "")
+	d.handleRefreshLinkCodeResult(t.Context(), stale)
+	if !d.linked || d.linkCode != "" || !d.linkExpiry.IsZero() || d.pendingLinkCode != nil || count != 1 {
+		t.Error("confirmation did not retire all transient codes")
+	}
+}
+
+func TestExpiredFirstReplyRefreshesWithoutUnlink(t *testing.T) {
+	ws := newFakeWSClient()
+	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
+	d.SetLinkCallbacks(LinkCallbacks{OnLinkCode: func(string, time.Time) { t.Error("displayed expired code") }})
+	d.handleRefreshLinkCodeResult(
+		t.Context(),
+		&pb.RefreshLinkCodeResult{LinkCode: "expired", ExpiresAt: timestamppb.New(time.Now().Add(-time.Minute))},
+	)
+	d.maybeRefreshLinkCode(t.Context())
+	if countEventType(ws, "refreshLinkCode") != 1 || countEventType(ws, "unlinkSource") != 0 {
+		t.Fatalf("unexpected requests %v", ws.sentEventTypes())
+	}
+}
+
+func TestRequestUnlinkNeedsLiveConfirmation(t *testing.T) {
+	ws := newFakeWSClient()
+	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
+	ws.isConnected = true
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := d.RequestUnlink(ctx); err == nil {
+		t.Error("allowed account change while pending")
+	}
+	d.handleSourceLinked(ctx, "")
+	ws.isConnected = false
+	if _, _, err := d.RequestUnlink(ctx); err == nil || !d.linked {
+		t.Error("lost confirmed account while disconnected")
+	}
+	if countEventType(ws, "unlinkSource") != 0 {
+		t.Fatal("unexpected unlink")
+	}
+}
+
+type lockCheckingHandler struct {
+	slog.Handler
+	check func()
+}
+
+func (h lockCheckingHandler) Handle(_ context.Context, _ slog.Record) error {
+	h.check()
+	return nil
+}
+
+func TestLinkLogsReleaseStatusLock(t *testing.T) {
+	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), d2rRunner(), newFakeWSClient(), nil, nil, testLogger())
+	d.log = slog.New(lockCheckingHandler{Handler: slog.NewTextHandler(&bytes.Buffer{}, nil), check: func() {
+		if !d.mu.TryRLock() {
+			t.Error("blocked log sink would stall status")
+			return
+		}
+		d.mu.RUnlock()
+	}})
+	d.handleRefreshLinkCodeResult(t.Context(), &pb.RefreshLinkCodeResult{
+		LinkCode: "654321", ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+	})
+	d.handleSourceLinked(t.Context(), "")
+}
+
+type stalledReconnect struct {
+	*fakeWSClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (ws *stalledReconnect) IsConnected() bool {
+	select {
+	case <-ws.started:
+		// Model a transport that stalls status calls during recovery.
+		<-ws.release
+	default:
+	}
+	return ws.fakeWSClient.IsConnected()
+}
+
+func (ws *stalledReconnect) ForceReconnect() {
+	close(ws.started)
+	<-ws.release
+}
+
+func TestRequestUnlinkDeadlineDoesNotWaitForReconnect(t *testing.T) {
+	synctest.Test(t, checkUnlinkDeadline)
+}
+
+func checkUnlinkDeadline(t *testing.T) {
+	t.Helper()
+	ws := &stalledReconnect{newFakeWSClient(), make(chan struct{}), make(chan struct{})}
+	defer close(ws.release)
+	ws.isConnected = true
+	d := New(Config{}, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, nil, nil, testLogger())
+	d.handleSourceLinked(t.Context(), "")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := d.RequestUnlink(ctx)
+		done <- err
+	}()
+	synctest.Wait()
+	if countEventType(ws.fakeWSClient, "unlinkSource") != 1 {
+		t.Fatal("expected one unlink before the deadline")
+	}
+	<-ctx.Done()
+	synctest.Wait()
+	select {
+	case <-ws.started:
+	default:
+		t.Fatal("missing recovery")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) || countEventType(ws.fakeWSClient, "unlinkSource") != 1 {
+			t.Fatalf("expected one unlink and a deadline error, got %v", err)
+		}
+	default:
+		t.Fatal("repair waited for close handshake after deadline")
+	}
+	status := make(chan DaemonStatus, 1)
+	go func() { status <- d.Status() }()
+	select {
+	case snapshot := <-status:
+		if snapshot.WSConnected {
+			t.Error("reported connected during forced close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("status waited for close handshake")
+	}
+	d.handleSourceLinked(t.Context(), "")
+	if d.linked {
+		t.Fatal("late duplicate restored the old account during recovery")
+	}
+	d.hasAnnounced = true
+	d.announceOnline(t.Context())
+	d.handleSourceLinked(t.Context(), "")
+	if !d.linked {
+		t.Fatal("ignored fresh confirmation after reconnect")
+	}
+}
+
+func TestLoadCachedConfigRechecksSaveRoots(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(root, "moved")
+	cfg := Config{ConfigDir: t.TempDir(), SourceUUID: "first", Games: map[string]GameConfig{}}
+	if err := saveConfigCache(cfg.ConfigDir, cfg.SourceUUID, map[string]GameConfig{
+		"valid":   {Enabled: true, SavePath: filepath.Join(root, "saves")},
+		"escaped": {Enabled: true, SavePath: filepath.Join(link, "saves")},
+		"outside": {Enabled: true, SavePath: outside},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fsys := &fakeFS{dirs: map[string][]string{root: {}, outside: {}}, symlinks: map[string]string{link: outside}}
+	d := New(cfg, fsys, newFakeWatcher(), &fakeRunner{}, newFakeWSClient(), nil, nil, testLogger())
+	d.allowedSaveRoots = []string{root}
+	d.loadCachedConfig(t.Context())
+	if len(d.cfg.Games) != 1 || !d.cfg.Games["valid"].Enabled {
+		t.Fatalf("unexpected games restored from cache: %v", d.cfg.Games)
+	}
+}
+
+func TestReconnectRequiresFreshConfirmation(t *testing.T) {
+	ws := newFakeWSClient()
+	ws.isConnected = true
+	d := New(Config{}, &fakeFS{}, newFakeWatcher(), &fakeRunner{}, ws, nil, nil, testLogger())
+	d.hasAnnounced = true
+	pending := false
+	d.SetLinkCallbacks(LinkCallbacks{OnPending: func() { pending = true }})
+	d.handleSourceLinked(t.Context(), "")
+	d.announceOnline(t.Context())
+	if !pending || d.linked {
+		t.Error("previous connection still authorizes account changes")
+	}
+	d.handleRefreshLinkCodeResult(t.Context(), &pb.RefreshLinkCodeResult{
+		LinkCode: "654321", ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+	})
+	if d.linkCode != "654321" || countEventType(ws, "unlinkSource") != 0 {
+		t.Error("reconnection did not accept current account state without unlinking")
 	}
 }

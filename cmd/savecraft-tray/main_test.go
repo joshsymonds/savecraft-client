@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestParseLinkArgs(t *testing.T) {
 	tests := []struct {
@@ -55,6 +58,31 @@ func TestParseLinkArgs(t *testing.T) {
 			}
 			if url != tt.wantURL {
 				t.Errorf("url = %q, want %q", url, tt.wantURL)
+			}
+		})
+	}
+}
+
+func TestComponentInstallerReadiness(t *testing.T) {
+	for _, mode := range []string{"ordinary", "accepted", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			signals := 0
+			accept := func() error {
+				if signals != 0 || mode == "ordinary" {
+					t.Error("unexpected or late handoff")
+				}
+				if mode == "failed" {
+					return errors.New("publication failed")
+				}
+				return nil
+			}
+			ok := publishTrayReady(mode != "ordinary", accept, func() { signals++ })
+			if mode == "failed" {
+				if ok || signals != 0 {
+					t.Fatal("signaled installer for failed publication")
+				}
+			} else if !ok || signals != 1 {
+				t.Fatal("missing installer readiness")
 			}
 		})
 	}

@@ -10,7 +10,7 @@ import (
 // ConfigDir returns the Linux configuration directory for the given app.
 // Uses $XDG_CONFIG_HOME/{appName} or falls back to ~/.config/{appName}.
 func ConfigDir(appName string) string {
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
 		return filepath.Join(xdg, appName)
 	}
 

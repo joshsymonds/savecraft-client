@@ -173,7 +173,7 @@ func TestCheck_PlatformNotFound(t *testing.T) {
 	}
 }
 
-func TestApply_DownloadsAndReplaces(t *testing.T) {
+func TestApply_StagesUntilDaemonReady(t *testing.T) {
 	pubKey, privKey, err := signing.GenerateKeypair()
 	if err != nil {
 		t.Fatalf("generate keypair: %v", err)
@@ -222,6 +222,10 @@ func TestApply_DownloadsAndReplaces(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 
+	if live, readErr := os.ReadFile(binaryPath); readErr != nil || string(live) != "old-binary" {
+		t.Errorf("unconfirmed daemon at startup path: %q %v", live, readErr)
+	}
+	binaryPath += stageSuffix
 	got, err := os.ReadFile(binaryPath)
 	if err != nil {
 		t.Fatalf("read replaced binary: %v", err)
@@ -230,7 +234,7 @@ func TestApply_DownloadsAndReplaces(t *testing.T) {
 		t.Errorf("binary contents = %q, want %q", got, binaryData)
 	}
 
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != windowsOS {
 		stat, err := os.Stat(binaryPath)
 		if err != nil {
 			t.Fatalf("stat binary: %v", err)
@@ -396,68 +400,16 @@ func TestReplaceBinary_WorksWhenTargetDoesNotExist(t *testing.T) {
 	}
 }
 
-func TestDownloadToFile_WritesContent(t *testing.T) {
-	data := []byte("hello-daemon-binary")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Write(data)
-	}))
-	defer srv.Close()
-
-	dest := filepath.Join(t.TempDir(), "download.tmp")
-	if err := downloadToFile(context.Background(), srv.URL, dest, srv.Client()); err != nil {
-		t.Fatalf("downloadToFile: %v", err)
+func TestComponentCancelledDownload(t *testing.T) {
+	u := trayRelease(t, "3", "daemon-only")
+	pair, err := u.Check(t.Context(), "2", windowsPlatform)
+	if err != nil || pair == nil || pair.Daemon == nil || pair.Tray != nil {
+		t.Fatalf("expected daemon-only offer: %+v %v", pair, err)
 	}
-
-	got, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if string(got) != string(data) {
-		t.Errorf("content = %q, want %q", got, data)
-	}
-}
-
-func TestDownloadToFile_HTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-
-	dest := filepath.Join(t.TempDir(), "download.tmp")
-	err := downloadToFile(context.Background(), srv.URL, dest, srv.Client())
-	if err == nil {
-		t.Fatal("expected error for 500 response")
-	}
-	if !os.IsNotExist(func() error { _, e := os.Stat(dest); return e }()) {
-		t.Error("file should not exist after failed download")
-	}
-}
-
-func TestDownloadToFile_BadDestPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Write([]byte("data"))
-	}))
-	defer srv.Close()
-
-	err := downloadToFile(context.Background(), srv.URL, "/nonexistent-dir/file.tmp", srv.Client())
-	if err == nil {
-		t.Fatal("expected error for bad dest path")
-	}
-}
-
-func TestDownloadToFile_CancelledContext(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Write([]byte("data"))
-	}))
-	defer srv.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-
-	dest := filepath.Join(t.TempDir(), "download.tmp")
-	err := downloadToFile(ctx, srv.URL, dest, srv.Client())
-	if err == nil {
-		t.Fatal("expected error for canceled context")
+	if err = u.Apply(ctx, pair.Daemon, filepath.Join(t.TempDir(), "daemon")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled download: %v", err)
 	}
 }
 
@@ -505,11 +457,92 @@ func TestCheck_DowngradeNotReturned(t *testing.T) {
 	}
 }
 
-func TestRestartDaemon_NoopOnLinux(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("this test verifies the non-Windows no-op implementation")
+// Exercise the real producer of the categories consumed by TestDiagnosticsUpdateFailure.
+func TestApplyDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want daemon.UpdateError
+	}{
+		{"origin", daemon.ErrUpdateOrigin},
+		{"redirect", daemon.ErrUpdateOrigin},
+		{"signature", daemon.ErrUpdateSignature},
+		{"checksum", daemon.ErrUpdateChecksum},
+		{"rollback", daemon.ErrUpdateVersion},
+		{"storage", daemon.ErrUpdateStorage},
+		{"missing", daemon.ErrUpdateDownload},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			u := trayRelease(t, "3", tc.mode)
+			tray := filepath.Join(t.TempDir(), "tray")
+			u.SetTrayTarget(tray, nil)
+			pair, err := u.Check(t.Context(), "2", windowsPlatform)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := *pair.Daemon
+			target := filepath.Join(t.TempDir(), "daemon")
+			if tc.mode == "signature" {
+				seedPrevious(t, target+".download")
+			}
+			switch tc.mode {
+			case "rollback":
+				info.Version = "1"
+			case "storage":
+				if err := os.Mkdir(target+stageSuffix, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing":
+				info.URL += ".missing"
+			}
+			err = u.Apply(t.Context(), &info, target)
+			if tc.mode == "signature" {
+				assertPrevious(t, target+".download")
+			}
+			if step, ok := errors.AsType[daemon.UpdateError](err); !ok || step != tc.want {
+				t.Errorf("Apply returned %v, want category %q", err, tc.want)
+			}
+			if _, err := os.Stat(target + stageSuffix); tc.mode != "storage" && !os.IsNotExist(err) {
+				t.Error("failed update left a staged daemon")
+			}
+			switch tc.mode {
+			case "origin", "redirect", "signature", "checksum":
+				// Reuse the checked pair for a repair after the daemon advances.
+				u.currentVersion = pair.Daemon.Version
+				checkTrayDiagnostic(t, u, pair.Tray, tray, tc.mode, tc.want)
+			}
+		})
 	}
-	if err := RestartDaemon("/nonexistent/binary", "/nonexistent/tray"); err != nil {
-		t.Errorf("RestartDaemon on non-Windows should be no-op, got: %v", err)
+}
+
+func checkTrayDiagnostic(
+	t *testing.T,
+	u *HTTPUpdater,
+	info *daemon.UpdateInfo,
+	target, mode string,
+	want daemon.UpdateError,
+) {
+	t.Helper()
+	hits, ok := u.client.Transport.(*releaseTransport)
+	if !ok {
+		t.Fatalf("missing recording transport: %T", u.client.Transport)
+	}
+	before := hits.payload.Load()
+	if err := u.Apply(t.Context(), info, target); !errors.Is(err, want) {
+		t.Errorf("tray repair returned %v, want category %q", err, want)
+	}
+	requests := int32(1)
+	if mode == "origin" {
+		requests = 0
+	}
+	if hits.foreign.Load() != 0 || before != requests || hits.payload.Load()-before != requests {
+		t.Errorf(
+			"foreign %d, daemon requests %d, tray requests %d",
+			hits.foreign.Load(),
+			before,
+			hits.payload.Load()-before,
+		)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Error("wrote unverified tray")
 	}
 }

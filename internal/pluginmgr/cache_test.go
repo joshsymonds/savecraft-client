@@ -319,3 +319,53 @@ func TestCache_InterruptedPromotion(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the first registry push after upgrading a profile whose installer
+// used a relative XDG value and whose flat parser has no digest sidecar.
+func TestLegacyCacheAfterUpgrade(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", "relative")
+	dir := linuxCacheDir("savecraft")
+	if dir != filepath.Join(home, ".local", "share", "savecraft", "plugins") {
+		t.Fatalf("unexpected fallback cache %q", dir)
+	}
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("previous signed parser")
+	sig, hash := signAndHash(t, priv, wasm)
+	writeFlatCache(t, dir, "d2r", "1.0.0", wasm, sig)
+	game := filepath.Join(dir, "d2r")
+	if err := os.Remove(filepath.Join(game, "sha256.txt")); err != nil {
+		t.Fatal(err)
+	}
+	reg := &fakeRegistry{manifest: map[string]PluginInfo{
+		"d2r": {GameID: "d2r", Version: "2.0.0", SHA256: hash, URL: pluginURL},
+	}}
+	cache := NewCache(dir)
+	loader := &fakeLoader{}
+	mgr := NewManager(reg, cache, loader, pub, testLogger())
+	if _, err := mgr.ActivateAvailable(t.Context(), "d2r", "3.0.0"); err == nil || !cache.HasVersion("d2r", "1.0.0") {
+		t.Fatal("unconfirmed push changed flat parser")
+	}
+	for range 2 {
+		if _, err := mgr.ActivateAvailable(t.Context(), "d2r", "2.0.0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !cache.HasVersion("d2r", "2.0.0") || cache.SHA256("d2r") != hash || len(loader.loaded) != 1 {
+		t.Fatal("expected one activation with a restored digest and no download")
+	}
+	// A damaged published generation must not silently roll back to the
+	// superseded flat files, or allow them to be re-tagged on restart.
+	for _, header := range []string{"truncated", "invalid\nbody"} {
+		if err := os.WriteFile(filepath.Join(game, generationFile), []byte(header), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted := NewCache(dir)
+		if restarted.HasVersion("d2r", "1.0.0") || restarted.SHA256("d2r") != "" ||
+			restarted.UpdateVersion("d2r", "3.0.0", hash) == nil {
+			t.Fatal("damaged generation exposed the old parser")
+		}
+	}
+}

@@ -3,9 +3,11 @@ package localapi
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,7 +51,7 @@ func TestClient_Boot_Error(t *testing.T) {
 
 func TestClient_Link_Registered(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
-	srv.SetRegistered("123456", "https://savecraft.gg/link/123456", "2026-03-03T12:20:00Z")
+	srv.SetRegistered("123456", "https://savecraft.gg/link/123456", "2099-03-03T12:20:00Z")
 
 	ts := httptest.NewServer(srv.mux)
 	defer ts.Close()
@@ -88,7 +90,7 @@ func TestClient_Link_NotReady(t *testing.T) {
 
 func TestClient_Link_AlreadyRegistered(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
-	srv.SetState(StateRunning)
+	srv.SetLinked()
 
 	ts := httptest.NewServer(srv.mux)
 	defer ts.Close()
@@ -114,7 +116,7 @@ func TestClient_Logs(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
 	srv.SetRingBuffer(rb)
 
-	logger.Info("test log")
+	logger.Info("config update received")
 
 	ts := httptest.NewServer(srv.mux)
 	defer ts.Close()
@@ -127,8 +129,8 @@ func TestClient_Logs(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
-	if entries[0].Message != "test log" {
-		t.Errorf("msg = %q, want %q", entries[0].Message, "test log")
+	if entries[0].Message != "config update received" {
+		t.Errorf("msg = %q, want %q", entries[0].Message, "config update received")
 	}
 }
 
@@ -220,5 +222,69 @@ func TestClient_ConnectionRefused(t *testing.T) {
 	_, err := client.Boot(context.Background())
 	if err == nil {
 		t.Fatal("expected error for connection refused")
+	}
+}
+
+type logStreamTransport struct {
+	body io.Reader
+}
+
+func (tr logStreamTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: -1,
+		Body:          io.NopCloser(tr.body),
+	}, nil
+}
+
+func TestClient_LogsOversizedLegacyStream(t *testing.T) {
+	// Reuse the summary so the fixture itself doesn't allocate 100 MiB.
+	summary := strings.Repeat("x", 512<<10)
+	parts := []io.Reader{strings.NewReader(`{"entries":[`)}
+	for i := range 100 {
+		if i > 0 {
+			parts = append(parts, strings.NewReader(","))
+		}
+		parts = append(parts,
+			strings.NewReader(`{"msg":"parse completed","attrs":{"summary":"`),
+			strings.NewReader(summary),
+			strings.NewReader(`"}},{"msg":"pushing save data","attrs":{"summary":"`),
+			strings.NewReader(summary),
+			strings.NewReader(`"}}`))
+	}
+	parts = append(parts, strings.NewReader(`]}`))
+	const readBudget = (4 << 20) + 1
+	stream := &io.LimitedReader{R: io.MultiReader(parts...), N: 101 << 20}
+	before := stream.N
+	client := NewClient("http://localhost")
+	client.http.Transport = logStreamTransport{body: stream}
+	entries, err := client.Logs(t.Context())
+	if got := before - stream.N; got > readBudget {
+		t.Errorf("read %d bytes, want at most %d", got, readBudget)
+	}
+	if entries != nil || err == nil || err.Error() != "logs response too large" {
+		t.Fatalf("got %d entries, error %v, want only a safe size error", len(entries), err)
+	}
+}
+
+func TestClient_LogsFullRing(t *testing.T) {
+	rb := NewRingBuffer(DefaultBufferSize, testHandler{})
+	logger := slog.New(rb)
+	for range DefaultBufferSize {
+		logger.Warn("parse completed")
+	}
+	srv := NewServer("localhost:0", nil)
+	srv.SetRingBuffer(rb)
+	ts := httptest.NewServer(srv.mux)
+	defer ts.Close()
+
+	entries, err := NewClient(ts.URL).Logs(t.Context())
+	if err != nil || len(entries) != DefaultBufferSize {
+		t.Fatalf("got %d entries, error %v, want full ring", len(entries), err)
+	}
+	for i, entry := range entries {
+		if entry.Message != "parse completed" || entry.Attrs["component"] != "parser" {
+			t.Fatalf("incorrect entry at index %d", i)
+		}
 	}
 }

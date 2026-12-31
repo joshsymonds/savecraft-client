@@ -192,7 +192,7 @@ func TestApply_RejectsSubdomainPrefixBypass(t *testing.T) {
 	}
 }
 
-func TestApply_AcceptsPinnedOriginAndReplaces(t *testing.T) {
+func TestApply_AcceptsPinnedOriginAndStages(t *testing.T) {
 	pub, priv, _ := signing.GenerateKeypair()
 
 	binaryData := []byte("new-daemon-bytes")
@@ -213,7 +213,6 @@ func TestApply_AcceptsPinnedOriginAndReplaces(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	u := New(srv.URL, pub, t.TempDir(), "0.1.0", WithHTTPClient(srv.Client()))
-	u.manifestPubKey = pub
 
 	binaryPath := filepath.Join(t.TempDir(), "savecraft-daemon")
 	info := &daemon.UpdateInfo{
@@ -225,7 +224,13 @@ func TestApply_AcceptsPinnedOriginAndReplaces(t *testing.T) {
 	if err := u.Apply(context.Background(), info, binaryPath); err != nil {
 		t.Fatalf("Apply with pinned-origin https URL: %v", err)
 	}
-	got, _ := os.ReadFile(binaryPath)
+	if _, err := os.Stat(binaryPath); !os.IsNotExist(err) {
+		t.Fatalf("unexpected early publication: %v", err)
+	}
+	got, err := os.ReadFile(binaryPath + stageSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(got) != string(binaryData) {
 		t.Errorf("binary = %q, want %q", got, binaryData)
 	}
@@ -371,37 +376,18 @@ func TestApply_RejectsEmptyOrGarbageVersion(t *testing.T) {
 	}
 }
 
-func TestApply_AcceptsNewerVersion(t *testing.T) {
+func TestComponentSignedSameVersionTray(t *testing.T) {
 	pub, priv, _ := signing.GenerateKeypair()
-
-	bin := []byte("new daemon v2")
-	binSig := signing.Sign(priv, bin)
-	h := sha256.Sum256(bin)
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/binary":
-			_, _ = w.Write(bin)
-		case "/binary.sig":
-			_, _ = w.Write(binSig)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	u := New(srv.URL, pub, t.TempDir(), "1.0.0", WithHTTPClient(srv.Client()))
-	binaryPath := filepath.Join(t.TempDir(), "savecraft-daemon")
-	info := &daemon.UpdateInfo{
-		Version:      "1.1.0", // strictly newer
-		URL:          srv.URL + "/binary",
-		SignatureURL: srv.URL + "/binary.sig",
-		SHA256:       hex.EncodeToString(h[:]),
+	m := Manifest{
+		Version:   "2",
+		Platforms: map[string]daemon.UpdateInfo{"windows-amd64": {}},
+		Tray:      map[string]daemon.UpdateInfo{"windows-amd64": {SHA256: "abc"}},
 	}
-	if err := u.Apply(context.Background(), info, binaryPath); err != nil {
-		t.Fatalf("Apply of a newer, valid version: %v", err)
-	}
-	got, _ := os.ReadFile(binaryPath)
-	if string(got) != string(bin) {
-		t.Errorf("binary = %q, want %q", got, bin)
+	srv, _ := signedManifestServer(t, priv, m)
+	u := newTestUpdater(t, srv, pub)
+	u.currentVersion = "2"
+	got, err := u.Check(t.Context(), "2", "windows-amd64")
+	if err != nil || got == nil || got.Daemon != nil || got.Tray == nil || got.Tray.Version != "2" {
+		t.Fatalf("expected only tray, got %+v err %v", got, err)
 	}
 }

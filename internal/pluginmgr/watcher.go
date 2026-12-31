@@ -121,7 +121,7 @@ func (pw *PluginWatcher) loop() {
 			if !ok {
 				return
 			}
-			pw.logger.Warn("fsnotify error", slog.String("error", err.Error()))
+			pw.logger.Warn("fsnotify error", slog.Any("error", err))
 		}
 	}
 }

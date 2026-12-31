@@ -86,6 +86,11 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		return new Response('Bad request\n', { status: 400 });
 	}
 
+	// Bookmarks and older clients must never receive a stale standalone MSI.
+	if (path.replace(/^v[^/]+\//, "") === `${env.APP_NAME}.msi`) {
+		return handleWindowsInstall(env);
+	}
+
 	const key = `daemon/${path}`;
 	const obj = await env.INSTALL.get(key);
 	if (!obj) {
@@ -98,13 +103,15 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		headers: {
 			'content-type': contentType,
 			'content-length': obj.size.toString(),
+			...(path.endsWith(`${env.APP_NAME}-setup.exe`) && {
+				'content-disposition': `attachment; filename="${env.APP_NAME}-setup.exe"`,
+			}),
 		},
 	});
 }
 
 function handleWindowsInstall(env: Env): Response {
-	const msiUrl = `${env.INSTALL_URL}/daemon/${env.APP_NAME}.msi`;
-	return Response.redirect(msiUrl, 302);
+	return Response.redirect(`${env.INSTALL_URL}/daemon/${env.APP_NAME}-setup.exe`, 302);
 }
 
 export default {

@@ -3,90 +3,87 @@
 package main
 
 import (
-	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
 )
 
-func TestNotifyFirstRunFiresOncePerLifetime(t *testing.T) {
-	type dialogCall struct {
-		code    string
-		linkURL string
-	}
+func TestNotifyFirstRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		original := dialogFunc
+		defer func() { dialogFunc = original }()
+		var calls []*localapi.LinkResponse
+		dismissed := make(chan struct{})
+		dialogFunc = func(link *localapi.LinkResponse, closed <-chan struct{}) (bool, error) {
+			calls = append(calls, link)
+			<-closed
+			<-dismissed
+			return false, nil
+		}
+		app := &trayApp{}
+		app.setLink(testLink(""))
+		app.maybeNotifyFirstRun()
+		synctest.Wait()
+		if len(calls) != 0 {
+			t.Fatal("unexpected dialog without code")
+		}
 
-	var calls []dialogCall
+		first := testLink("ABC-123")
+		app.setLink(first)
+		app.maybeNotifyFirstRun()
+		old := app.pairedCh
+		app.setLink(testLink("ABC-123"))
+		app.maybeNotifyFirstRun()
+		synctest.Wait()
+		if len(calls) != 1 || *calls[0] != *first || !app.notifiedFirstRun || old == nil || retired(old) {
+			t.Fatal("expected exactly one active dialog with original code and URL")
+		}
 
-	// Replace dialog function with a recorder that returns immediately.
-	originalDialog := dialogFunc
-	dialogFunc = func(code, linkURL string, _ <-chan struct{}) error {
-		calls = append(calls, dialogCall{code, linkURL})
-		return nil
-	}
-	t.Cleanup(func() { dialogFunc = originalDialog })
-
-	app := &trayApp{logger: slog.Default()}
-	url := "https://my.savecraft.gg/link/ABC123"
-	code := "ABC-123"
-	app.linkURL.Store(&url)
-	app.linkCode.Store(&code)
-
-	// First call should launch the dialog.
-	app.maybeNotifyFirstRun()
-
-	// Dialog runs in a goroutine — give it a moment to execute.
-	time.Sleep(50 * time.Millisecond)
-
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 dialog call, got %d", len(calls))
-	}
-
-	if calls[0].code != code {
-		t.Errorf("expected code %q, got %q", code, calls[0].code)
-	}
-
-	if calls[0].linkURL != url {
-		t.Errorf("expected URL %q, got %q", url, calls[0].linkURL)
-	}
-
-	if !app.notifiedFirstRun {
-		t.Error("notifiedFirstRun should be true after first notification")
-	}
-
-	// pairedCh must be created so closePairedCh can signal the dialog.
-	if app.pairedCh == nil {
-		t.Error("pairedCh should be non-nil after maybeNotifyFirstRun")
-	}
-
-	// Second call should NOT fire.
-	app.maybeNotifyFirstRun()
-
-	time.Sleep(50 * time.Millisecond)
-
-	if len(calls) != 1 {
-		t.Fatalf("expected still 1 dialog call after second invocation, got %d", len(calls))
-	}
+		second := testLink("DEF-456")
+		app.setLink(second)
+		app.maybeNotifyFirstRun()
+		synctest.Wait()
+		if !retired(old) || len(calls) != 1 {
+			t.Fatal("replacement overlapped previous window")
+		}
+		close(dismissed)
+		synctest.Wait()
+		if len(calls) != 2 || *calls[1] != *second {
+			t.Fatal("missing or mixed replacement details")
+		}
+		current := app.pairedCh
+		app.setLink(nil)
+		app.setLink(nil)
+		synctest.Wait()
+		if app.link.Load() != nil || app.notifiedFirstRun || !retired(current) {
+			t.Fatal("retained pairing details after confirmation")
+		}
+	})
 }
 
-func TestNotifyFirstRunSkipsWithoutCode(t *testing.T) {
-	var calls int
-
-	originalDialog := dialogFunc
-	dialogFunc = func(_, _ string, _ <-chan struct{}) error {
-		calls++
-		return nil
-	}
-	t.Cleanup(func() { dialogFunc = originalDialog })
-
-	app := &trayApp{logger: slog.Default()}
-	url := "https://my.savecraft.gg/link/ABC123"
-	app.linkURL.Store(&url)
-	// linkCode not set — dialog should not fire.
-
-	app.maybeNotifyFirstRun()
-
-	time.Sleep(50 * time.Millisecond)
-
-	if calls != 0 {
-		t.Fatalf("expected 0 dialog calls without link code, got %d", calls)
-	}
+func TestExpiredDialogNeverStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		original := dialogFunc
+		defer func() { dialogFunc = original }()
+		dialogFunc = func(*localapi.LinkResponse, <-chan struct{}) (bool, error) {
+			t.Error("opened retired window")
+			return false, nil
+		}
+		app := &trayApp{}
+		app.dialog = make(chan struct{}, 1)
+		app.dialog <- struct{}{}
+		app.setLink(testLink("ABC-123"))
+		app.maybeNotifyFirstRun()
+		app.pairedMu.Lock()
+		closed := app.pairedCh
+		app.pairedMu.Unlock()
+		time.Sleep(time.Minute)
+		<-app.dialog
+		synctest.Wait()
+		if !retired(closed) {
+			t.Fatal("expired dialog still active")
+		}
+	})
 }

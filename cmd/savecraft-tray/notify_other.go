@@ -2,15 +2,19 @@
 
 package main
 
-import "log/slog"
+import (
+	"log/slog"
+
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
+)
 
 // notifyFirstRun fires a native toast notification on non-Windows platforms.
-func (a *trayApp) notifyFirstRun(linkURL string) {
+func (a *trayApp) notifyFirstRun(link *localapi.LinkResponse) {
 	if err := toastFunc(
 		"Savecraft installed!",
-		"Click to connect your account.",
-		linkURL,
+		"Open Link Account in the Savecraft tray to connect.",
+		link.LinkURL,
 	); err != nil {
-		a.logger.Error("toast notification", slog.String("error", err.Error()))
+		a.logger.Error("toast notification", slog.Any("error", err))
 	}
 }

@@ -1,10 +1,13 @@
 package osfs
 
 import (
+	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
@@ -175,5 +178,93 @@ func TestReadFileShared_NotFound(t *testing.T) {
 	var pathErr *fs.PathError
 	if !errors.As(err, &pathErr) {
 		t.Fatalf("expected *fs.PathError, got %T: %v", err, err)
+	}
+}
+
+func TestReadFileIntoRejectsChangedSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Level.sav")
+	if err := os.WriteFile(path, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{0, 2, 3, 4} {
+		dst := make([]byte, size)
+		err := New().ReadSave(t.Context(), path, dst, func(string) bool { return true })
+		if (err == nil) != (size == 3) || (size == 3 && string(dst) != "abc") {
+			t.Errorf("planned %d got %q, %v", size, dst, err)
+		}
+	}
+}
+
+func TestPayloadReadRejectsReplacedFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "Level.sav")
+	target := filepath.Join(root, "unrelated")
+	if err := os.WriteFile(target, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := New().ReadFile(path); err == nil {
+		t.Error("followed replacement link")
+	}
+	if err := New().ReadSave(t.Context(), path, make([]byte, 1), func(string) bool { return true }); err == nil {
+		t.Error("followed member link")
+	}
+}
+
+func TestReadStopsBetweenChunks(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls, transferred := 0, 0
+	err := readExact(ctx, func(b []byte) (int, error) {
+		calls++
+		transferred += len(b)
+		cancel()
+		return len(b), nil
+	}, make([]byte, (1<<20)+1))
+	if calls != 1 || transferred <= 0 || transferred > 1<<20 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("reads=%d bytes=%d err=%v", calls, transferred, err)
+	}
+}
+
+func TestReadRejectsRedirectedParent(t *testing.T) {
+	allowed, outside := t.TempDir(), t.TempDir()
+	path := filepath.Join(allowed, "save")
+	if err := os.Symlink(outside, path); err != nil {
+		t.Skip(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "x"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]byte, 1)
+	err := New().ReadSave(t.Context(), filepath.Join(path, "x"), dst, func(name string) bool { return strings.HasPrefix(name, allowed+string(filepath.Separator)) })
+	if !errors.Is(err, fs.ErrPermission) || dst[0] != 0 {
+		t.Fatalf("read escaped root %v %v", err, dst)
+	}
+}
+
+func TestReadExactFailureBoundaries(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := New().ReadSave(ctx, filepath.Join(t.TempDir(), "missing"), nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled before open: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		size      int
+		n         int
+		err, want error
+	}{
+		{"stalled", 1, 0, nil, io.ErrNoProgress},
+		{"end probe denied", 0, 0, fs.ErrPermission, fs.ErrPermission},
+		{"final byte with EOF", 1, 1, io.EOF, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := readExact(t.Context(), func([]byte) (int, error) { return tc.n, tc.err }, make([]byte, tc.size))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v want %v", err, tc.want)
+			}
+		})
 	}
 }

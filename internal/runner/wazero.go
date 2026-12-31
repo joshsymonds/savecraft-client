@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +55,32 @@ func oomFromStderr(stderr []byte) bool {
 	return bytes.Contains(stderr, []byte("memory allocation of")) ||
 		bytes.Contains(stderr, []byte("out of memory"))
 }
+
+// Keep only a bounded diagnostic excerpt. Continue checking for allocation
+// traps across writes even after the excerpt fills.
+type guestLog struct {
+	excerpt []byte
+	tail    []byte
+	oom     bool
+}
+
+func (l *guestLog) Write(chunk []byte) (int, error) {
+	const excerptSize = 4096
+	const overlap = len("memory allocation of") - 1
+	l.excerpt = append(l.excerpt, chunk[:min(len(chunk), excerptSize-len(l.excerpt))]...)
+	if !l.oom {
+		l.tail = append(l.tail, chunk[:min(len(chunk), overlap)]...)
+		l.oom = oomFromStderr(l.tail) || oomFromStderr(chunk)
+		suffix := l.tail
+		if len(chunk) >= overlap {
+			suffix = chunk
+		}
+		l.tail = append(l.tail[:0], suffix[max(0, len(suffix)-overlap):]...)
+	}
+	return len(chunk), nil
+}
+
+func (l *guestLog) String() string { return string(l.excerpt) }
 
 // defaultParseTimeout bounds a single plugin execution. Combined with
 // WithCloseOnContextDone, a wedged or infinite-looping plugin is unwound
@@ -188,6 +214,31 @@ func (wr *WazeroRunner) LoadPluginWithCommit(
 	next := &pluginModule{compiled: compiled}
 	next.refs.Store(1)
 
+	// Run relies on the WASI command ABI. Instantiation alone succeeds
+	// even if there is no _start function to invoke.
+	start := compiled.ExportedFunctions()["_start"]
+	if start == nil || len(start.ParamTypes()) != 0 || len(start.ResultTypes()) != 0 {
+		next.release(ctx)
+		return fmt.Errorf("plugin %s must export WASI _start with no parameters or results", gameID)
+	}
+
+	// Compilation alone does not resolve imports. Link an anonymous instance
+	// before publication without invoking the command's WASI _start.
+	probeCtx, cancel := context.WithTimeout(ctx, wr.parseTimeout)
+	defer cancel()
+	probe, err := wr.runtime.InstantiateModule(
+		probeCtx,
+		compiled,
+		wazero.NewModuleConfig().WithName("").WithStartFunctions(),
+	)
+	if err == nil {
+		err = probe.Close(context.WithoutCancel(ctx))
+	}
+	if err != nil {
+		next.release(ctx)
+		return fmt.Errorf("instantiate plugin %s: %w", gameID, err)
+	}
+
 	wr.mu.Lock()
 	defer wr.mu.Unlock()
 	switch {
@@ -232,7 +283,7 @@ func (wr *WazeroRunner) Run(
 	defer module.release(ctx)
 
 	stdoutR, stdoutW := io.Pipe()
-	var stderr bytes.Buffer
+	var stderr guestLog
 
 	id := wr.counter.Add(1)
 	config := wazero.NewModuleConfig().
@@ -293,7 +344,7 @@ func (wr *WazeroRunner) Run(
 			// A guest that died allocating hit the memory cap: report it as a
 			// structured resource_limit error so the daemon forwards a
 			// RESOURCE_LIMIT ParseFailed instead of a generic parse error.
-			if oomFromStderr(stderr.Bytes()) {
+			if stderr.oom {
 				return nil, &daemon.PluginError{
 					Type: daemon.PluginErrorTypeResourceLimit,
 					Message: fmt.Sprintf(
@@ -331,7 +382,7 @@ func (wr *WazeroRunner) parsePluginOutput(
 
 	for scanner.Scan() {
 		if splitter.consumeLineTooLong() {
-			parseErr = fmt.Errorf("result exceeds %d byte limit", maxResultSize)
+			parseErr = daemon.ErrPluginResultTooLarge
 			continue
 		}
 		line := scanner.Bytes()
@@ -347,7 +398,11 @@ func (wr *WazeroRunner) parsePluginOutput(
 			}
 		case "result":
 			if len(line) > maxResultSize {
-				parseErr = fmt.Errorf("result exceeds %d byte limit", maxResultSize)
+				parseErr = daemon.ErrPluginResultTooLarge
+				continue
+			}
+			if msg.Identity.GameID == "" {
+				parseErr = errors.New("missing game identity in plugin result")
 				continue
 			}
 			result = &daemon.GameState{

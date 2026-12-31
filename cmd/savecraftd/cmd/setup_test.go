@@ -3,8 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 )
 
 func newWorkingSetupDeps() setupDeps {
+	var generation string
 	return setupDeps{
 		installService: func() error { return nil },
 		verifyToken: func(_ context.Context, _, _ string) error {
@@ -26,34 +29,34 @@ func newWorkingSetupDeps() setupDeps {
 				LinkCodeExpiresAt: time.Now().Add(20 * time.Minute).Format(time.RFC3339),
 			}, nil
 		},
-		writeEnv:    func(_ string, _ map[string]string) error { return nil },
-		removeFile:  func(_ string) error { return nil },
-		startDaemon: func() error { return nil },
+		writeEnv: func(_ string, vars map[string]string) error { generation = vars[envGeneration]; return nil },
+
+		startDaemon: func(context.Context, *registerResult, string) error { return nil },
 		startTray:   func(_ string, _ ...string) error { return nil },
 		boot: func(_ context.Context) (*localapi.BootResponse, error) {
-			return &localapi.BootResponse{State: localapi.StateRunning}, nil
+			return &localapi.BootResponse{State: localapi.StateRunning, Version: "1.2.3", Generation: generation}, nil
 		},
 		link: func(_ context.Context) (*localapi.LinkResponse, int, error) {
 			return &localapi.LinkResponse{
-				LinkCode: "123456",
-				LinkURL:  "https://savecraft.gg/link/123456",
+				LinkCode:  "123456",
+				LinkURL:   "https://savecraft.gg/link/123456",
+				ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
 			}, http.StatusOK, nil
 		},
 		sleep: func(_ time.Duration) {},
 	}
 }
 
-func newTestSetupConfig(output *bytes.Buffer) setupConfig {
+func newTestSetupConfig(t *testing.T, output *bytes.Buffer) setupConfig {
+	t.Helper()
 	return setupConfig{
-		appName:     "savecraft-test",
-		serverURL:   "https://api.savecraft.gg",
-		statusPort:  "9182",
-		frontendURL: "https://savecraft.gg",
-		envPath:     "/tmp/test-env",
-		authToken:   "",
-		hostname:    "test-host",
-		trayPath:    "",
-		output:      output,
+		serverURL:  "https://api.savecraft.gg",
+		statusPort: "9182",
+		envPath:    filepath.Join(t.TempDir(), "env"),
+		authToken:  "",
+		hostname:   "test-host",
+		trayPath:   "",
+		output:     output,
 	}
 }
 
@@ -83,6 +86,9 @@ func TestRunSetup(t *testing.T) {
 				c.authToken = "sct_valid"
 			},
 			deps: func(d *setupDeps) {
+				d.boot = func(context.Context) (*localapi.BootResponse, error) {
+					return &localapi.BootResponse{State: localapi.StateRunning, Linked: true}, nil
+				}
 				d.link = func(_ context.Context) (*localapi.LinkResponse, int, error) {
 					return &localapi.LinkResponse{
 						Error: "source was already registered",
@@ -101,11 +107,11 @@ func TestRunSetup(t *testing.T) {
 			},
 			deps: func(d *setupDeps) {
 				d.verifyToken = func(_ context.Context, _, _ string) error {
-					return fmt.Errorf("token rejected (HTTP 401)")
+					return errTokenRejected
 				}
 			},
 			wantOutput: []string{
-				"invalid (token rejected (HTTP 401)), re-registering",
+				"verification failed, re-registering",
 				"[2/4] Registered",
 				"Link code: 123456",
 			},
@@ -120,10 +126,10 @@ func TestRunSetup(t *testing.T) {
 					}, nil
 				}
 			},
-			wantErr: "daemon error: WebSocket connection refused",
+			wantErr: "daemon startup failed, check configuration and connectivity",
 		},
 		{
-			name: "timeout with daemon not responding falls back to registration link code",
+			name: "registration does not mask startup failure",
 			deps: func(d *setupDeps) {
 				d.boot = func(_ context.Context) (*localapi.BootResponse, error) {
 					return nil, fmt.Errorf("connection refused")
@@ -132,13 +138,10 @@ func TestRunSetup(t *testing.T) {
 					return nil, 0, fmt.Errorf("connection refused")
 				}
 			},
-			wantOutput: []string{
-				"[4/4] Waiting for daemon",
-				"Link code: 123456",
-			},
+			wantErr: "daemon not ready",
 		},
 		{
-			name: "timeout with daemon running but no link code falls back to registration link code",
+			name: "registration does not override pending confirmation",
 			deps: func(d *setupDeps) {
 				d.link = func(_ context.Context) (*localapi.LinkResponse, int, error) {
 					return &localapi.LinkResponse{
@@ -147,10 +150,7 @@ func TestRunSetup(t *testing.T) {
 					}, http.StatusServiceUnavailable, nil
 				}
 			},
-			wantOutput: []string{
-				"[4/4] Waiting for daemon",
-				"Link code: 123456",
-			},
+			wantOutput: []string{"Account confirmation pending"},
 		},
 		{
 			name: "timeout with valid credentials and daemon not responding",
@@ -165,7 +165,7 @@ func TestRunSetup(t *testing.T) {
 					return nil, 0, fmt.Errorf("connection refused")
 				}
 			},
-			wantErr: "daemon not responding after 30s",
+			wantErr: "daemon not ready",
 		},
 		{
 			name: "timeout with valid credentials and no link code",
@@ -180,7 +180,7 @@ func TestRunSetup(t *testing.T) {
 					}, http.StatusServiceUnavailable, nil
 				}
 			},
-			wantErr: "link code not available after 30s",
+			wantOutput: []string{"Account confirmation pending"},
 		},
 		{
 			name: "registration failure shows network error",
@@ -189,7 +189,7 @@ func TestRunSetup(t *testing.T) {
 					return nil, fmt.Errorf("dial wss://api.savecraft.gg/ws/register: connection refused")
 				}
 			},
-			wantErr: "could not reach savecraft.gg",
+			wantErr: "registration failed",
 		},
 		{
 			name: "autostart failure returns error",
@@ -203,7 +203,7 @@ func TestRunSetup(t *testing.T) {
 		{
 			name: "start daemon failure returns error",
 			deps: func(d *setupDeps) {
-				d.startDaemon = func() error {
+				d.startDaemon = func(context.Context, *registerResult, string) error {
 					return fmt.Errorf("binary not found")
 				}
 			},
@@ -219,22 +219,7 @@ func TestRunSetup(t *testing.T) {
 			wantErr: "save credentials",
 		},
 		{
-			name: "remove stale env file failure returns error",
-			cfg: func(c *setupConfig) {
-				c.authToken = "sct_stale"
-			},
-			deps: func(d *setupDeps) {
-				d.verifyToken = func(_ context.Context, _, _ string) error {
-					return fmt.Errorf("token rejected (HTTP 401)")
-				}
-				d.removeFile = func(_ string) error {
-					return fmt.Errorf("permission denied")
-				}
-			},
-			wantErr: "remove stale credentials",
-		},
-		{
-			name: "tray failure is non-fatal",
+			name: "tray failure is actionable",
 			cfg: func(c *setupConfig) {
 				c.trayPath = "/fake/tray"
 			},
@@ -243,18 +228,14 @@ func TestRunSetup(t *testing.T) {
 					return fmt.Errorf("tray binary corrupt")
 				}
 			},
-			wantOutput: []string{
-				"tray: tray binary corrupt",
-				"[3/4] Starting daemon",
-				"Link code: 123456",
-			},
+			wantErr: "start tray: tray binary corrupt",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			cfg := newTestSetupConfig(&buf)
+			cfg := newTestSetupConfig(t, &buf)
 			deps := newWorkingSetupDeps()
 
 			if tt.cfg != nil {
@@ -291,55 +272,9 @@ func TestRunSetup(t *testing.T) {
 	}
 }
 
-func TestSetupRemovesStaleCredentials(t *testing.T) {
-	var buf bytes.Buffer
-	cfg := newTestSetupConfig(&buf)
-	cfg.authToken = "sct_stale"
-	cfg.envPath = "/specific/env/path"
-
-	deps := newWorkingSetupDeps()
-	deps.verifyToken = func(_ context.Context, _, _ string) error {
-		return fmt.Errorf("rejected")
-	}
-
-	var removedPath string
-	deps.removeFile = func(path string) error {
-		removedPath = path
-		return nil
-	}
-
-	var writtenPath string
-	var writtenVars map[string]string
-	deps.writeEnv = func(path string, vars map[string]string) error {
-		writtenPath = path
-		writtenVars = vars
-		return nil
-	}
-
-	if err := runSetup(context.Background(), cfg, deps); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if removedPath != "/specific/env/path" {
-		t.Errorf("expected stale env removed at /specific/env/path, got %q", removedPath)
-	}
-
-	if writtenPath != "/specific/env/path" {
-		t.Errorf("expected new env written to /specific/env/path, got %q", writtenPath)
-	}
-
-	if writtenVars[envAuthToken] != "sct_test123" {
-		t.Errorf("expected token sct_test123, got %q", writtenVars[envAuthToken])
-	}
-
-	if writtenVars["SAVECRAFT_SOURCE_UUID"] != "source_test123" {
-		t.Errorf("expected source UUID source_test123, got %q", writtenVars["SAVECRAFT_SOURCE_UUID"])
-	}
-}
-
 func TestSetupValidCredentialsSkipsRegistration(t *testing.T) {
 	var buf bytes.Buffer
-	cfg := newTestSetupConfig(&buf)
+	cfg := newTestSetupConfig(t, &buf)
 	cfg.authToken = "sct_valid"
 
 	deps := newWorkingSetupDeps()
@@ -374,7 +309,7 @@ func TestSetupValidCredentialsSkipsRegistration(t *testing.T) {
 
 func TestSetupContextCancellation(t *testing.T) {
 	var buf bytes.Buffer
-	cfg := newTestSetupConfig(&buf)
+	cfg := newTestSetupConfig(t, &buf)
 
 	deps := newWorkingSetupDeps()
 	deps.boot = func(_ context.Context) (*localapi.BootResponse, error) {
@@ -388,10 +323,10 @@ func TestSetupContextCancellation(t *testing.T) {
 	cancel() // pre-cancel
 
 	err := runSetup(ctx, cfg, deps)
-	if err == nil {
-		t.Fatal("expected error from canceled context, got nil")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("missing caller cancellation: %v", err)
 	}
-	if !strings.Contains(err.Error(), "setup canceled") {
-		t.Fatalf("error %q does not contain %q", err.Error(), "setup canceled")
+	if !strings.Contains(err.Error(), "Setup stopped") {
+		t.Fatalf("error %q does not contain %q", err.Error(), "Setup stopped")
 	}
 }

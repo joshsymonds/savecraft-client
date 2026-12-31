@@ -2,6 +2,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -20,13 +21,17 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
-const defaultUpdateTimeout = 120 * time.Second
+const (
+	defaultUpdateTimeout = 120 * time.Second
+	maxManifestBytes     = 1 << 20
+	maxComponentBytes    = 128 << 20
+)
 
 // ErrNoPlatform indicates the manifest has no update for the requested platform.
 var ErrNoPlatform = errors.New("no update available for platform")
 
 // ErrUpToDate indicates the current version is already at or ahead of the manifest version.
-var ErrUpToDate = errors.New("already up to date")
+var ErrUpToDate = daemon.ErrUpToDate
 
 // HTTPUpdater checks a remote manifest for daemon updates and applies them.
 // Downloads are unauthenticated — the install worker serves public binaries.
@@ -40,11 +45,15 @@ type HTTPUpdater struct {
 	// currentVersion is the running daemon's compiled-in version (ldflag
 	// main.version). It is baked into the signed binary, so it is an
 	// unforgeable anti-rollback floor — NOT the env-derived runtime version
-	// (which an attacker could lower). Apply refuses any update not strictly
+	// (which an attacker could lower). Apply refuses any daemon update not strictly
 	// newer than this (finding 5.3 / R8).
 	currentVersion string
 	cacheDir       string
 	client         *http.Client
+	trayPath       string
+	checkedTray    daemon.UpdateInfo
+	activateTray   func(context.Context, string) error
+	restart        *Restart
 }
 
 // Option configures an HTTPUpdater.
@@ -86,13 +95,13 @@ func New(
 	return updater
 }
 
-// Check fetches the daemon manifest and returns update info if a newer version is available.
+// Check returns the components that need replacement from a single verified release.
 func (u *HTTPUpdater) Check(ctx context.Context, currentVersion, platform string) (*daemon.CheckResult, error) {
-	manifestBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json")
+	manifestBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json", maxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("fetch manifest: %w", err)
 	}
-	sigBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json.sig")
+	sigBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json.sig", ed25519.SignatureSize)
 	if err != nil {
 		// A missing/unreachable signature must never downgrade to "skip
 		// verification" — it is a hard failure.
@@ -106,38 +115,56 @@ func (u *HTTPUpdater) Check(ctx context.Context, currentVersion, platform string
 		return nil, fmt.Errorf("verify manifest: %w", err)
 	}
 
-	daemonInfo, ok := parsed.Platforms[platform]
-	if !ok {
+	return u.selectComponents(ctx, &parsed, currentVersion, platform)
+}
+
+func (u *HTTPUpdater) selectComponents(
+	ctx context.Context,
+	parsed *Manifest,
+	currentVersion, platform string,
+) (*daemon.CheckResult, error) {
+	daemonInfo, hasDaemon := parsed.Platforms[platform]
+	trayInfo, hasTray := parsed.Tray[platform]
+	if !hasDaemon && !hasTray {
 		return nil, ErrNoPlatform
 	}
-
-	if !version.IsNewer(parsed.Version, currentVersion) {
-		return nil, ErrUpToDate
+	result := &daemon.CheckResult{}
+	release := parsed.Version
+	if hasDaemon && version.IsNewer(release, currentVersion) && version.IsNewer(release, u.currentVersion) {
+		daemonInfo.Version = release
+		result.Daemon = &daemonInfo
 	}
-
-	daemonInfo.Version = parsed.Version
-
-	result := &daemon.CheckResult{
-		Daemon: &daemonInfo,
+	trayInfo.Version = release
+	needed, failure := u.needsTray(ctx, &trayInfo, hasTray, currentVersion)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("check tray: %w", ctx.Err())
 	}
-
-	// Include tray info if available for this platform.
-	if trayInfo, trayOK := parsed.Tray[platform]; trayOK {
-		trayInfo.Version = parsed.Version
+	if failure != nil {
+		if result.Daemon == nil {
+			return nil, failure
+		}
+		return result, failure
+	}
+	if needed {
+		u.checkedTray = trayInfo
 		result.Tray = &trayInfo
 	}
-
+	if result.Daemon == nil && result.Tray == nil {
+		return nil, ErrUpToDate
+	}
 	return result, nil
 }
 
-// fetchBytes GETs url and returns the full response body, erroring on any
-// non-200 status. Used for the manifest and its detached signature.
-func (u *HTTPUpdater) fetchBytes(ctx context.Context, rawURL string) ([]byte, error) {
+// fetchBytes bounds both fixed and streamed responses before verification.
+func (u *HTTPUpdater) fetchBytes(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
-	resp, err := u.client.Do(req)
+	if pinErr := u.validateUpdateOrigin(rawURL); pinErr != nil {
+		return nil, pinErr
+	}
+	resp, err := u.pinnedClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request %s: %w", rawURL, err)
 	}
@@ -145,7 +172,13 @@ func (u *HTTPUpdater) fetchBytes(ctx context.Context, rawURL string) ([]byte, er
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %d", rawURL, resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", rawURL, err)
 	}
@@ -159,13 +192,12 @@ func (u *HTTPUpdater) fetchBytes(ctx context.Context, rawURL string) ([]byte, er
 // install origin fails closed: no update is trusted.
 func (u *HTTPUpdater) validateUpdateOrigin(rawURL string) error {
 	if err := manifest.RequirePinnedHTTPS(rawURL, u.installURL); err != nil {
-		return fmt.Errorf("refusing update: %w", err)
+		return fmt.Errorf("%w: refusing update: %w", daemon.ErrUpdateOrigin, err)
 	}
 	return nil
 }
 
-// Apply downloads a new daemon binary, verifies its signature and checksum, and replaces binaryPath.
-func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binaryPath string) error {
+func (u *HTTPUpdater) validateComponent(info *daemon.UpdateInfo, tray bool) error {
 	// Pin both URLs to the locally-trusted install origin BEFORE any network
 	// access. This is the chokepoint for the server-pushed SourceUpdateAvailable
 	// path as well as the manifest path (finding 4.1, R6).
@@ -176,116 +208,113 @@ func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binary
 		return err
 	}
 
-	// Anti-rollback: refuse anything not strictly newer than the running
-	// binary's compiled-in version. This closes the server-pushed
-	// SourceUpdateAvailable downgrade vector — a replayed, still-validly-
-	// signed OLD build is rejected before any download (finding 5.3 / R8).
-	// info.Version is attacker-influenced on the WS path; u.currentVersion
-	// is baked into the signed binary, so the comparison is trustworthy.
+	// Only the exact signed tray record, at the configured sibling path,
+	// may use the independent tray floor checked under the target lock.
+	if tray {
+		if *info != u.checkedTray {
+			return fmt.Errorf("%w: refusing unchecked tray", daemon.ErrUpdateVersion)
+		}
+		return nil
+	}
 	if !version.IsNewer(info.Version, u.currentVersion) {
 		return fmt.Errorf(
-			"refusing update: version %q is not newer than running %q (anti-rollback)",
-			info.Version, u.currentVersion,
+			"%w: refusing update: version %q is not newer than running %q (anti-rollback)",
+			daemon.ErrUpdateVersion,
+			info.Version,
+			u.currentVersion,
 		)
 	}
-
-	if err := os.MkdirAll(u.cacheDir, 0o750); err != nil {
-		return fmt.Errorf("create cache dir: %w", err)
-	}
-
-	tempBinaryPath := filepath.Join(u.cacheDir, "daemon-update.tmp")
-	tempSigPath := filepath.Join(u.cacheDir, "daemon-update.tmp.sig")
-
-	defer cleanupTempFiles(tempBinaryPath, tempSigPath)
-
-	if err := downloadToFile(ctx, info.URL, tempBinaryPath, u.client); err != nil {
-		return fmt.Errorf("download binary: %w", err)
-	}
-
-	if err := downloadToFile(ctx, info.SignatureURL, tempSigPath, u.client); err != nil {
-		return fmt.Errorf("download signature: %w", err)
-	}
-
-	binaryBytes, err := os.ReadFile(filepath.Clean(tempBinaryPath))
-	if err != nil {
-		return fmt.Errorf("read downloaded binary: %w", err)
-	}
-
-	sigBytes, sigReadErr := os.ReadFile(filepath.Clean(tempSigPath))
-	if sigReadErr != nil {
-		return fmt.Errorf("read downloaded signature: %w", sigReadErr)
-	}
-
-	// Unconditional: a nil/invalid key makes signing.Verify fail closed.
-	// The self-update signature can never be skipped (epic R3).
-	if verifyErr := signing.Verify(u.pubKey, binaryBytes, sigBytes); verifyErr != nil {
-		return fmt.Errorf("signature verification: %w", verifyErr)
-	}
-
-	actualHash := sha256.Sum256(binaryBytes)
-	actualHex := hex.EncodeToString(actualHash[:])
-	if actualHex != info.SHA256 {
-		return fmt.Errorf("sha256 mismatch: got %s, want %s", actualHex, info.SHA256)
-	}
-
-	replaceErr := replaceBinary(tempBinaryPath, binaryPath)
-	if replaceErr != nil {
-		return fmt.Errorf("replace binary: %w", replaceErr)
-	}
-
 	return nil
 }
 
-// cleanupTempFiles removes temporary download files, ignoring errors since
-// these are best-effort cleanup of files in a temp/cache directory.
+// SetRestart keeps the daemon stage reserved across the tray attempt,
+// graceful shutdown and publication. Configure before starting checks.
+func (u *HTTPUpdater) SetRestart(r *Restart) { u.restart = r }
+
+// Apply stages a verified daemon for Restart.Prepare. A tray can finish
+// independently, including when its daemon is already current.
+func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binaryPath string) error {
+	tray := u.trayPath != "" && binaryPath == u.trayPath
+	if err := u.validateComponent(info, tray); err != nil {
+		return err
+	}
+	unlock, err := lockTarget(binaryPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	// Recheck the installed image under the same lock held through publication.
+	// Another service may have advanced it since this process checked.
+	if tray {
+		if _, err = u.checkTrayFloor(info, u.currentVersion); err != nil {
+			return err
+		}
+	} else if live := installedVersion(binaryPath, "main.version="); live != "" && !version.IsNewer(info.Version, live) {
+		return fmt.Errorf("%w: daemon release no newer than installed %q", daemon.ErrUpdateVersion, live)
+	}
+	payload, err := u.downloadVerified(ctx, info)
+	if err != nil {
+		return err
+	}
+	if tray {
+		return u.installTray(ctx, info, payload)
+	}
+	if _, err = stageBinary(bytes.NewReader(payload), binaryPath); err != nil {
+		return fmt.Errorf("%w: stage daemon: %w", daemon.ErrUpdateStorage, err)
+	}
+	if u.restart != nil {
+		if reserveErr := u.restart.reserveStage(binaryPath, unlock); reserveErr != nil {
+			return reserveErr
+		}
+		unlock = nil // Prepare or Finish releases the reservation.
+	}
+	return nil
+}
+
+// A redirect can fail the origin check inside the HTTP client. Preserve
+// that decision when classifying download failures.
+func downloadFailure(part string, err error) error {
+	var step daemon.UpdateError
+	if errors.As(err, &step) {
+		return fmt.Errorf("download %s: %w", part, err)
+	}
+	return fmt.Errorf("%w %s: %w", daemon.ErrUpdateDownload, part, err)
+}
+
+func (u *HTTPUpdater) downloadVerified(ctx context.Context, info *daemon.UpdateInfo) ([]byte, error) {
+	binaryBytes, err := u.fetchBytes(ctx, info.URL, maxComponentBytes)
+	if err != nil {
+		return nil, downloadFailure("binary", err)
+	}
+	sigBytes, err := u.fetchBytes(ctx, info.SignatureURL, ed25519.SignatureSize)
+	if err != nil {
+		return nil, downloadFailure("signature", err)
+	}
+	if verifyErr := signing.Verify(u.pubKey, binaryBytes, sigBytes); verifyErr != nil {
+		return nil, fmt.Errorf("%w: %w", daemon.ErrUpdateSignature, verifyErr)
+	}
+	actualHash := sha256.Sum256(binaryBytes)
+	if actualHex := hex.EncodeToString(actualHash[:]); actualHex != info.SHA256 {
+		return nil, fmt.Errorf("%w: got %s, want %s", daemon.ErrUpdateChecksum, actualHex, info.SHA256)
+	}
+	return binaryBytes, nil
+}
+
+// cleanupTempFiles removes locally selected stage and rollback files best-effort.
 func cleanupTempFiles(paths ...string) {
 	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			// Best-effort cleanup; nothing actionable on failure.
+		dir, name := filepath.Split(path)
+		root, err := os.OpenRoot(filepath.Clean(dir))
+		if err != nil {
+			continue
+		}
+		if cleanupErr := errors.Join(root.Remove(name), root.Close()); cleanupErr != nil {
+			// A later update can reclaim a stale stage under the target lock.
 			continue
 		}
 	}
-}
-
-func downloadToFile(ctx context.Context, url, destPath string, client *http.Client) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s returned %d", url, resp.StatusCode)
-	}
-
-	outFile, err := os.Create(filepath.Clean(destPath))
-	if err != nil {
-		return fmt.Errorf("create %s: %w", destPath, err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			_ = outFile.Close()
-		}
-	}()
-
-	if _, copyErr := io.Copy(outFile, resp.Body); copyErr != nil {
-		return fmt.Errorf("write %s: %w", destPath, copyErr)
-	}
-
-	if syncErr := outFile.Sync(); syncErr != nil {
-		return fmt.Errorf("sync %s: %w", destPath, syncErr)
-	}
-
-	closed = true
-	if closeErr := outFile.Close(); closeErr != nil {
-		return fmt.Errorf("close %s: %w", destPath, closeErr)
-	}
-
-	return nil
 }

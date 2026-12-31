@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"strings"
+	"sync"
 )
 
 var (
@@ -20,42 +21,25 @@ var (
 	//go:embed fonts/rajdhani-700.woff2
 	fontRajdhani700 []byte
 
-	// Pre-computed base64 font strings and compiled template, initialized once.
-	fontB64PressStart2P string
-	fontB64Rajdhani600  string
-	fontB64Rajdhani700  string
-	dialogTmpl          *template.Template
+	// Keep font encoding and template compilation off the normal linked startup path.
+	dialogTmpl = sync.OnceValue(func() *template.Template { //nolint:gochecknoglobals // immutable, lazy template cache
+		page := strings.NewReplacer(
+			"{{.FontPressStart2P}}", base64.StdEncoding.EncodeToString(fontPressStart2P),
+			"{{.FontRajdhani600}}", base64.StdEncoding.EncodeToString(fontRajdhani600),
+			"{{.FontRajdhani700}}", base64.StdEncoding.EncodeToString(fontRajdhani700),
+		).Replace(dialogTemplate)
+		return template.Must(template.New("dialog").Parse(page))
+	})
 )
 
-func init() {
-	fontB64PressStart2P = base64.StdEncoding.EncodeToString(fontPressStart2P)
-	fontB64Rajdhani600 = base64.StdEncoding.EncodeToString(fontRajdhani600)
-	fontB64Rajdhani700 = base64.StdEncoding.EncodeToString(fontRajdhani700)
-	dialogTmpl = template.Must(template.New("dialog").Parse(dialogTemplate))
-}
-
-// dialogTemplateData holds the variables injected into the dialog HTML.
-type dialogTemplateData struct {
-	Code             string
-	FontPressStart2P string
-	FontRajdhani600  string
-	FontRajdhani700  string
-}
-
-// renderDialogHTML produces the complete HTML page for the pairing dialog.
+// Only the code is dynamic. Keep it in an escaped HTML text context.
 func renderDialogHTML(code string) (string, error) {
-	data := dialogTemplateData{
-		Code:             code,
-		FontPressStart2P: fontB64PressStart2P,
-		FontRajdhani600:  fontB64Rajdhani600,
-		FontRajdhani700:  fontB64Rajdhani700,
-	}
-
 	var buf strings.Builder
-	if err := dialogTmpl.Execute(&buf, data); err != nil {
+	tmpl := dialogTmpl()
+
+	if err := tmpl.Execute(&buf, code); err != nil {
 		return "", fmt.Errorf("execute dialog template: %w", err)
 	}
-
 	return buf.String(), nil
 }
 
@@ -89,9 +73,7 @@ const dialogTemplate = `<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
 
   body {
-    width: 420px;
-    height: 480px;
-    overflow: hidden;
+    min-height: 100vh;
     background: #05071a;
     color: #e8e0d0;
     font-family: 'Rajdhani', sans-serif;
@@ -106,8 +88,8 @@ const dialogTemplate = `<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 32px;
-    padding: 40px;
+    gap: min(32px, 6vh);
+    padding: 16px;
     animation: fade-in 0.4s ease-out;
   }
 
@@ -185,40 +167,6 @@ const dialogTemplate = `<!DOCTYPE html>
     transform: translateY(0);
   }
 
-  /* ── Waiting state ────────────────────── */
-
-  .waiting-section {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 16px;
-  }
-
-  .waiting-text {
-    font-size: 18px;
-    font-weight: 600;
-    color: #a0a8cc;
-    animation: pulse-text 2s ease-in-out infinite;
-  }
-
-  .spinner {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-  }
-
-  .spinner-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #c8a84e;
-    opacity: 0.4;
-    animation: dot-pulse 1.2s ease-in-out infinite;
-  }
-
-  .spinner-dot:nth-child(2) { animation-delay: 0.2s; }
-  .spinner-dot:nth-child(3) { animation-delay: 0.4s; }
-
   /* ── Close link ───────────────────────── */
 
   .close-link {
@@ -254,17 +202,6 @@ const dialogTemplate = `<!DOCTYPE html>
     to   { opacity: 1; transform: translateY(0); }
   }
 
-  @keyframes pulse-text {
-    0%, 100% { opacity: 0.5; }
-    50%      { opacity: 1; }
-  }
-
-  @keyframes dot-pulse {
-    0%, 80%, 100% { opacity: 0.4; transform: scale(1); }
-    40%           { opacity: 1; transform: scale(1.3); }
-  }
-
-  .hidden { display: none; }
 </style>
 </head>
 <body>
@@ -277,36 +214,11 @@ const dialogTemplate = `<!DOCTYPE html>
 
     <div class="code-section">
       <span class="code-label">Your link code</span>
-      <div class="code-value">{{.Code}}</div>
+      <div class="code-value">{{.}}</div>
     </div>
 
-    <button id="link-btn" class="link-btn" onclick="onLinkClick()">Link Account</button>
-
-    <div id="waiting" class="waiting-section hidden">
-      <div class="spinner">
-        <span class="spinner-dot"></span>
-        <span class="spinner-dot"></span>
-        <span class="spinner-dot"></span>
-      </div>
-      <span class="waiting-text">Waiting for pairing...</span>
-    </div>
-
-    <button class="close-link" onclick="onCloseClick()">Skip for now</button>
+    <button id="link-btn" class="link-btn" onclick="openLink()">Link Account</button>
+    <button class="close-link" onclick="closeDialog()">Skip for now</button>
   </div>
-
-  <script>
-    function onLinkClick() {
-      openLink();
-    }
-
-    function onCloseClick() {
-      closeDialog();
-    }
-
-    // Called from Go via Eval when pairing completes.
-    function onPaired() {
-      closeDialog();
-    }
-  </script>
 </body>
 </html>`

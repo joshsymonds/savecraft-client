@@ -13,15 +13,32 @@ readonly INSTALL_URL="${SAVECRAFT_INSTALL_URL:?SAVECRAFT_INSTALL_URL must be set
 readonly ED25519_PUBKEY_B64="${SAVECRAFT_ED25519_PUBKEY:?SAVECRAFT_ED25519_PUBKEY must be set}"
 
 readonly APP_NAME="${SAVECRAFT_APP_NAME:-savecraft}"
-readonly BIN_DIR="${HOME}/.local/bin"
-readonly CONFIG_DIR="${HOME}/.config/${APP_NAME}"
-readonly CACHE_DIR="${HOME}/.cache/${APP_NAME}"
+[[ ${APP_NAME} =~ ^[a-zA-Z0-9_-]+$ && ${HOME} == /* ]] || exit 1
+[[ ${XDG_CONFIG_HOME:-} == /* ]] || XDG_CONFIG_HOME="$HOME/.config"
+[[ ${XDG_CACHE_HOME:-} == /* ]] || XDG_CACHE_HOME="$HOME/.cache"
+[[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME="$HOME/.local/share"
+# Match filepath.Join for redundant separators and dots without resolving ..
+# or symlinks. Keep explicit plugin overrides subject to strict validation.
+for root in HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME; do
+    path=${!root}/
+    while [[ $path == *//* ]]; do path=${path//\/\//\/}; done
+    while [[ $path == */./* ]]; do path=${path//\/.\//\/}; done
+    [[ $path == / ]] || path=${path%/}
+    printf -v "$root" '%s' "$path"
+done
+export XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME
+readonly BIN_DIR="${HOME%/}/.local/bin"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME%/}/${APP_NAME}"
+readonly CACHE_DIR="${XDG_CACHE_HOME%/}/${APP_NAME}"
+readonly DATA_DIR="${XDG_DATA_HOME%/}/${APP_NAME}"
 readonly BINARY_NAME="${APP_NAME}-daemon"
 # Temp files for download — module-level so the EXIT trap can clean them up.
 TMP_BINARY=""
 TMP_SIG=""
+TMP_ENV=""
 
 cleanup() {
+    if [[ -n "$TMP_ENV" ]]; then rm -f "$TMP_ENV"; fi
     if [[ -n "${TMP_BINARY}" ]]; then rm -f "${TMP_BINARY}"; fi
     if [[ -n "${TMP_SIG}" ]]; then rm -f "${TMP_SIG}"; fi
 }
@@ -123,54 +140,89 @@ download() {
 }
 
 # ---------------------------------------------------------------------------
-# install_service — register and start the daemon as an OS service
+# register_service — register the daemon as an OS service
 # Delegates to the daemon binary, which writes the platform-native
 # service config (systemd unit with security hardening, etc.).
 # ---------------------------------------------------------------------------
-install_service() {
+register_service() {
     info "Registering daemon as OS service..."
     "${BIN_DIR}/${BINARY_NAME}" install \
         || die "Failed to register daemon as OS service"
     ok "Daemon registered as OS service"
+}
 
-    info "Starting daemon..."
-    "${BIN_DIR}/${BINARY_NAME}" start \
-        || die "Failed to start daemon"
-    ok "Daemon started"
+# Check before mkdir or chmod, including redirects in an existing parent.
+check_directory() {
+    local dir=$1
+    [[ $dir == /* && $dir != *$'\n'* && $dir != *$'\r'* && /$dir/ != *'/../'* && /$dir/ != *'/./'* ]] \
+        || die "Expected absolute directory without traversal: $dir"
+    while [[ -n $dir ]]; do
+        [[ ! -L $dir ]] || die "Refusing symlink at $dir"
+        dir=${dir%/*}
+    done
+}
+
+secure_config() {
+    local dir=$1
+    check_directory "$dir"
+    [[ -d $dir ]] || return 0
+    chmod 700 "$dir"
+    [[ ! -L $dir/env ]] || die "Refusing symlink at $dir/env"
+    if [[ -e $dir/env ]]; then
+        [[ -f $dir/env ]] || die "Expected regular file at $dir/env"
+        [[ $(stat -c %h "$dir/env") == 1 ]] || die "Refusing hard-linked configuration at $dir/env"
+        chmod 600 "$dir/env"
+    fi
 }
 
 # ---------------------------------------------------------------------------
 # create_env_template — write a commented env file if one doesn't exist
 # ---------------------------------------------------------------------------
 create_env_template() {
-    if [[ -f "${CONFIG_DIR}/env" ]]; then
-        info "Env file already exists at ${CONFIG_DIR}/env — not overwriting"
+    local legacy=$1 target="$CONFIG_DIR/env"
+    if [[ -e $target ]]; then
+        if [[ $legacy != "$target" ]]; then
+            TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
+            cat "$legacy" >"$TMP_ENV"
+            mv -T "$TMP_ENV" "$target"
+            TMP_ENV=""
+        fi
         return
     fi
 
-    {
-        echo "# Savecraft Daemon configuration"
-        echo "# The daemon registers automatically on first start and writes"
-        echo "# SAVECRAFT_AUTH_TOKEN and SAVECRAFT_DEVICE_UUID to this file."
-        echo ""
-        # Write actual values from env vars if provided, otherwise commented template
-        if [[ -n "${SAVECRAFT_SERVER_URL:-}" ]]; then
-            echo "SAVECRAFT_SERVER_URL=${SAVECRAFT_SERVER_URL}"
-        else
-            echo "# Server URL (default: https://api.savecraft.gg)"
-            echo "# SAVECRAFT_SERVER_URL=https://api.savecraft.gg"
-        fi
-        echo ""
-        if [[ -n "${SAVECRAFT_INSTALL_URL:-}" ]]; then
-            echo "SAVECRAFT_INSTALL_URL=${SAVECRAFT_INSTALL_URL}"
-        else
-            echo "# Install URL for daemon updates (default: https://install.savecraft.gg)"
-            echo "# SAVECRAFT_INSTALL_URL=https://install.savecraft.gg"
-        fi
-        echo ""
-        echo "# Log level: debug, info, warn, error (default: info)"
-        echo "# SAVECRAFT_LOG_LEVEL=info"
-    } >"${CONFIG_DIR}/env"
+    TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
+    if [[ -f $legacy && $legacy != "$target" ]]; then
+        cat "$legacy" >"$TMP_ENV"
+    else
+        {
+            echo "# Savecraft Daemon configuration"
+            echo "# The daemon registers automatically on first start and writes"
+            echo "# SAVECRAFT_AUTH_TOKEN and SAVECRAFT_SOURCE_UUID to this file."
+            echo ""
+            # Write actual values from env vars if provided, otherwise commented template
+            if [[ -n "${SAVECRAFT_SERVER_URL:-}" ]]; then
+                echo "SAVECRAFT_SERVER_URL=${SAVECRAFT_SERVER_URL}"
+            else
+                echo "# Server URL (default: https://api.savecraft.gg)"
+                echo "# SAVECRAFT_SERVER_URL=https://api.savecraft.gg"
+            fi
+            echo ""
+            if [[ -n "${SAVECRAFT_INSTALL_URL:-}" ]]; then
+                echo "SAVECRAFT_INSTALL_URL=${SAVECRAFT_INSTALL_URL}"
+            else
+                echo "# Install URL for daemon updates (default: https://install.savecraft.gg)"
+                echo "# SAVECRAFT_INSTALL_URL=https://install.savecraft.gg"
+            fi
+            echo ""
+            echo "# Log level: debug, info, warn, error (default: info)"
+            echo "# SAVECRAFT_LOG_LEVEL=info"
+        } >"$TMP_ENV"
+    fi
+    # Publish only complete contents. Never replace a concurrently created env.
+    # One same-directory rename leaves no second link after an interruption.
+    # GNU mv -n can report success when it skipped an existing destination.
+    mv -nT "$TMP_ENV" "$target" && [[ ! -e $TMP_ENV ]] || die "Could not publish configuration at $target"
+    TMP_ENV=""
 
     info "Created env template at ${CONFIG_DIR}/env"
 }
@@ -200,81 +252,177 @@ is_token_expired() {
 }
 
 # ---------------------------------------------------------------------------
-# repair_link — call POST /repair to get a fresh pairing token
-#   $1  base URL (e.g. http://localhost:9182)
-#   Prints the new link URL on success, empty string on failure.
-# ---------------------------------------------------------------------------
-repair_link() {
-    local base_url="$1"
-    local response
-    response="$(curl -sf -X POST "${base_url}/repair" 2>/dev/null || true)"
-    if [[ -n "${response}" ]]; then
-        local link_url
-        link_url="$(echo "${response}" | sed -n 's/.*"linkUrl"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-        if [[ -n "${link_url}" ]]; then
-            echo "${link_url}"
+# Only grep status 1 means absent. A read error must never authorize replacement.
+profile_matches() {
+    local status=0
+    grep "$1" "$2" >/dev/null || status=$?
+    ((status <= 1)) || die "Could not read configuration at $2"
+    ((status == 0))
+}
+
+# Read only individual settings. Never execute the env file as shell code.
+setting() {
+    local value file=${3:-$CONFIG_DIR/env}
+    if [[ ! -f $file ]] || ! profile_matches "^[[:space:]]*$1=" "$file"; then
+        printf '%s' "$2"
+        return
+    fi
+    value=$(sed -n "s/^[[:space:]]*$1=[[:space:]]*//p" "$file" | tail -1 | sed 's/[[:space:]]*$//') || return 1
+    case "$value" in
+        \"*\" | \'*\') value=${value:1:-1} ;;
+    esac
+    printf '%s' "$value"
+}
+
+# The local API emits compact JSON with simple string fields.
+field() {
+    sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$2"
+}
+
+local_get() {
+    if command -v curl >/dev/null; then
+        curl -q --noproxy '*' --max-time 2 -s -w '\n%{http_code}' "$1" 2>/dev/null
+    else
+        local response
+        if response=$(wget --no-proxy --max-redirect=0 -T 2 -t 1 -S -O - "$1" 2>&1); then
+            printf '%s\n200\n' "$response"
+        elif [[ $response =~ HTTP/[0-9.]+[[:space:]]+(404|503)[[:space:]] ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+        else
+            return 1
         fi
     fi
 }
 
-# ---------------------------------------------------------------------------
-# wait_for_link — poll the daemon's /link endpoint for the link URL
-#   $1  base URL (e.g. http://localhost:9182)
-#   Prints "paired" if already linked, the link URL on success, or empty
-#   string on timeout/failure.
-# ---------------------------------------------------------------------------
 wait_for_link() {
-    local base_url="$1"
-    local max_wait=15
-    local waited=0
+    local base_url=$1 expected=$2 response state version link_url expires_at code
+    local deadline=$((SECONDS + 30)) attempt pending=false
+    for ((attempt = 0; attempt < 15 && SECONDS < deadline; attempt++)); do
+        if ((attempt)); then sleep 1; fi
+        ((SECONDS < deadline)) || break
+        pending=false
+        response=$(local_get "$base_url/boot") || continue
+        [[ ${response##*$'\n'} == 200 ]] || continue
+        version=$(field version "$response")
+        [[ $version == "$expected" ]] || continue
+        state=$(field state "$response")
+        case $state in
+            running | registered) ;;
+            error) return 1 ;;
+            *) continue ;;
+        esac
+        if [[ $state == running && $response =~ \"linked\"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}] ]]; then
+            ok "Device is already linked to your account."
+            return
+        fi
 
-    info "Waiting for daemon to register..." >&2
-    while [[ ${waited} -lt ${max_wait} ]]; do
-        local http_code response
-        # Capture both body and HTTP status code (-s without -f so we get error bodies).
-        response="$(curl -s -w '\n%{http_code}' "${base_url}/link" 2>/dev/null || true)"
-        if [[ -n "${response}" ]]; then
-            http_code="$(echo "${response}" | tail -1)"
-            local body
-            body="$(echo "${response}" | sed '$d')"
-
-            # 404 = already paired, no link code needed
-            if [[ "${http_code}" == "404" ]]; then
-                echo "paired"
+        # A 404 from an older daemon is ambiguous. Expiry is refreshed by
+        # the daemon. Re-pairing would detach a previously linked account.
+        response=$(local_get "$base_url/link") || continue
+        if [[ ${response##*$'\n'} == 200 ]]; then
+            link_url=$(field linkUrl "$response")
+            code=$(field linkCode "$response")
+            expires_at=$(field expiresAt "$response")
+            if [[ -n $code && $link_url == http*://*/link/"$code" ]] && ! is_token_expired "$expires_at"; then
+                ok "Device registered. Link it to your account:"
+                printf '    %s\n' "$link_url"
                 return
             fi
-
-            if [[ "${http_code}" == "200" ]] && [[ -n "${body}" ]]; then
-                local link_url expires_at
-                link_url="$(echo "${body}" | sed -n 's/.*"linkUrl"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-                expires_at="$(echo "${body}" | sed -n 's/.*"expiresAt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-
-                if [[ -n "${link_url}" ]]; then
-                    # Check if the token is stale and needs refreshing.
-                    if is_token_expired "${expires_at}"; then
-                        info "Pairing token expired, requesting a fresh one..." >&2
-                        local fresh_url
-                        fresh_url="$(repair_link "${base_url}")"
-                        if [[ -n "${fresh_url}" ]]; then
-                            echo "${fresh_url}"
-                            return
-                        fi
-                        # Repair failed — fall through to keep polling.
-                    else
-                        echo "${link_url}"
-                        return
-                    fi
-                fi
-            fi
         fi
-        sleep 1
-        waited=$((waited + 1))
+        [[ $state == running && ${response##*$'\n'} =~ ^(404|503)$ ]] || continue
+        pending=true
     done
+    [[ $pending == true ]] || return 1
+    warn "Daemon ready. Account confirmation pending. Check the tray or $base_url/link."
 }
 
 # ---------------------------------------------------------------------------
-# main
-# ---------------------------------------------------------------------------
+# Select the same settings for validation and subsequent migration.
+profile_source() {
+    local legacy="$HOME/.config/$APP_NAME/env" target="$CONFIG_DIR/env"
+    if [[ ! -e $target && -f $legacy ]]; then
+        printf '%s' "$legacy"
+    elif [[ $target != "$legacy" && -f $legacy && -f $target ]] \
+        && ! profile_matches '^[[:space:]]*[^#[:space:]]' "$target" \
+        && profile_matches '^[[:space:]]*SAVECRAFT_AUTH_TOKEN=[^[:space:]]' "$legacy"; then
+        printf '%s' "$legacy"
+    else
+        printf '%s' "$target"
+    fi
+}
+
+# The XDG profile is now authoritative. Retire only credentials that were
+# copied successfully, including an interrupted migration retried on reinstall.
+# Leave other settings and distinct legacy accounts alone.
+retire_legacy_credentials() {
+    local legacy=$1 target="$CONFIG_DIR/env" token source current_token current_source
+    [[ -f $legacy && ! $legacy -ef $target ]] || return 0
+    token=$(setting SAVECRAFT_AUTH_TOKEN "" "$legacy")
+    [[ -n $token ]] || return 0
+    current_token=$(setting SAVECRAFT_AUTH_TOKEN "" "$target")
+    source=$(setting SAVECRAFT_SOURCE_UUID "" "$legacy")
+    current_source=$(setting SAVECRAFT_SOURCE_UUID "" "$target")
+    [[ $token == "$current_token" && $source == "$current_source" ]] || return 0
+    TMP_ENV=$(mktemp "${legacy%/*}/.env.XXXXXXXX")
+    sed -E '/^[[:space:]]*SAVECRAFT_(AUTH_TOKEN|SOURCE_UUID|REGISTRATION_ID)=/d' "$legacy" >"$TMP_ENV"
+    mv -T "$TMP_ENV" "$legacy"
+    TMP_ENV=""
+}
+
+# Mirror pluginmgr.CheckServiceCache for both generations of the cache.
+is_cache_directory() {
+    local file found=false stage=false metadata=false
+    [[ -d $1 && -r $1 && -x $1 ]] || return 1
+    for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [[ ! -L $file ]] || return 1
+        [[ -e $file ]] || continue
+        [[ -f $file ]] || return 1
+        if [[ ${1##*/} == updates ]]; then
+            case ${file##*/} in
+                daemon-update.tmp | daemon-update.tmp.sig | tray-release.json | tray-release.json.tmp) continue ;;
+                *) return 1 ;;
+            esac
+        fi
+        case ${file##*/} in
+            parser.cache | parser.wasm) found=true ;;
+            parser.wasm.sig | sha256.txt | version.txt) metadata=true ;;
+            .parser-*)
+                [[ ${file##*/} =~ ^\.parser-[0-9]+$ ]] || return 1
+                stage=true
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    # Only the default location identifies an empty game directory.
+    [[ ${1##*/} == updates || $found == true ||
+        ($metadata == false && ($stage == true || ${1%/*} == "$DATA_DIR/plugins")) ]]
+}
+
+# Sets profile and plugins in main, both before download and under lock.
+validate_profile() {
+    secure_config "$HOME/.config/$APP_NAME"
+    secure_config "$CONFIG_DIR"
+    check_directory "$BIN_DIR"
+    check_directory "$CACHE_DIR"
+    check_directory "$DATA_DIR"
+    profile=$(profile_source)
+    plugins=$(setting SAVECRAFT_CACHE_DIR "${SAVECRAFT_CACHE_DIR:-}" "$profile")
+    plugins=${plugins:-$DATA_DIR/plugins}
+    check_directory "$plugins/updates"
+    local root
+    for root in "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$BIN_DIR" "$CONFIG_DIR" "$CACHE_DIR" "$DATA_DIR"; do
+        [[ $plugins != / && $plugins != */ && $plugins != *//* && $root/ != "$plugins/"* ]] \
+            || die "Use an absolute, dedicated SAVECRAFT_CACHE_DIR"
+    done
+    local entry
+    for entry in "$plugins"/* "$plugins"/.[!.]* "$plugins"/..?*; do
+        [[ ! -L $entry ]] || die "Refusing symlink in plugin cache"
+        [[ -e $entry ]] || continue
+        is_cache_directory "$entry" \
+            || die "SAVECRAFT_CACHE_DIR must be dedicated to plugins: $plugins"
+    done
+}
+
 main() {
     local no_service=false
 
@@ -305,7 +453,12 @@ main() {
     info "Platform: ${os}/${arch}"
 
     # Create directories
-    mkdir -p "${BIN_DIR}" "${CONFIG_DIR}" "${CACHE_DIR}"
+    umask 077
+    local plugins status_port profile
+    validate_profile
+
+    mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$CACHE_DIR" "$DATA_DIR"
+    chmod 700 "$CONFIG_DIR"
     info "Created directories"
 
     # Check if we can skip the download (same binary already installed)
@@ -346,12 +499,8 @@ main() {
         rm -f "${tmp_manifest}" "${tmp_manifest_sig}"
     fi
 
-    if [[ "${skip_download}" == "true" ]]; then
-        local daemon_version
-        daemon_version="$("${BIN_DIR}/${BINARY_NAME}" version 2>&1 || true)"
-        ok "Binary up to date (${daemon_version:-${BINARY_NAME}})"
-    else
-        TMP_BINARY="$(mktemp)"
+    if [[ "${skip_download}" != "true" ]]; then
+        TMP_BINARY="$(mktemp "$BIN_DIR/.daemon.XXXXXXXX")"
         TMP_SIG="$(mktemp)"
 
         info "Downloading ${artifact}..."
@@ -369,23 +518,80 @@ main() {
         else
             die "Signature verification FAILED — aborting install"
         fi
+    fi
 
+    # Share the daemon's env parent directory lock across atomic renames.
+    # A registration may have replaced a template during the download.
+    local profile_fd legacy_fd legacy_dir="$HOME/.config/$APP_NAME"
+    if [[ -d $legacy_dir && ! $legacy_dir -ef $CONFIG_DIR ]]; then
+        exec {legacy_fd}<"$legacy_dir"
+        flock -x "$legacy_fd" || die "Cannot lock legacy configuration"
+    fi
+    exec {profile_fd}<"$CONFIG_DIR"
+    flock -x "$profile_fd" || die "Cannot lock configuration at $CONFIG_DIR"
+    validate_profile
+
+    if [[ "${skip_download}" != "true" ]]; then
         # Install binary (mv is atomic and works even if the target is a running
         # executable — the old inode stays alive for the running process).
         chmod +x "${TMP_BINARY}"
         mv -f "${TMP_BINARY}" "${BIN_DIR}/${BINARY_NAME}"
         TMP_BINARY="" # already moved; prevent cleanup trap from deleting it
-        local daemon_version
-        daemon_version="$("${BIN_DIR}/${BINARY_NAME}" version 2>&1 || true)"
-        ok "Installed ${daemon_version:-${BINARY_NAME}}"
     fi
 
     # Write env file — daemon self-registers on first boot
-    create_env_template
+    create_env_template "$profile"
 
-    # Service registration
+    mkdir -p "$plugins/updates"
+    # Retain a one-command override for the next login, including installs
+    # without systemd. Never replace a choice already present in the profile.
+    if [[ -n ${SAVECRAFT_CACHE_DIR:-} ]] && ! profile_matches '^[[:space:]]*SAVECRAFT_CACHE_DIR=' "$CONFIG_DIR/env"; then
+        TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
+        cat "$CONFIG_DIR/env" >"$TMP_ENV"
+        printf '\nSAVECRAFT_CACHE_DIR=%s\n' "$plugins" >>"$TMP_ENV"
+        mv -T "$TMP_ENV" "$CONFIG_DIR/env"
+        TMP_ENV=""
+    fi
+    export SAVECRAFT_CACHE_DIR="$plugins"
+
+    local daemon_version
+    daemon_version="$("${BIN_DIR}/${BINARY_NAME}" version 2>&1 || true)"
+    if [[ $skip_download == true ]]; then
+        ok "Binary up to date (${daemon_version:-${BINARY_NAME}})"
+    else
+        ok "Installed ${daemon_version:-${BINARY_NAME}}"
+    fi
+
+    # Keep both profiles locked until the service accepts the migration.
+    # A customized login unit can refuse replacement and still need its env.
     if [[ "${no_service}" == "false" ]]; then
-        install_service
+        status_port=$(setting SAVECRAFT_STATUS_PORT "${SAVECRAFT_STATUS_PORT:-}")
+        status_port=${status_port:-9182}
+        [[ $status_port =~ ^[0-9]{1,5}$ ]] || die "Invalid status port"
+        ((10#$status_port > 0 && 10#$status_port <= 65535)) || die "Invalid status port"
+        export SAVECRAFT_STATUS_PORT="$status_port"
+        [[ $daemon_version == "savecraft-daemon "?* ]] || die "Cannot determine installed version"
+        register_service
+    fi
+    if [[ -n ${legacy_fd:-} ]]; then
+        local login="$HOME/.config/systemd/user"
+        local unit="$BINARY_NAME.service"
+        if [[ $no_service == false ]] || {
+            [[ ! -e $login/$unit && ! -L $login/$unit ]] \
+                && [[ ! -e $login/default.target.wants/$unit && ! -L $login/default.target.wants/$unit ]]
+        }; then
+            retire_legacy_credentials "$legacy_dir/env"
+        fi
+        exec {legacy_fd}<&-
+    fi
+    exec {profile_fd}<&-
+
+    # Startup may itself need to register under the profile lock.
+    if [[ $no_service == false ]]; then
+        info "Starting daemon..."
+        systemctl --user restart "${BINARY_NAME}.service" || die "Failed to restart daemon. Check the service locally. Keep system logs and pairing links private. Preview sanitized diagnostics with ~/.local/bin/$BINARY_NAME diagnostics."
+        wait_for_link "http://localhost:$status_port" "${daemon_version#savecraft-daemon }" \
+            || die "Daemon did not register and become ready at $daemon_version. Check the service locally. Keep system logs and pairing links private. Preview sanitized diagnostics with ~/.local/bin/$BINARY_NAME diagnostics."
     else
         info "Skipping OS service registration (--no-service)"
     fi
@@ -397,39 +603,7 @@ main() {
     echo "  Daemon:   ${BIN_DIR}/${BINARY_NAME}"
     echo "  Config:   ${CONFIG_DIR}/env"
     echo "  Cache:    ${CACHE_DIR}/"
-    echo ""
-
-    # Wait for the daemon to register and retrieve the link URL.
-    if [[ "${no_service}" == "false" ]]; then
-        local status_port="${SAVECRAFT_STATUS_PORT:-9182}"
-        local link_url=""
-        link_url="$(wait_for_link "http://localhost:${status_port}")"
-
-        if [[ "${link_url}" == "paired" ]]; then
-            echo ""
-            ok "Device is already linked to your account."
-            echo ""
-        elif [[ -n "${link_url}" ]]; then
-            echo ""
-            ok "Device registered. Link it to your account:"
-            echo ""
-            echo "    ${link_url}"
-            echo ""
-        else
-            echo ""
-            warn "Something went wrong — the daemon did not respond in time."
-            echo ""
-            echo "  Try reinstalling:"
-            echo "    curl -sSL ${INSTALL_URL} | bash"
-            echo ""
-            echo "  If the problem persists, check the logs and bring them to"
-            echo "  our Discord (https://discord.gg/YnC8stpEmF) or paste them"
-            echo "  into your local LLM for debugging:"
-            echo ""
-            echo "    journalctl --user -u ${BINARY_NAME} --no-pager -n 50"
-            echo ""
-        fi
-    fi
+    echo "  Plugins:  $plugins/"
     echo ""
 }
 

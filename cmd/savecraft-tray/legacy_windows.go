@@ -1,0 +1,230 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+type legacyProbe struct {
+	target string
+	marker windows.Handle
+	user   *windows.SID
+	retire bool
+}
+
+func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return fmt.Errorf("snapshot processes: %w", err)
+	}
+	defer windows.CloseHandle(snapshot)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("identify current user: %w", err)
+	}
+	probe := legacyProbe{target, marker, user.User.Sid, retire}
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == 0 || entry.ProcessID == windows.GetCurrentProcessId() {
+			continue
+		}
+		if checkErr := probe.inspect(entry.ProcessID, windows.UTF16ToString(entry.ExeFile[:])); checkErr != nil {
+			return fmt.Errorf("inspect legacy tray (PID %d): %w", entry.ProcessID, checkErr)
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return fmt.Errorf("enumerate processes: %w", err)
+	}
+	return nil
+}
+
+func (p legacyProbe) inspect(pid uint32, name string) error {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		// System processes commonly deny access. An exited PID is gone.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) ||
+			(errors.Is(err, windows.ERROR_ACCESS_DENIED) && !legacyTrayName(p.target, name)) {
+			return nil
+		}
+		return fmt.Errorf("open process: %w", err)
+	}
+	defer windows.CloseHandle(process)
+	var path [32768]uint16
+	size := uint32(len(path))
+	if err = windows.QueryFullProcessImageName(process, 0, &path[0], &size); err != nil {
+		if legacyTrayName(p.target, name) {
+			return fmt.Errorf("query process image: %w", err)
+		}
+		return nil
+	}
+	image := windows.UTF16ToString(path[:size])
+	return p.checkImage(pid, process, image)
+}
+
+func (p legacyProbe) checkImage(pid uint32, process windows.Handle, image string) error {
+	var holder windows.Handle
+	held, err := legacyTrayConflict(p.target, image, func() (bool, error) {
+		own, checkErr := p.owns(process)
+		if checkErr != nil || !own {
+			return false, checkErr
+		}
+		holder, checkErr = windows.OpenProcess(
+			windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_DUP_HANDLE|windows.SYNCHRONIZE,
+			false,
+			pid,
+		)
+		if checkErr != nil {
+			return false, fmt.Errorf("open tray handles: %w", checkErr)
+		}
+		if checkErr := compareObjects.Find(); checkErr != nil {
+			return false, fmt.Errorf("resolve object comparison: %w", checkErr)
+		}
+		same, _, _ := compareObjects.Call(uintptr(process), uintptr(holder))
+		if same == 0 {
+			return false, errors.New("tray process changed during inspection")
+		}
+		return holdsLegacyMutex(holder, p.marker)
+	})
+	if holder != 0 {
+		defer windows.CloseHandle(holder)
+	}
+	if err != nil || !held {
+		return err
+	}
+	if !p.retire || !strings.EqualFold(p.target, image) {
+		return errLegacyActive
+	}
+	installed, err := os.Stat(p.target)
+	if err != nil {
+		return fmt.Errorf("stat installed tray: %w", err)
+	}
+	running, err := os.Stat(image)
+	if err != nil || !os.SameFile(installed, running) {
+		return errors.New("cannot verify running tray file")
+	}
+	return closeLegacyTray(pid, holder)
+}
+
+var errLegacyActive = errors.New("earlier Savecraft tray still active")
+
+func (p legacyProbe) owns(process windows.Handle) (bool, error) {
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return false, fmt.Errorf("open process token: %w", err)
+	}
+	defer token.Close()
+	owner, err := token.GetTokenUser()
+	if err != nil {
+		return false, fmt.Errorf("identify process owner: %w", err)
+	}
+	return owner.User.Sid.Equals(p.user), nil
+}
+
+type legacyWindow struct {
+	pid  uint32
+	hwnd windows.HWND
+}
+
+func findLegacyWindow(hwnd windows.HWND, match *legacyWindow) uintptr {
+	var pid uint32
+	if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err == nil && pid == match.pid {
+		var class [64]uint16
+		if _, err := windows.GetClassName(
+			hwnd,
+			&class[0],
+			int32(len(class)),
+		); err == nil &&
+			windows.UTF16ToString(class[:]) == "SystrayClass" {
+			match.hwnd = hwnd
+		}
+	}
+	return 1
+}
+
+// Use fyne.io/systray's normal Quit message. Never fall back to killing
+// by name or PID, even for a hung or cross-session predecessor.
+func closeLegacyTray(pid uint32, holder windows.Handle) error {
+	match := legacyWindow{pid: pid}
+	if err := windows.EnumWindows(windows.NewCallback(findLegacyWindow), unsafe.Pointer(&match)); err != nil {
+		return fmt.Errorf("enumerate tray windows: %w", err)
+	}
+	post := windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
+	var owner uint32
+	if _, err := windows.GetWindowThreadProcessId(match.hwnd, &owner); err != nil || owner != pid {
+		return errors.New("cannot locate earlier tray window")
+	}
+	state, err := windows.WaitForSingleObject(holder, 0)
+	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errors.New("tray changed before shutdown")
+	}
+	const wmClose = 0x0010
+	if ok, _, postErr := post.Call(uintptr(match.hwnd), wmClose, 0, 0); ok == 0 {
+		return fmt.Errorf("request tray exit: %w", postErr)
+	}
+	state, err = windows.WaitForSingleObject(holder, 5000)
+	if err != nil {
+		return fmt.Errorf("confirm tray exit: %w", err)
+	}
+	if state != windows.WAIT_OBJECT_0 {
+		return errors.New("earlier tray did not exit within five seconds")
+	}
+	return nil
+}
+
+//nolint:gochecknoglobals // Resolve the system procedure once across installer readiness samples.
+var compareObjects = windows.NewLazySystemDLL("kernelbase.dll").NewProc("CompareObjectHandles")
+
+// PROCESS_HANDLE_SNAPSHOT_INFORMATION starts with two ULONG_PTRs, followed
+// by PROCESS_HANDLE_TABLE_ENTRY_INFO records.
+func holdsLegacyMutex(process, marker windows.Handle) (bool, error) {
+	type handleEntry struct {
+		value                                    windows.Handle
+		handles, pointers                        uintptr
+		access, objectType, attributes, reserved uint32
+	}
+	// The native query takes a uint32 byte count. Grow until it fits
+	// or doubling would overflow the native size argument.
+	for size := uint32(16384); size != 0; size *= 2 {
+		buf := make([]uintptr, uintptr(size)/unsafe.Sizeof(uintptr(0)))
+		var used uint32
+		err := windows.NtQueryInformationProcess(process, windows.ProcessHandleInformation,
+			unsafe.Pointer(&buf[0]), size, &used)
+		if errors.Is(err, windows.STATUS_INFO_LENGTH_MISMATCH) {
+			continue
+		}
+		header := 2 * unsafe.Sizeof(buf[0])
+		if err != nil {
+			return false, fmt.Errorf("snapshot tray handles: %w", err)
+		}
+		if used > size || uintptr(used) < header ||
+			buf[0] > (uintptr(used)-header)/unsafe.Sizeof(handleEntry{}) {
+			return false, errors.New("invalid tray handle snapshot")
+		}
+		entries := unsafe.Slice((*handleEntry)(unsafe.Pointer(&buf[2])), buf[0])
+		for _, entry := range entries {
+			// Legacy CreateMutexW returned a full-access handle. Compare a
+			// temporary copy with no rights and leave the source untouched.
+			if entry.access != windows.MUTEX_ALL_ACCESS {
+				continue
+			}
+			var copyHandle windows.Handle
+			dupErr := windows.DuplicateHandle(process, entry.value, windows.CurrentProcess(), &copyHandle, 0, false, 0)
+			if dupErr != nil {
+				return false, fmt.Errorf("duplicate mutex handle: %w", dupErr)
+			}
+			same, _, _ := compareObjects.Call(uintptr(marker), uintptr(copyHandle))
+			_ = windows.CloseHandle(copyHandle)
+			if same != 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	return false, errors.New("tray handle snapshot too large")
+}

@@ -1,10 +1,15 @@
 package daemon
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 )
 
 // knownFolderFallback returns the %USERPROFILE%-relative subfolder for a Known
@@ -120,19 +125,22 @@ func expandPath(template string) string {
 // resolveFirstValid tries each candidate from expandPaths and returns the first
 // path where at least one resolved directory exists. Falls back to the first
 // candidate for error reporting if none exist.
-func (d *Daemon) resolveFirstValid(template string, excludeDirs []string) string {
+func (d *Daemon) resolveFirstValid(ctx context.Context, template string, excludeDirs []string) (string, bool) {
 	candidates := expandPaths(template)
 	for _, expanded := range candidates {
-		dirs := resolveGlob(d.fs, expanded, excludeDirs)
+		dirs := d.expandGlob(ctx.Err, expanded, excludeDirs, func(error) {})
 		for _, dir := range dirs {
+			if ctx.Err() != nil {
+				return "", false
+			}
 			info, err := d.fs.Stat(dir)
 			if err == nil && info.IsDir() {
-				return expanded
+				return expanded, true
 			}
 		}
 	}
 	// No candidate had a valid directory — return the first for error reporting.
-	return candidates[0]
+	return candidates[0], false
 }
 
 // hasGlobMeta reports whether the path contains any glob metacharacters.
@@ -140,7 +148,7 @@ func hasGlobMeta(path string) bool {
 	return strings.ContainsAny(path, "*?[")
 }
 
-// resolveGlob expands glob patterns in a path to concrete directory paths
+// glob expands glob patterns in a path to concrete directory paths
 // using the provided filesystem interface. If the path contains no glob
 // metacharacters, it is returned as-is (wrapped in a single-element slice).
 //
@@ -157,7 +165,15 @@ func hasGlobMeta(path string) bool {
 // are skipped. Only directories are included in the result. If the glob
 // matches nothing at any level, the original pattern is returned so callers
 // can report the path in errors.
-func resolveGlob(fsys FS, pattern string, excludeDirs []string) []string {
+func (d *Daemon) glob(pattern string, excludeDirs []string) []string {
+	return d.globReporting(pattern, excludeDirs, func(error) {})
+}
+
+func (d *Daemon) globReporting(pattern string, excludeDirs []string, report func(error)) []string {
+	return d.expandGlob(func() error { return nil }, pattern, excludeDirs, report)
+}
+
+func (d *Daemon) expandGlob(check func() error, pattern string, excludeDirs []string, report func(error)) []string {
 	if !hasGlobMeta(pattern) {
 		return []string{pattern}
 	}
@@ -168,7 +184,7 @@ func resolveGlob(fsys FS, pattern string, excludeDirs []string) []string {
 
 	var parents []string
 	if hasGlobMeta(parentDir) {
-		resolvedParents := resolveGlob(fsys, parentDir, excludeDirs)
+		resolvedParents := d.expandGlob(check, parentDir, excludeDirs, report)
 		// A single result identical to the unresolved parent means that
 		// level failed to resolve — propagate the failure by returning the
 		// full original pattern, rather than expanding against a glob.
@@ -182,7 +198,14 @@ func resolveGlob(fsys FS, pattern string, excludeDirs []string) []string {
 
 	var matches []string
 	for _, parent := range parents {
-		matches = append(matches, matchGlobSegment(fsys, parent, globPart, excludeDirs)...)
+		if check() != nil {
+			return nil
+		}
+		if !d.saveRootAllowed(parent) {
+			report(fs.ErrPermission)
+			continue
+		}
+		matches = append(matches, d.matchGlobSegment(check, parent, globPart, excludeDirs, report)...)
 	}
 
 	if len(matches) == 0 {
@@ -195,28 +218,48 @@ func resolveGlob(fsys FS, pattern string, excludeDirs []string) []string {
 
 // matchGlobSegment returns the directories directly inside parent whose name
 // matches globPart, excluding names in excludeDirs (case-insensitive).
-func matchGlobSegment(fsys FS, parent, globPart string, excludeDirs []string) []string {
-	entries, err := fsys.ReadDir(parent)
+func (d *Daemon) matchGlobSegment(
+	check func() error,
+	parent, globPart string,
+	excludeDirs []string,
+	report func(error),
+) []string {
+	if check() != nil {
+		return nil
+	}
+	entries, err := d.fs.ReadDir(parent)
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			report(err)
+		}
 		return nil
 	}
 
 	var matches []string
 	for _, entry := range entries {
-		matched, matchErr := filepath.Match(globPart, entry.Name())
-		if matchErr != nil || !matched {
-			continue
+		if check() != nil {
+			return nil
 		}
-		if isExcludedDir(entry.Name(), excludeDirs) {
+		matched, matchErr := filepath.Match(globPart, entry.Name())
+		if matchErr != nil {
+			report(matchErr)
+			return nil
+		}
+		if !matched || isExcludedDir(entry.Name(), excludeDirs) {
 			continue
 		}
 		full := filepath.Join(parent, entry.Name())
-		// Only include directories.
-		info, statErr := fsys.Stat(full)
-		if statErr != nil || !info.IsDir() {
+		if entry.Type()&fs.ModeSymlink != 0 && !d.allowGlobLink(full) {
+			report(fs.ErrPermission)
 			continue
 		}
-		matches = append(matches, full)
+		// Only include directories.
+		info, statErr := d.fs.Stat(full)
+		if statErr == nil && info.IsDir() {
+			matches = append(matches, full)
+		} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			report(statErr)
+		}
 	}
 	return matches
 }
@@ -241,4 +284,89 @@ func isExcludedSave(name string, excludeSaves []string) bool {
 		}
 	}
 	return false
+}
+
+func (d *Daemon) allowGlobLink(name string) bool {
+	target, err := d.fs.EvalSymlinks(name)
+	return err == nil && d.resolvedAllowed(target)
+}
+
+// Keep path commands in wire order. A probe must see the filters from a
+// preceding configuration, and a rescan must wait for its enrollment.
+// Only the loop commits results. A blocked OS call may outlive shutdown.
+const maxPathCommands = 64
+
+type pathCommand struct {
+	session uint64
+	update  *pb.ConfigUpdate
+	probe   *pb.TestPath
+	rescan  *pb.RescanGame
+	// Loop-owned. Receipts can overtake a lookup.
+	removed map[string]bool
+	parked  map[string][]string
+
+	next    map[string]GameConfig
+	results map[string]configGameResult
+}
+
+func (d *Daemon) queuePath(ctx context.Context, cmd *pathCommand) {
+	if d.prepared == nil || cmd.rescan != nil && len(d.paths) == 0 {
+		d.resolveCommand(ctx, cmd)
+		d.commitCommand(ctx, cmd)
+		return
+	}
+	d.paths = append(d.paths, cmd)
+	if len(d.paths) == 1 {
+		d.startPath(ctx)
+	}
+}
+
+func (d *Daemon) startPath(ctx context.Context) {
+	cmd := d.paths[0]
+	prepared := d.prepared
+	go func() {
+		d.resolveCommand(context.WithValue(ctx, commandSession{}, cmd.session), cmd)
+		select {
+		case prepared <- d.finishPath:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func (d *Daemon) resolveCommand(ctx context.Context, cmd *pathCommand) {
+	if ctx.Err() != nil || cmd.session != d.socketSession() {
+		return
+	}
+	switch {
+	case cmd.update != nil:
+		cmd.next, cmd.results = d.resolveEnrollment(ctx, cmd.session, cmd.update)
+	case cmd.probe != nil:
+		d.handleTestPath(ctx, cmd.probe.GameId, cmd.probe.Path)
+	}
+}
+
+func (d *Daemon) finishPath(ctx context.Context) {
+	cmd := d.paths[0]
+	d.paths[0] = nil
+	d.paths = d.paths[1:]
+	d.commitCommand(context.WithValue(ctx, commandSession{}, cmd.session), cmd)
+	if len(d.paths) > 0 {
+		d.startPath(ctx)
+	}
+}
+
+func (d *Daemon) commitCommand(ctx context.Context, cmd *pathCommand) {
+	if ctx.Err() != nil || cmd.session != d.socketSession() {
+		return
+	}
+	if cmd.rescan != nil {
+		d.rescanEnrolled(ctx, cmd.session, cmd.rescan.GameId)
+	}
+	if cmd.next != nil {
+		for id := range cmd.removed {
+			delete(cmd.next, id)
+			cmd.results[id] = configGameResult{Error: "game removed"}
+		}
+		d.applyConfig(ctx, cmd)
+	}
 }

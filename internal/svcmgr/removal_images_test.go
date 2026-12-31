@@ -1,0 +1,108 @@
+package svcmgr
+
+import (
+	"path/filepath"
+	"runtime/debug"
+	"testing"
+)
+
+func TestRemovalProcessScope(t *testing.T) {
+	for _, name := range []string{"savecraftd.exe", "savecraft-tray.exe"} {
+		install := t.TempDir()
+		installed := filepath.Join(install, name)
+		if !windowsComponent(name) || !windowsComponent(name+".NEXT.EXE") || windowsComponent(name+".previous") {
+			t.Fatal("incorrect snapshot filter")
+		}
+		for _, tc := range []struct {
+			image                 string
+			mine, scoped, stopped bool
+		}{
+			{installed, true, true, false},
+			{installed + ".next.exe", true, true, false},
+			{installed + ".next.exe", false, false, false},
+			{filepath.Join(t.TempDir(), name+".next.exe"), true, true, true},
+			{filepath.Join(t.TempDir(), name), true, true, true},
+			{filepath.Join(t.TempDir(), name), false, true, true},
+			{installed, false, false, false},
+			{"", false, false, false},
+		} {
+			for mode, want := range map[processCheck]bool{scopedDispatch: tc.scoped, verifyStopped: tc.stopped} {
+				if err := checkImage(install, tc.image, tc.mine, mode); (err == nil) != want {
+					t.Errorf("%s check=%d owner=%v err=%v", tc.image, mode, tc.mine, err)
+				}
+			}
+		}
+	}
+}
+
+func TestSetupImageScope(t *testing.T) {
+	for _, tc := range []struct {
+		command, app, flag string
+		want               bool
+	}{
+		{"savecraftd", "savecraft", "main.appName=savecraft", true},
+		{"savecraftd", "savecraft", "main.appName=savecraft-staging", false},
+		{"savecraftd", "savecraft", "main.defaultStatusPort=9182", false},
+		{"savecraft-tray", "savecraft", "main.defaultStatusPort=9182", true},
+		{"savecraft-tray", "savecraft-staging", "main.defaultStatusPort=9183", true},
+		{"savecraft-tray", "savecraft", "main.defaultStatusPort=9183", false},
+		{"savecraft-tray", "savecraft", "main.appName=savecraft-staging -X main.defaultStatusPort=9182", false},
+	} {
+		info := &debug.BuildInfo{
+			Path: "github.com/joshsymonds/savecraft-client/cmd/" + tc.command,
+			Settings: []debug.BuildSetting{
+				{Key: "GOOS", Value: "windows"},
+				{Key: "GOARCH", Value: "amd64"},
+				{Key: "-ldflags", Value: "-s -X " + tc.flag},
+			},
+		}
+		if setupImage(info, tc.app, tc.command) != tc.want {
+			t.Errorf("wrong setup decision for %+v", tc)
+		}
+		for i, other := range []string{"linux", "arm64"} {
+			original := info.Settings[i].Value
+			info.Settings[i].Value = other
+			if setupImage(info, tc.app, tc.command) {
+				t.Errorf("accepted %s as Windows x64", other)
+			}
+			info.Settings[i].Value = original
+		}
+		info.Path = "other/" + tc.command
+		if setupImage(info, tc.app, tc.command) {
+			t.Fatal("accepted unrelated application")
+		}
+	}
+}
+
+func TestComponentFloors(t *testing.T) {
+	for _, tc := range []struct {
+		daemon, tray, refresh string
+		protected             bool
+	}{
+		{"1.1.5", "1.0.0", "RefreshTray", true},
+		{"1.0.0", "1.1.5", "RefreshDaemon", true},
+		{"1.2.0", "1.1.5", "", true},
+		{"1.1.0", "", "", false},
+		{"1.0.0", "1.1.0", "", false},
+	} {
+		var floors ImageFloors
+		for command, flags := range map[string]string{
+			"savecraftd":     "main.version=" + tc.daemon,
+			"savecraft-tray": "main.releaseVersion=" + tc.tray,
+		} {
+			info := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "-ldflags", Value: "-X " + flags}}}
+			if err := floors.check(info, command, "1.1.0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if floors.Refresh() != tc.refresh || !floors.allows("ALL", "vpmus") ||
+			floors.allows("ALL", "omus") == tc.protected || floors.allows("ALL", "amus") == tc.protected {
+			t.Errorf("unsafe repair for %+v: %+v", tc, floors)
+		}
+		for _, feature := range []string{"RefreshDaemon", "RefreshTray"} {
+			if floors.allows(feature, "omus") != (!tc.protected || feature == tc.refresh) {
+				t.Errorf("wrong refresh %s for %+v", feature, tc)
+			}
+		}
+	}
+}

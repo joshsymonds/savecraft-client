@@ -1,49 +1,107 @@
 package selfupdate
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// stageBesideTarget copies srcPath to a sibling of targetPath on the target's
-// own filesystem and removes srcPath. The download lives under the data dir
-// while the binary may live on another mount (~/.local/bin, a Steam Deck's
-// separate volume), so a direct rename can fail with EXDEV; a sibling copy
-// followed by the caller's rename is both cross-device safe and atomic at
-// the final step. Returns the staged path.
-func stageBesideTarget(srcPath, targetPath string) (string, error) {
-	stagedPath := filepath.Join(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".new")
-	if err := copyFile(srcPath, stagedPath); err != nil {
-		cleanupTempFiles(stagedPath)
-		return "", err
-	}
-	cleanupTempFiles(srcPath)
-	return stagedPath, nil
+// Reuse target-specific names after interruption,
+// without scanning the user's bin directory or following preexisting links.
+const stageSuffix = ".next.exe"
+
+// StartupPath maps the staged executable back to its stable service path.
+func StartupPath(executable string) string {
+	return strings.TrimSuffix(executable, stageSuffix)
 }
 
-func copyFile(srcPath, dstPath string) error {
-	src, openErr := os.Open(filepath.Clean(srcPath))
-	if openErr != nil {
-		return fmt.Errorf("open update: %w", openErr)
-	}
-	defer func() { _ = src.Close() }()
-
-	dst, createErr := os.OpenFile(filepath.Clean(dstPath), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
-	if createErr != nil {
-		return fmt.Errorf("create staged binary: %w", createErr)
-	}
-	if _, copyErr := io.Copy(dst, src); copyErr != nil {
-		_ = dst.Close()
-		return fmt.Errorf("copy update: %w", copyErr)
-	}
-	if syncErr := dst.Sync(); syncErr != nil {
-		_ = dst.Close()
-		return fmt.Errorf("sync staged binary: %w", syncErr)
-	}
-	if closeErr := dst.Close(); closeErr != nil {
-		return fmt.Errorf("close staged binary: %w", closeErr)
+func clearStage(path string) error {
+	if st, err := os.Lstat(path); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("unexpected staging file type: %s", path)
+		}
+		if err = os.Remove(path); err != nil {
+			return fmt.Errorf("clear previous attempt: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("check staging path: %w", err)
 	}
 	return nil
+}
+
+func freshFile(path string) (*os.File, error) {
+	if err := clearStage(path); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create stage: %w", err)
+	}
+	return f, nil
+}
+
+// Link without moving the live target. Fall back to a synced copy on
+// filesystems without hard links. A missing tray has no prior image.
+func savePrevious(path string) (string, error) {
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect prior image: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New("unexpected startup image type")
+	}
+	base := path + ".rollback"
+	backup := base + stageSuffix
+	if clearErr := clearStage(backup); clearErr != nil {
+		return "", clearErr
+	}
+	if err = os.Link(path, backup); err == nil {
+		return backup, nil
+	}
+	return stageCopy(path, base)
+}
+
+// The cache may be on a different volume. Keep the launchable candidate
+// beside the startup path so publication is a single rename after readiness.
+func stageCopy(srcPath, target string) (string, error) {
+	src, err := os.Open(filepath.Clean(srcPath))
+	if err != nil {
+		return "", fmt.Errorf("open component: %w", err)
+	}
+	defer src.Close()
+	return stageBinary(src, target)
+}
+
+func stageBinary(src io.Reader, target string) (string, error) {
+	dst, err := freshFile(target + stageSuffix)
+	if err != nil {
+		return "", err
+	}
+	if _, err = io.Copy(dst, src); err == nil {
+		const executableMode = 0o700
+		err = dst.Chmod(executableMode)
+	}
+	if err == nil {
+		err = dst.Sync()
+	}
+	if err = errors.Join(err, dst.Close()); err != nil {
+		cleanupTempFiles(dst.Name())
+		return "", fmt.Errorf("stage binary: %w", err)
+	}
+	return dst.Name(), nil
+}
+
+func replaceBinary(src, target string) error {
+	staged, err := stageCopy(src, target)
+	if err != nil {
+		return err
+	}
+	defer cleanupTempFiles(staged, src)
+	return publish(staged, target)
 }

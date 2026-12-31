@@ -9,10 +9,12 @@ import (
 var errDaemonRunning = errors.New("daemon already running")
 
 const (
-	supervisorBackoffBase = 1 * time.Second
-	supervisorBackoffMax  = 60 * time.Second
-	supervisorBackoffMult = 2
-	supervisorToastAfter  = 3 // consecutive failed spawns before toast
+	supervisorBackoffBase  = 1 * time.Second
+	supervisorBackoffMax   = 60 * time.Second
+	supervisorBackoffMult  = 2
+	supervisorToastAfter   = 3
+	supervisorLimit        = 6
+	supervisorReadySamples = 3
 )
 
 // supervisor tracks daemon health and auto-restarts it when unreachable.
@@ -22,6 +24,8 @@ type supervisor struct {
 	now         func() time.Time
 	logger      *slog.Logger
 
+	attempts            int
+	consecutiveReady    int
 	consecutiveFailures int
 	consecutiveSpawnErr int
 	currentBackoff      time.Duration
@@ -41,6 +45,13 @@ func newSupervisor(startDaemon func() error) *supervisor {
 // onDaemonUnreachable is called when the /boot poll fails.
 // It attempts to restart the daemon with exponential backoff.
 func (s *supervisor) onDaemonUnreachable() {
+	s.consecutiveReady = 0
+	if s.attempts >= supervisorLimit {
+		// The final launch has now had a chance to answer a boot probe.
+		s.spawned = false
+		s.warn()
+		return
+	}
 	s.consecutiveFailures++
 	now := s.now()
 
@@ -56,8 +67,22 @@ func (s *supervisor) onDaemonUnreachable() {
 	}
 }
 
-// onDaemonReachable is called when /boot succeeds. Resets all supervisor state.
+// Reflect readiness immediately in the tray, but keep backoff and warnings
+// until readiness persists across three polls or the user retries manually.
 func (s *supervisor) onDaemonReachable() {
+	s.spawned = false
+	if s.attempts == 0 {
+		return
+	}
+	s.consecutiveReady++
+	if s.consecutiveReady >= supervisorReadySamples {
+		s.reset()
+	}
+}
+
+func (s *supervisor) reset() {
+	s.consecutiveReady = 0
+	s.attempts = 0
 	s.consecutiveFailures = 0
 	s.consecutiveSpawnErr = 0
 	s.currentBackoff = 0
@@ -70,10 +95,11 @@ func (s *supervisor) onDaemonReachable() {
 // but hasn't yet received a successful /boot response. Used by the tray to
 // show "Starting..." instead of "Offline".
 func (s *supervisor) restarting() bool {
-	return s.spawned
+	return s.spawned && !s.exhausted()
 }
 
 func (s *supervisor) tryStart(now time.Time) {
+	s.attempts++
 	s.lastAttempt = now
 
 	err := s.startDaemon()
@@ -81,28 +107,26 @@ func (s *supervisor) tryStart(now time.Time) {
 	case errors.Is(err, errDaemonRunning):
 		// The process is alive but /boot is unavailable. Keep backing off
 		// without claiming a restart or counting a failed spawn.
-		s.consecutiveSpawnErr = 0
-		s.toasted = false
 		s.spawned = false
 	case err != nil:
 		s.consecutiveSpawnErr++
 		s.spawned = false
 
 		if s.logger != nil {
-			s.logger.Error("supervisor: start daemon failed", slog.String("error", err.Error()))
+			s.logger.Error("supervisor: start daemon failed", slog.Any("error", err))
 		}
 
-		if s.consecutiveSpawnErr >= supervisorToastAfter && !s.toasted {
-			s.toasted = true
-			s.toastFunc("Savecraft", "Daemon failed to start after multiple attempts", "")
-		}
 	default:
-		s.consecutiveSpawnErr = 0
-		s.toasted = false
 		s.spawned = true
 		if s.logger != nil {
 			s.logger.Info("supervisor: daemon restart initiated")
 		}
+	}
+
+	// Starting a process is not evidence of readiness. Keep the entire
+	// failure budget until the daemon sustains readiness.
+	if s.consecutiveSpawnErr >= supervisorToastAfter || s.exhausted() {
+		s.warn()
 	}
 
 	// Advance backoff for next attempt.
@@ -114,5 +138,20 @@ func (s *supervisor) tryStart(now time.Time) {
 
 	if s.currentBackoff > supervisorBackoffMax {
 		s.currentBackoff = supervisorBackoffMax
+	}
+}
+
+func (s *supervisor) exhausted() bool {
+	return s.attempts >= supervisorLimit && !s.spawned && s.consecutiveReady == 0
+}
+
+func (s *supervisor) warn() {
+	if !s.toasted {
+		s.toasted = true
+		s.toastFunc(
+			"Savecraft",
+			"Daemon unavailable. Check your connection and retry from the tray or repair Savecraft.",
+			"",
+		)
 	}
 }

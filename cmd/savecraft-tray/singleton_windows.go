@@ -3,38 +3,67 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"syscall"
-	"unsafe"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
 
-var (
-	kernel32        = syscall.NewLazyDLL("kernel32.dll")
-	createMutexW    = kernel32.NewProc("CreateMutexW")
-	errAlreadyExist = syscall.Errno(183) // ERROR_ALREADY_EXISTS
-)
+// A tray belongs to the interactive session. Avoid suppressing another
+// user's login, or confusing the staging and production trays.
+func trayObject(name string) *uint16 {
+	return windows.StringToUTF16Ptr(`Local\Savecraft_Tray_` + appName + "_" + name)
+}
 
-// acquireSingleton attempts to acquire a system-wide named mutex.
-// Returns a release function on success, or an error if another instance
-// already holds the mutex.
-func acquireSingleton() (release func(), err error) {
-	name, nameErr := syscall.UTF16PtrFromString("Global\\Savecraft_Tray")
-	if nameErr != nil {
-		return nil, fmt.Errorf("encode mutex name: %w", nameErr)
+// A surviving pre-marker tray still supervises the same daemon. Do not
+// start a competing supervisor. Do not claim the global name ourselves.
+func checkLegacyTray() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate current tray: %w", err)
 	}
+	return inspectLegacyTray(exe, false)
+}
 
-	handle, _, callErr := createMutexW.Call(0, 0, uintptr(unsafe.Pointer(name)))
-	if handle == 0 {
-		return nil, fmt.Errorf("CreateMutexW: %w", callErr)
+// Called only by the MSI guard with the verified installed tray path.
+func retireLegacyTray(target string) error {
+	if !filepath.IsAbs(target) {
+		return errors.New("expected absolute installed tray path")
 	}
+	return inspectLegacyTray(target, true)
+}
 
-	if callErr == errAlreadyExist {
-		syscall.CloseHandle(syscall.Handle(handle))
-
-		return nil, fmt.Errorf("another savecraft-tray instance is already running")
+func inspectLegacyTray(target string, retire bool) error {
+	marker, err := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return nil
 	}
+	if err == nil {
+		defer windows.CloseHandle(marker)
+		err = scanLegacyTray(target, marker, retire)
+	}
+	if err != nil {
+		return fmt.Errorf(
+			"exit the earlier Savecraft tray or sign out of previous sessions, then restart Savecraft: %w",
+			err,
+		)
+	}
+	return nil
+}
 
-	return func() {
-		syscall.CloseHandle(syscall.Handle(handle))
-	}, nil
+func acquireSingleton() (func(), error) {
+	if err := checkLegacyTray(); err != nil {
+		_ = showToast("Savecraft tray already active", err.Error(), "")
+		return nil, err
+	}
+	mutex, err := windows.CreateMutex(nil, false, trayObject("Instance"))
+	if err != nil {
+		if mutex != 0 {
+			windows.CloseHandle(mutex)
+		}
+		return nil, fmt.Errorf("acquire tray singleton: %w", err)
+	}
+	return func() { windows.CloseHandle(mutex) }, nil
 }

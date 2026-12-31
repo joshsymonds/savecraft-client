@@ -3,6 +3,7 @@ package wsconn
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,11 +60,11 @@ func connectClient(t *testing.T, serverURL string, opts ...Option) *Client {
 	return client
 }
 
-func waitForMsg(t *testing.T, ch <-chan []byte) []byte {
+func waitForMsg(t *testing.T, ch <-chan Frame) []byte {
 	t.Helper()
 	select {
 	case msg := <-ch:
-		return msg
+		return msg.Data
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for message")
 		return nil
@@ -213,82 +214,44 @@ func TestReconnect_AfterServerClose(t *testing.T) {
 		WithReconnect(10*time.Millisecond, 50*time.Millisecond),
 	)
 
-	// First connection established.
-	conn1 := <-conns
-	conn1.Close(websocket.StatusGoingAway, "test disconnect")
-
-	// Wait for automatic reconnect.
-	select {
-	case <-conns:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for reconnect")
-	}
-
-	// Verify functional on new connection via echo roundtrip.
-	// Retry Send because the connect loop may not have set c.conn yet
-	// even though the server already accepted (and pushed to conns).
-	deadline := time.After(2 * time.Second)
-	for {
-		client.Send([]byte(`{"after":"reconnect"}`))
-		select {
-		case msg := <-client.Messages():
-			if string(msg) != `{"after":"reconnect"}` {
-				t.Errorf("got %q", string(msg))
-			}
-			return
-		case <-time.After(50 * time.Millisecond):
-		case <-deadline:
-			t.Fatal("timed out waiting for echo after reconnect")
-		}
-	}
-}
-
-// TestConnected_SignalsAfterReconnect verifies the Connected() channel fires
-// again after a dropped connection is re-established (not only on first
-// connect).
-func TestConnected_SignalsAfterReconnect(t *testing.T) {
-	conns := make(chan *websocket.Conn, 5)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			return
-		}
-		conns <- conn
-		for {
-			_, _, readErr := conn.Read(r.Context())
-			if readErr != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	// connectClient consumes the first Connected() signal.
-	client := connectClient(t, wsURL(srv.URL),
-		WithReconnect(10*time.Millisecond, 50*time.Millisecond),
-	)
-
+	first := client.Session()
 	// Kill first connection to trigger reconnect.
 	conn1 := <-conns
 	conn1.Close(websocket.StatusGoingAway, "test disconnect")
 
-	// Connected() should signal again after the reconnect.
-	select {
-	case <-client.Connected():
-		// expected
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Connected() signal after reconnect")
+	// Wait for client readiness, not just the server's handshake.
+	waitForConnected(t, client)
+	current := client.Session()
+	if first == 0 || current <= first {
+		t.Fatal("reconnect reused session")
 	}
-
-	// Confirm a second server-side accept happened.
+	commits := 0
+	commit := func() { commits++ }
+	if client.WithSession(first, commit) || !client.WithSession(current, commit) || commits != 1 {
+		t.Fatalf("session commits = %d, want only the current socket", commits)
+	}
+	if err := client.SendSession(first, []byte("obsolete")); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("old session wrote to replacement socket: %v", err)
+	}
+	if err := client.SendSession(current, []byte("current")); err != nil {
+		t.Fatal(err)
+	}
+	// The first frame echoed on the new socket must be the single current
+	// write. A rejected obsolete write must never have reached the peer.
 	select {
-	case <-conns:
+	case frame := <-client.Messages():
+		if frame.Session != current || string(frame.Data) != "current" {
+			t.Fatalf("first echo = %+v, want current on session %d", frame, current)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for second connection")
+		t.Fatal("timed out waiting for first echo after reconnect")
 	}
 }
 
 func TestForceReconnect_TriggersImmediateReconnect(t *testing.T) {
+	// Simulate a sleeping peer that never acknowledges the close.
+	resume := make(chan struct{})
+	defer close(resume)
 	conns := make(chan *websocket.Conn, 5)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -296,12 +259,8 @@ func TestForceReconnect_TriggersImmediateReconnect(t *testing.T) {
 			return
 		}
 		conns <- conn
-		for {
-			_, _, readErr := conn.Read(r.Context())
-			if readErr != nil {
-				return
-			}
-		}
+		<-resume
+		_ = conn.CloseNow()
 	}))
 	t.Cleanup(srv.Close)
 
@@ -314,22 +273,20 @@ func TestForceReconnect_TriggersImmediateReconnect(t *testing.T) {
 	// Consume initial connection.
 	<-conns
 
-	// Force reconnect — should close current conn and reconnect immediately,
-	// NOT wait for the 30s backoff.
-	client.ForceReconnect()
-
+	first := client.Session()
+	finished := make(chan uint64, 1)
+	go func() { client.ForceReconnect(); finished <- client.Session() }()
 	select {
-	case <-conns:
-		// Reconnected within a reasonable time — ForceReconnect bypassed backoff.
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for reconnect — ForceReconnect did not bypass backoff")
-	}
-
-	// Verify Connected() channel signals after the forced reconnect.
-	select {
-	case <-client.Connected():
+	case session := <-finished:
+		if session == first {
+			t.Fatal("closed socket still active")
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Connected() signal after ForceReconnect")
+		t.Fatal("reconnect or session lookup waited on sleeping peer")
+	}
+	waitForConnected(t, client)
+	if client.Session() <= first {
+		t.Fatal("forced reconnect reused old socket")
 	}
 }
 
@@ -378,5 +335,21 @@ func TestClose_Idempotent(t *testing.T) {
 	}
 	if err := client.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
+	}
+}
+
+func TestDialDiagnostics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		cancel()
+	}))
+	defer srv.Close()
+	var log strings.Builder
+	client := New(wsURL(srv.URL)+"/CANARY", "fixture", WithLogger(slog.New(slog.NewTextHandler(&log, nil))))
+	client.connectLoop(ctx)
+	if !strings.Contains(log.String(), "websocket dial failed") || strings.Contains(log.String(), "CANARY") {
+		t.Fatalf("unsafe or missing dial warning: %s", log.String())
 	}
 }

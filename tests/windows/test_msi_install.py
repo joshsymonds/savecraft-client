@@ -4,13 +4,27 @@ Integration tests for the Savecraft Windows MSI installer.
 Runs on windows-latest GitHub Actions runners. Tests:
 - MSI silent install puts binaries in %LOCALAPPDATA%\\Savecraft
 - Startup registry key is created
-- MSI silent uninstall cleans up
+- Direct MSI uninstall and CLI removal of a live daemon and tray
+
+For full acceptance on a disposable interactive desktop, run with --before-login,
+sign out and back in as the same user, then run with --after-login. Hosted CI
+runs only the single-session checks.
 """
 
+import argparse
+import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import winreg
 
 INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expandvars(r"%LOCALAPPDATA%")), "Savecraft")
@@ -56,8 +70,9 @@ def _run_msiexec(flag: str, msi_path: str, label: str) -> None:
 
 
 def msi_install(msi_path: str) -> None:
-    """Silently install the MSI."""
-    _run_msiexec("/i", msi_path, "install")
+    """Use the public setup for fresh install and reinstall."""
+    setup = Path(msi_path).with_name("savecraft-setup.exe")
+    subprocess.run([setup, "/qn", "/norestart"], check=True, timeout=360)
 
 
 def msi_uninstall(msi_path: str) -> None:
@@ -141,56 +156,275 @@ def test_uninstall_removes_tray_registry_key():
         pass  # Expected — key should not exist
 
 
-def main():
+@contextmanager
+def registered_source(config):
+    """Let scheduled setup verify a synthetic registration. All other routes stay offline."""
+    verified = threading.Event()
+    token = uuid.uuid4().hex
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/v1/verify" and self.headers.get("Authorization") == "Bearer " + token:
+                verified.set()
+                self.send_response(200)
+            else:
+                self.send_response(503)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        with config.open("x", encoding="utf-8") as stream:
+            stream.write(
+                f"SAVECRAFT_SERVER_URL={url}\nSAVECRAFT_INSTALL_URL={url}\n"
+                f"SAVECRAFT_AUTH_TOKEN={token}\nSAVECRAFT_SOURCE_UUID={uuid.uuid4()}\n"
+                "SAVECRAFT_DEV=1\n"
+            )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield verified
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def shell_command(script):
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script]
+
+
+def powershell(script):
+    return subprocess.run(
+        shell_command(script),
+        capture_output=True, encoding="utf-8-sig", check=True, timeout=15,
+    ).stdout.strip()
+
+
+def live_pair(rows):
+    # Setup and version share the daemon image. Wait until setup itself exits.
+    if len(rows) != 2:
+        return False
+    paths = {os.path.normcase(row["ExecutablePath"] or ""): row for row in rows}
+    daemon = paths.get(os.path.normcase(DAEMON_PATH))
+    return (daemon is not None and os.path.normcase(TRAY_PATH) in paths
+            and (daemon["CommandLine"] or "").split()[-1:] == ["run"])
+
+
+PROCESS_QUERY = """
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $rows = @(Get-CimInstance Win32_Process -Filter "Name='savecraftd.exe' OR Name='savecraft-tray.exe' OR Name='savecraftd.exe.next.exe' OR Name='savecraft-tray.exe.next.exe'" |
+            ForEach-Object {
+                $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid
+                if ($owner.ReturnValue -ne 0 -or !$owner.Sid) { throw 'Cannot verify process owner' }
+                [pscustomobject]@{
+                    Owned = $owner.Sid -eq $sid
+                    ExecutablePath = $_.ExecutablePath
+                    CommandLine = $_.CommandLine
+                }
+            })
+        ConvertTo-Json -Compress -InputObject $rows
+    """
+
+
+def installed_processes():
+    return filter_installed(json.loads(powershell(PROCESS_QUERY)))
+
+
+def filter_installed(rows):
+    installed = {os.path.normcase(path + suffix) for path in (DAEMON_PATH, TRAY_PATH)
+                 for suffix in ("", ".next.exe")}
+    owned = [row for row in rows if row["Owned"]]
+    assert all(row["ExecutablePath"] for row in owned), "Cannot verify running image"
+    return [row for row in owned if os.path.normcase(row["ExecutablePath"]) in installed]
+
+
+def wait_for_live_pair():
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        rows = installed_processes()
+        if live_pair(rows):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"Expected installed daemon run and tray after setup, saw {[r['ExecutablePath'] for r in rows]}")
+
+
+def login_identity():
+    # Require a desktop session. A new terminal in the same login is insufficient.
+    desktop = powershell("""
+        $session = (Get-Process -Id $PID).SessionId
+        $shell = Get-Process explorer | Where-Object SessionId -eq $session |
+            Sort-Object StartTime | Select-Object -First 1
+        if (!$shell) { throw 'Desktop required' }
+        [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $shell.StartTime.ToFileTimeUtc()
+    """)
+    user, shell_start = desktop.splitlines()
+    logon = subprocess.check_output(["whoami.exe", "/logonid"], timeout=10).strip()
+    assert user and logon, "Missing Windows login identity"
+    return [user, logon.hex(), int(shell_start)]
+
+
+def require_new_login(before, current):
+    assert before[0] == current[0], "Use the same Windows account"
+    assert before[1] != current[1], "Sign out and back in before checking startup"
+    assert current[2] > before[2], "Expected a fresh Explorer desktop"
+
+
+def removal_report(stdout):
+    prefix = "Removal pending. Final status: %LOCALAPPDATA%\\"
+    assert stdout.startswith(prefix), "Expected a profile-independent pending MSI result"
+    name = stdout.removeprefix(prefix).rstrip("\r\n")
+    assert re.fullmatch(r"Savecraft-removal-[0-9]+\.log", name), "Unexpected removal status filename"
+    return Path(os.environ["LOCALAPPDATA"], name)
+
+
+def check_shared_profile(path, registration, status):
+    assert path.is_file() and not path.is_symlink() and path.read_bytes() == registration, "Shared profile changed"
+    text = "\n".join(status)
+    assert "Shared configuration and local credentials remain." in text
+    assert "remote removal unconfirmed" in text and "Server confirmed" not in text
+    assert "Removal complete" not in text and "FIXTURE_SETTING" not in text
+    fields = dict(line.split("=", 1) for line in registration.decode().splitlines() if "=" in line)
+    for key in ("SAVECRAFT_AUTH_TOKEN", "SAVECRAFT_SOURCE_UUID", "SAVECRAFT_SERVER_URL"):
+        assert fields[key] not in text, "Disclosed registration"
+
+
+def test_cli_uninstall(shared_env=None):
+    """Installed CLI hands off to MSI and leaves both login entries and processes absent."""
+    from test_msi_setup import check_installed_marker
+
+    check_installed_marker(True)
+    with tempfile.TemporaryDirectory() as tmp:
+        sentinel = Path(tmp) / "unrelated.save"
+        sentinel.write_bytes(b"keep")
+        wait_for_live_pair()
+        env = {**os.environ, "SAVECRAFT_CACHE_DIR": str(Path(tmp) / "plugins")}
+        if shared_env is not None:
+            registration = shared_env.read_bytes()
+            assert b"FIXTURE_SETTING=preserve" in registration
+            retry = Path(tmp) / "retry.exe"
+            shutil.copyfile(DAEMON_PATH, retry)
+            # Keep the fixture's HTTP loopback origin offline for uninstall.
+            env.pop("SAVECRAFT_DEV", None)
+        result = subprocess.run(
+            [DAEMON_PATH, "uninstall"],
+            env=env,
+            capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
+        )
+        report = removal_report(result.stdout)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            status = report.read_text(encoding="utf-8", errors="replace").splitlines()
+            if status and status[-1] == "MSI removal confirmed.":
+                break
+            if status and status[-1].startswith("Removal incomplete"):
+                raise AssertionError("CLI reported incomplete removal")
+            time.sleep(0.5)
+        else:
+            raise AssertionError("Timed out waiting for MSI handoff")
+        if shared_env is not None:
+            check_shared_profile(shared_env, registration, status)
+            check_removed()
+            repeat = subprocess.run([retry, "uninstall"], env=env, capture_output=True,
+                                    text=True, encoding="utf-8", timeout=60, check=True)
+            assert "No registered MSI." in repeat.stdout
+            check_shared_profile(shared_env, registration, repeat.stdout.splitlines())
+        assert sentinel.read_bytes() == b"keep"
+        assert not list(report.parent.glob("Savecraft-remove-*.exe"))
+        report.unlink()
+    check_removed()
+
+
+def check_removed(processes=None):
+    test_uninstall_removes_daemon()
+    test_uninstall_removes_tray()
+    test_uninstall_removes_daemon_registry_key()
+    test_uninstall_removes_tray_registry_key()
+    if processes is None:
+        processes = installed_processes()
+    assert not processes, "Installed daemon or tray still running"
+
+
+def observe_login():
+    # Keep a single shell for the 30-second window. Each fresh CIM sample
+    # triggers the same file and registry checks, including the final one.
+    script = "for ($i=0; $i -le 15; $i++) { if ($i) { Start-Sleep -Seconds 2 }; " + PROCESS_QUERY + "}"
+    with subprocess.Popen(shell_command(script), stdout=subprocess.PIPE, encoding="utf-8-sig") as child:
+        timeout = threading.Timer(30 + 16 * 15, child.kill)
+        timeout.start()
+        try:
+            for _ in range(16):
+                sample = child.stdout.readline()
+                assert sample, "Incomplete login observation"
+                check_removed(filter_installed(json.loads(sample)))
+            assert child.wait() == 0, "Login process query failed"
+        finally:
+            timeout.cancel()
+            if child.poll() is None:
+                child.kill()
+
+
+def main(argv=None):
+    if not __debug__:
+        raise RuntimeError("MSI tests require Python assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--before-login", action="store_true")
+    modes.add_argument("--after-login", action="store_true")
+    args = parser.parse_args(argv)
+    marker = Path(os.environ["LOCALAPPDATA"]) / "Savecraft-msi-login.json"
+    if args.after_login:
+        require_new_login(json.loads(marker.read_text(encoding="utf-8")), login_identity())
+        # Allow delayed Run processing, checking throughout the interval.
+        observe_login()
+        marker.unlink()
+        print("PASS: removal persisted across Windows sign-in")
+        return
+    if marker.exists():
+        raise RuntimeError("Previous removal awaits --after-login")
+    if args.before_login:
+        before = login_identity()
+
     msi_path = find_msi()
     print(f"Found MSI: {msi_path}")
 
-    # Phase 1: Install
-    print("Installing MSI...")
-    msi_install(msi_path)
+    # A fresh, disposable runner profile only. Force setup and removal offline,
+    # including the scheduled task which doesn't inherit this process's env.
+    config = Path(os.environ["APPDATA"]) / "Savecraft" / "env"
+    if any(key.startswith("SAVECRAFT_") for key in os.environ):
+        raise RuntimeError("Remove ambient Savecraft settings from the disposable profile")
+    if config.exists() or Path(INSTALL_DIR).exists():
+        raise RuntimeError("MSI test requires a clean disposable profile")
+    config.parent.mkdir(parents=True, exist_ok=True)
 
-    failures = []
+    # Both installs must pass the MSI startup check before exercising removal.
+    with registered_source(config) as verified:
+        registration = config.read_bytes()
+        msi_install(msi_path)
+        assert verified.is_set(), "Scheduled setup never verified the fixture registration"
+        test_install_creates_daemon()
+        test_install_creates_tray()
+        test_install_creates_daemon_registry_key()
+        test_install_creates_tray_registry_key()
+        test_daemon_runs()
+        wait_for_live_pair()
+        msi_uninstall(msi_path)
+        check_removed()
+        assert config.is_file() and not config.is_symlink() and config.read_bytes() == registration, "Lost isolated MSI configuration"
+        verified.clear()
+        msi_install(msi_path)
+        assert verified.is_set(), "Reinstalled setup never verified the fixture registration"
+        test_install_creates_daemon_registry_key()
+        test_install_creates_tray_registry_key()
+        test_cli_uninstall()
+        assert not config.exists(), "CLI did not remove the verified profile"
 
-    print("Testing install...")
-    for test in [
-        test_install_creates_daemon,
-        test_install_creates_tray,
-        test_install_creates_daemon_registry_key,
-        test_install_creates_tray_registry_key,
-        test_daemon_runs,
-    ]:
-        try:
-            test()
-            print(f"  PASS: {test.__doc__.strip()}")
-        except (AssertionError, Exception) as e:
-            print(f"  FAIL: {test.__doc__.strip()}: {e}")
-            failures.append(f"{test.__name__}: {e}")
-
-    # Phase 2: Uninstall
-    print("Uninstalling MSI...")
-    msi_uninstall(msi_path)
-
-    print("Testing uninstall...")
-    for test in [
-        test_uninstall_removes_daemon,
-        test_uninstall_removes_tray,
-        test_uninstall_removes_daemon_registry_key,
-        test_uninstall_removes_tray_registry_key,
-    ]:
-        try:
-            test()
-            print(f"  PASS: {test.__doc__.strip()}")
-        except (AssertionError, Exception) as e:
-            print(f"  FAIL: {test.__doc__.strip()}: {e}")
-            failures.append(f"{test.__name__}: {e}")
-
-    if failures:
-        print(f"\n{len(failures)} test(s) failed:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
+    if args.before_login:
+        with marker.open("x", encoding="utf-8") as f:
+            json.dump(before, f)
+        print("PENDING: sign out and back in, then run with --after-login")
     else:
-        print(f"\nAll tests passed.")
+        print("Single-session checks passed. Fresh login was not tested.")
 
 
 if __name__ == "__main__":

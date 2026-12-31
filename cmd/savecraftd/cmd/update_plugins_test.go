@@ -1,75 +1,71 @@
 package cmd
 
 import (
-	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
-
-	"github.com/joshsymonds/savecraft-client/internal/localapi"
 )
 
 func TestUpdatePluginsCommand(t *testing.T) {
-	t.Parallel()
+	diagnosticHome(t)
+	for _, tc := range []struct {
+		name                  string
+		status                int
+		body, output, failure string
+	}{
+		{"updated", 200, `{"updated":["d2r","rimworld"]}`, "Updated: d2r, rimworld\n", ""},
+		{"current", 200, `{"updated":[]}`, "All plugins are up to date.\n", ""},
+		{"failure", 200, `{"error":"plugin update failed"}`, "", "retry the plugin update"},
+		{"partial", 500, `{"updated":["d2r"],"failed":["rimworld"],"error":"plugin update failed"}`, "Updated: d2r\n", "Failed: rimworld"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				path := "/update-plugins"
+				if runtime.GOOS == "windows" {
+					path = "/profile" + path
+					const header = "X-Savecraft-Profile"
+					if r.Header.Get(header) == "" {
+						t.Error("missing plugin update profile")
+					}
+					w.Header().Set(header, r.Header.Get(header))
+				}
+				if r.Method != http.MethodPost || r.URL.Path != path {
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
 
-	t.Run("succeeds with updated plugins", func(t *testing.T) {
-		t.Parallel()
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				t.Errorf("method = %s, want POST", r.Method)
+			_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
 			}
-			if r.URL.Path != "/update-plugins" {
-				t.Errorf("path = %s, want /update-plugins", r.URL.Path)
+			t.Setenv("SAVECRAFT_STATUS_PORT", port)
+			cmd := buildUpdatePluginsCommand("plugin-test", "0")
+			var output, diagnostics strings.Builder
+			cmd.SetOut(&output)
+			cmd.SetErr(&diagnostics)
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs([]string{})
+			err = executeCommand(cmd, "1.2.3")
+			if hits.Load() != 1 || (err != nil) != (tc.failure != "") || output.String() != tc.output ||
+				!strings.Contains(diagnostics.String(), tc.failure) {
+				t.Fatalf(
+					"hits %d, output %q, diagnostics %q, err %v",
+					hits.Load(),
+					output.String(),
+					diagnostics.String(),
+					err,
+				)
 			}
-			json.NewEncoder(w).Encode(localapi.UpdatePluginsResponse{
-				Updated: []string{"d2r", "rimworld"},
-			})
-		}))
-		defer srv.Close()
-
-		port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
-		cmd := buildUpdatePluginsCommand(port)
-
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("execute: %v", err)
-		}
-	})
-
-	t.Run("succeeds with none updated", func(t *testing.T) {
-		t.Parallel()
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			json.NewEncoder(w).Encode(localapi.UpdatePluginsResponse{
-				Updated: []string{},
-			})
-		}))
-		defer srv.Close()
-
-		port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
-		cmd := buildUpdatePluginsCommand(port)
-
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("execute: %v", err)
-		}
-	})
-
-	t.Run("returns error on failure", func(t *testing.T) {
-		t.Parallel()
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			json.NewEncoder(w).Encode(localapi.UpdatePluginsResponse{
-				Error: "plugin update failed",
-			})
-		}))
-		defer srv.Close()
-
-		port := srv.URL[strings.LastIndex(srv.URL, ":")+1:]
-		cmd := buildUpdatePluginsCommand(port)
-
-		if err := cmd.Execute(); err == nil {
-			t.Fatal("expected error, got nil")
-		}
-	})
+		})
+	}
 }

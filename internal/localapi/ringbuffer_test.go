@@ -25,21 +25,21 @@ func TestRingBuffer_CapturesEntries(t *testing.T) {
 	rb := NewRingBuffer(10, inner)
 	logger := slog.New(rb)
 
-	logger.Info("hello")
-	logger.Warn("world")
+	logger.Info("daemon starting")
+	logger.Warn("daemon shutting down")
 
 	entries := rb.Entries()
 	if len(entries) != 2 {
 		t.Fatalf("entries = %d, want 2", len(entries))
 	}
-	if entries[0].Message != "hello" {
-		t.Errorf("entries[0].msg = %q, want %q", entries[0].Message, "hello")
+	if entries[0].Message != "daemon starting" {
+		t.Errorf("entries[0].msg = %q, want %q", entries[0].Message, "daemon starting")
 	}
 	if entries[0].Level != "INFO" {
 		t.Errorf("entries[0].level = %q, want %q", entries[0].Level, "INFO")
 	}
-	if entries[1].Message != "world" {
-		t.Errorf("entries[1].msg = %q, want %q", entries[1].Message, "world")
+	if entries[1].Message != "daemon shutting down" {
+		t.Errorf("entries[1].msg = %q, want %q", entries[1].Message, "daemon shutting down")
 	}
 	if entries[1].Level != "WARN" {
 		t.Errorf("entries[1].level = %q, want %q", entries[1].Level, "WARN")
@@ -51,17 +51,18 @@ func TestRingBuffer_CapturesAttrs(t *testing.T) {
 	rb := NewRingBuffer(10, inner)
 	logger := slog.New(rb)
 
-	logger.Info("test", slog.String("key", "value"), slog.Int("count", 42))
+	logger.Info("daemon starting", slog.String("version", "1.2.3"), slog.String("key", "value"))
 
 	entries := rb.Entries()
 	if len(entries) != 1 {
 		t.Fatalf("entries = %d, want 1", len(entries))
 	}
-	if entries[0].Attrs["key"] != "value" {
-		t.Errorf("attrs[key] = %v, want %q", entries[0].Attrs["key"], "value")
+	if entries[0].Attrs["version"] != "1.2.3" || entries[0].Attrs["key"] != nil {
+		t.Errorf("unexpected attributes: %v", entries[0].Attrs)
 	}
-	if entries[0].Attrs["count"] != int64(42) {
-		t.Errorf("attrs[count] = %v (%T), want 42", entries[0].Attrs["count"], entries[0].Attrs["count"])
+	entries[0].Attrs["version"] = "CANARY"
+	if rb.Entries()[0].Attrs["version"] != "1.2.3" {
+		t.Error("snapshot modified the ring")
 	}
 }
 
@@ -70,25 +71,25 @@ func TestRingBuffer_Overflow(t *testing.T) {
 	rb := NewRingBuffer(3, inner)
 	logger := slog.New(rb)
 
-	logger.Info("a")
-	logger.Info("b")
-	logger.Info("c")
-	logger.Info("d")
-	logger.Info("e")
+	logger.Info("daemon starting")
+	logger.Info("websocket connected")
+	logger.Info("watching game")
+	logger.Info("parse completed")
+	logger.Info("push acknowledged")
 
 	entries := rb.Entries()
 	if len(entries) != 3 {
 		t.Fatalf("entries = %d, want 3", len(entries))
 	}
-	// Should have c, d, e (oldest dropped)
-	if entries[0].Message != "c" {
-		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "c")
+	// Only the newest three events should remain.
+	if entries[0].Message != "watching game" {
+		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "watching game")
 	}
-	if entries[1].Message != "d" {
-		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "d")
+	if entries[1].Message != "parse completed" {
+		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "parse completed")
 	}
-	if entries[2].Message != "e" {
-		t.Errorf("entries[2] = %q, want %q", entries[2].Message, "e")
+	if entries[2].Message != "push acknowledged" {
+		t.Errorf("entries[2] = %q, want %q", entries[2].Message, "push acknowledged")
 	}
 }
 
@@ -107,19 +108,19 @@ func TestRingBuffer_ExactCapacity(t *testing.T) {
 	rb := NewRingBuffer(3, inner)
 	logger := slog.New(rb)
 
-	logger.Info("a")
-	logger.Info("b")
-	logger.Info("c")
+	logger.Info("daemon starting")
+	logger.Info("websocket connected")
+	logger.Info("watching game")
 
 	entries := rb.Entries()
 	if len(entries) != 3 {
 		t.Fatalf("entries = %d, want 3", len(entries))
 	}
-	if entries[0].Message != "a" {
-		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "a")
+	if entries[0].Message != "daemon starting" {
+		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "daemon starting")
 	}
-	if entries[2].Message != "c" {
-		t.Errorf("entries[2] = %q, want %q", entries[2].Message, "c")
+	if entries[2].Message != "watching game" {
+		t.Errorf("entries[2] = %q, want %q", entries[2].Message, "watching game")
 	}
 }
 
@@ -186,18 +187,18 @@ func TestRingBuffer_WithAttrs_SharesBuffer(t *testing.T) {
 	childLogger := slog.New(child)
 	parentLogger := slog.New(rb)
 
-	parentLogger.Info("from parent")
-	childLogger.Info("from child")
+	parentLogger.Info("source registered")
+	childLogger.Info("source linked to user")
 
 	entries := rb.Entries()
 	if len(entries) != 2 {
 		t.Fatalf("entries = %d, want 2", len(entries))
 	}
-	if entries[0].Message != "from parent" {
-		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "from parent")
+	if entries[0].Message != "source registered" {
+		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "source registered")
 	}
-	if entries[1].Message != "from child" {
-		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "from child")
+	if entries[1].Message != "source linked to user" {
+		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "source linked to user")
 	}
 }
 
@@ -209,17 +210,45 @@ func TestRingBuffer_WithGroup_SharesBuffer(t *testing.T) {
 	childLogger := slog.New(child)
 	parentLogger := slog.New(rb)
 
-	parentLogger.Info("parent msg")
-	childLogger.Info("child msg")
+	parentLogger.Info("plugin updated")
+	childLogger.Info("daemon update available")
 
 	entries := rb.Entries()
 	if len(entries) != 2 {
 		t.Fatalf("entries = %d, want 2", len(entries))
 	}
-	if entries[0].Message != "parent msg" {
-		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "parent msg")
+	if entries[0].Message != "plugin updated" {
+		t.Errorf("entries[0] = %q, want %q", entries[0].Message, "plugin updated")
 	}
-	if entries[1].Message != "child msg" {
-		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "child msg")
+	if entries[1].Message != "daemon update available" {
+		t.Errorf("entries[1] = %q, want %q", entries[1].Message, "daemon update available")
+	}
+}
+
+func TestRingBuffer_AppendDuringSnapshotClone(t *testing.T) {
+	rb := NewRingBuffer(DefaultBufferSize, testHandler{})
+	logger := slog.New(rb)
+	for range DefaultBufferSize {
+		logger.Info("watching game")
+	}
+
+	snapshot := rb.entries(func(entries []LogEntry) {
+		if !rb.state.mu.TryLock() {
+			t.Fatal("attribute cloning blocks appends")
+		}
+		rb.state.mu.Unlock()
+		logger.Info("parse completed")
+		cloneAttrs(entries)
+	})
+	if snapshot[0].Message != "watching game" {
+		t.Fatal("append overwrote the oldest snapshot entry")
+	}
+	snapshot[1].Attrs["component"] = "changed"
+	current := rb.Entries()
+	if current[DefaultBufferSize-1].Message != "parse completed" {
+		t.Fatal("missing append from the current ring")
+	}
+	if current[0].Attrs["component"] == "changed" {
+		t.Fatal("snapshot shares attributes with the ring")
 	}
 }
