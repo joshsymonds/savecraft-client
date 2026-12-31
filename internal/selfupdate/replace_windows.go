@@ -14,6 +14,48 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func openUpdateHandle(path string) (windows.Handle, error) {
+	from, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, fmt.Errorf("encode stage path: %w", err)
+	}
+	handle, err := windows.CreateFile(
+		from,
+		windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("open update file: %w", err)
+	}
+	return handle, nil
+}
+
+// The daemon may still map the predecessor. If ordinary deletion fails,
+// request a POSIX unlink without forcing an image section check.
+func removeRollback(path string) error {
+	err := clearStage(path)
+	removeErr, ok := errors.AsType[*os.PathError](err)
+	if !ok || removeErr.Op != "remove" || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return err
+	}
+	handle, err := openUpdateHandle(path)
+	if err != nil {
+		return err
+	}
+	defer closeUpdateHandle(handle)
+	var flags [4]byte
+	binary.LittleEndian.PutUint32(flags[:], windows.FILE_DISPOSITION_DELETE|windows.FILE_DISPOSITION_POSIX_SEMANTICS)
+	err = windows.SetFileInformationByHandle(handle, windows.FileDispositionInfoEx, &flags[0], uint32(len(flags)))
+	if err != nil {
+		return fmt.Errorf("unlink rollback image: %w", err)
+	}
+	return nil
+}
+
 // Prefer a normal rename. For an in-use executable request Windows' POSIX
 // rename semantics, so interruption cannot strand the only daemon at .old.
 // Fail closed on filesystems that cannot perform the atomic replacement.
@@ -23,19 +65,7 @@ func publish(src, target string) error {
 	} else if os.IsNotExist(err) {
 		return fmt.Errorf("rename component: %w", err)
 	}
-	from, err := windows.UTF16PtrFromString(src)
-	if err != nil {
-		return fmt.Errorf("encode stage path: %w", err)
-	}
-	handle, err := windows.CreateFile(
-		from,
-		windows.DELETE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		0,
-		0,
-	)
+	handle, err := openUpdateHandle(src)
 	if err != nil {
 		return fmt.Errorf("open stage for rename: %w", err)
 	}

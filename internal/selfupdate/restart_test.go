@@ -96,6 +96,15 @@ func assertPrevious(t *testing.T, path string) {
 	}
 }
 
+func assertHandoffClean(t *testing.T, target string) {
+	t.Helper()
+	for _, path := range []string{target + rollbackSuffix, target + stageSuffix} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("abandoned file %q: %v", path, err)
+		}
+	}
+}
+
 func TestComponentInterruptedPublish(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "daemon")
 	seedPrevious(t, path)
@@ -207,6 +216,7 @@ func TestComponentFinalRenameFailure(t *testing.T) {
 	}
 	assertPrevious(t, path)
 	assertTargetUnlocked(t, path)
+	assertHandoffClean(t, path)
 }
 
 func TestComponentDaemonReadiness(t *testing.T) {
@@ -353,9 +363,7 @@ func TestComponentRunningImage(t *testing.T) {
 	if !os.SameFile(candidate, installedImageInfo(t, target)) {
 		t.Fatal("ready image did not replace running predecessor")
 	}
-	if _, err = os.Stat(target + stageSuffix); !os.IsNotExist(err) {
-		t.Fatalf("stage still present: %v", err)
-	}
+	assertHandoffClean(t, target)
 }
 
 // Pass the same service lifetime through two handoffs. The last child

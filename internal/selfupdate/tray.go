@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
@@ -24,6 +25,30 @@ import (
 func (u *HTTPUpdater) SetTrayTarget(path string, activate func(context.Context, string) error) {
 	u.trayPath = path
 	u.activateTray = activate
+	if runtime.GOOS == windowsOS && path != "" {
+		u.cleanupInterruptedTray()
+	}
+}
+
+// The Windows daemon owns the tray target before starting update checks.
+// Preserve an empty restore marker and checkpoint an unpublished attempt
+// before removing its stage, even if no new release will be offered.
+func (u *HTTPUpdater) cleanupInterruptedTray() {
+	staged := u.trayPath + stageSuffix
+	stage, err := os.Lstat(staged)
+	if err != nil && !os.IsNotExist(err) {
+		return
+	}
+	if stage != nil && (!stage.Mode().IsRegular() || stage.Size() == 0) {
+		return
+	}
+	if !clearRollbackLink(u.trayPath) || stage == nil {
+		return
+	}
+	prior, err := u.readTrayRecord()
+	if err == nil && u.writeTrayRecord(prior) == nil {
+		cleanupTempFiles(staged)
+	}
 }
 
 func atLeast(release, floor string) bool {
@@ -296,7 +321,7 @@ func trayPublished(path string) (bool, error) {
 	}
 	// An empty marker with the backup still present is an incomplete
 	// restore. Keep the published floor until the rename succeeds.
-	_, err = os.Lstat(path + ".rollback" + stageSuffix)
+	_, err = os.Lstat(path + rollbackSuffix)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}

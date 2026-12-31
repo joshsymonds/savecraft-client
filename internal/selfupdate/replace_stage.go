@@ -11,7 +11,11 @@ import (
 
 // Reuse target-specific names after interruption,
 // without scanning the user's bin directory or following preexisting links.
-const stageSuffix = ".next.exe"
+const (
+	stageSuffix    = ".next.exe"
+	rollbackBase   = ".rollback"
+	rollbackSuffix = rollbackBase + stageSuffix
+)
 
 // StartupPath maps the staged executable back to its stable service path.
 func StartupPath(executable string) string {
@@ -43,6 +47,22 @@ func freshFile(path string) (*os.File, error) {
 	return f, nil
 }
 
+// A crash between savePrevious and publish leaves a second name for the
+// live image. Windows setup requires a single link. Under exclusive ownership
+// reclaim only that alias, never a distinct predecessor needed for recovery.
+func clearRollbackLink(path string) bool {
+	backup := path + rollbackSuffix
+	link, err := os.Lstat(backup)
+	if err != nil || !link.Mode().IsRegular() {
+		return false
+	}
+	live, err := os.Lstat(path)
+	if err != nil || !live.Mode().IsRegular() || !os.SameFile(live, link) {
+		return false
+	}
+	return removeRollback(backup) == nil
+}
+
 // Link without moving the live target. Fall back to a synced copy on
 // filesystems without hard links. A missing tray has no prior image.
 func savePrevious(path string) (string, error) {
@@ -56,15 +76,14 @@ func savePrevious(path string) (string, error) {
 	if !st.Mode().IsRegular() {
 		return "", errors.New("unexpected startup image type")
 	}
-	base := path + ".rollback"
-	backup := base + stageSuffix
-	if clearErr := clearStage(backup); clearErr != nil {
+	backup := path + rollbackSuffix
+	if clearErr := removeRollback(backup); clearErr != nil {
 		return "", clearErr
 	}
 	if err = os.Link(path, backup); err == nil {
 		return backup, nil
 	}
-	return stageCopy(path, base)
+	return stageCopy(path, path+rollbackBase)
 }
 
 // The cache may be on a different volume. Keep the launchable candidate

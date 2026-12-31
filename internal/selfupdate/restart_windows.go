@@ -92,7 +92,16 @@ func trayImage(name, target string) bool {
 // launches (including the tray supervisor) still require exclusive creation.
 func WithInstance(appName string, replacement bool, run func() error) error {
 	if !replacement {
-		return startInstance(appName, run)
+		return startInstance(appName, func() error {
+			// Only a fresh instance owns the daemon stage exclusively. A
+			// standby still needs its parent to publish the mapped stage.
+			if path, err := os.Executable(); err == nil && clearRollbackLink(path) {
+				if err = clearStage(path + stageSuffix); err != nil {
+					fmt.Fprintf(os.Stderr, "clean up daemon stage: %v\n", err)
+				}
+			}
+			return run()
+		})
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {

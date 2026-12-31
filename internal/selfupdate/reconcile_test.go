@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
@@ -313,8 +314,9 @@ func TestComponentBrokenJournalKeepsDaemon(t *testing.T) {
 	}
 }
 
-// Use the same build metadata as the release recipes, without executing the fixture.
-func TestComponentInstalledVersion(t *testing.T) {
+// Each release recipe sets only its own version field.
+func buildInstalledImage(t *testing.T, flag string) string {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "installed.exe")
 	src := filepath.Join(dir, "main.go")
@@ -325,31 +327,28 @@ func TestComponentInstalledVersion(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", "-s -w -X "+flag, "-o", path, src)
+	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+		t.Fatalf("build fixture: %s %v", out, buildErr)
+	}
+	return path
+}
+
+func TestComponentInstalledVersion(t *testing.T) {
 	u := trayRelease(t, "3", "")
 	pair, err := u.Check(t.Context(), "2", windowsPlatform)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A second installation publishes v4 after the first selected v3.
-	cmd := exec.CommandContext(
-		t.Context(),
-		"go",
-		"build",
-		"-ldflags",
-		"-s -w -X main.version=4 -X main.releaseVersion=4",
-		"-o",
-		path,
-		src,
-	)
-	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
-		t.Fatalf("build fixture: %s %v", out, buildErr)
-	}
-	if err = u.Apply(t.Context(), pair.Daemon, path); !errors.Is(err, daemon.ErrUpdateVersion) {
+	daemonPath := buildInstalledImage(t, "main.version=4")
+	if err = u.Apply(t.Context(), pair.Daemon, daemonPath); !errors.Is(err, daemon.ErrUpdateVersion) {
 		t.Errorf("stale daemon staged over v4: %v", err)
 	}
-	if _, err = os.Stat(path + stageSuffix); !os.IsNotExist(err) {
+	if _, err = os.Stat(daemonPath + stageSuffix); !os.IsNotExist(err) {
 		t.Error("stale daemon stage")
 	}
+	path := buildInstalledImage(t, "main.releaseVersion=4")
 	u.SetTrayTarget(path, nil)
 	if got, checkErr := u.Check(t.Context(), "3", windowsPlatform); got != nil || !errors.Is(checkErr, ErrUpToDate) {
 		t.Fatalf("existing v4 tray: %+v %v", got, checkErr)
@@ -422,7 +421,89 @@ func TestComponentIncompleteTrayRestore(t *testing.T) {
 	if err := os.WriteFile(target+stageSuffix, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	u.cleanupInterruptedTray()
 	if got, err := u.Check(t.Context(), "2", windowsPlatform); got != nil || !errors.Is(err, daemon.ErrUpdateVersion) {
 		t.Fatalf("lost published floor during restore: %+v %v", got, err)
+	}
+}
+
+func interruptedTrayLink(t *testing.T) (*HTTPUpdater, trayRecord) {
+	t.Helper()
+	target := filepath.Join(t.TempDir(), "tray.exe")
+	seedPrevious(t, target)
+	u := trayRelease(t, "3", "")
+	u.SetTrayTarget(target, nil)
+	prior := trayRecord{trayFloor: trayFloor{Version: "2"}, Observed: true}
+	if err := u.writeTrayRecord(prior); err != nil {
+		t.Fatal(err)
+	}
+	interruptTray(t, u, target, false)
+	if err := os.Link(target, target+rollbackSuffix); err != nil {
+		t.Fatal(err)
+	}
+	return u, prior
+}
+
+func TestComponentInterruptedTrayLink(t *testing.T) {
+	u, prior := interruptedTrayLink(t)
+	target := u.trayPath
+	// The old tray is still live. Removing the stage before settling the
+	// journal would turn the abandoned v3 attempt into a published floor.
+	retry := trayRelease(t, "2", "")
+	retry.cacheDir = u.cacheDir
+	retry.SetTrayTarget(target, nil)
+	if runtime.GOOS != windowsOS {
+		retry.cleanupInterruptedTray()
+	}
+	assertPrevious(t, target)
+	if record, err := retry.readTrayRecord(); err != nil || record != prior {
+		t.Fatalf("lost prior tray floor: %+v %v", record, err)
+	}
+	assertHandoffClean(t, target)
+	got, err := retry.Check(t.Context(), "2", windowsPlatform)
+	if err != nil || got == nil || got.Tray == nil {
+		t.Fatalf("unpublished v3 blocked repair: %+v %v", got, err)
+	}
+}
+
+func TestComponentPreserveTrayRecovery(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "tray.exe")
+	seedPrevious(t, target)
+	seedPrevious(t, target+stageSuffix)
+	seedPrevious(t, target+rollbackSuffix)
+	u := trayRelease(t, "3", "")
+	u.SetTrayTarget(target, nil)
+	u.cleanupInterruptedTray()
+	// Equal contents alone do not identify an abandoned hard link.
+	assertPrevious(t, target+rollbackSuffix)
+	assertPrevious(t, target+stageSuffix)
+
+	if err := os.Remove(target + rollbackSuffix); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(target, target+rollbackSuffix); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target+stageSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u.cleanupInterruptedTray()
+	if published, err := trayPublished(target); err != nil || !published {
+		t.Fatalf("cleanup erased unfinished restore: %t %v", published, err)
+	}
+	assertPrevious(t, target+rollbackSuffix)
+}
+
+func TestComponentInterruptedTrayCheckpointFailure(t *testing.T) {
+	u, prior := interruptedTrayLink(t)
+	if err := os.Mkdir(u.trayRecordPath()+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u.cleanupInterruptedTray()
+	if _, err := os.Lstat(u.trayPath + rollbackSuffix); !os.IsNotExist(err) {
+		t.Errorf("abandoned rollback link: %v", err)
+	}
+	if record, err := u.readTrayRecord(); err != nil || record != prior {
+		t.Fatalf("lost unpublished stage evidence: %+v %v", record, err)
 	}
 }

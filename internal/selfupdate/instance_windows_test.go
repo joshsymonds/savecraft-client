@@ -3,10 +3,45 @@ package selfupdate
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
+
+// A normal daemon restart must reclaim a stale link even while the live
+// image is mapped and before any network check or further publication.
+func TestComponentRestartCleanup(t *testing.T) {
+	if name := os.Getenv("SAVECRAFT_TEST_CLEANUP_INSTANCE"); name != "" {
+		entered := false
+		err := WithInstance(name, false, func() error {
+			entered = true
+			return nil
+		})
+		if err != nil || !entered {
+			t.Fatalf("start instance: %v", err)
+		}
+		return
+	}
+	target := installFixture(t, "")
+	if err := publish(target+stageSuffix, target); err != nil {
+		t.Fatal(err)
+	}
+	original := installedImageInfo(t, target)
+	seedPrevious(t, target+stageSuffix)
+	if err := os.Link(target, target+rollbackSuffix); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), target, "-test.run=^TestComponentRestartCleanup$")
+	cmd.Env = append(cmd.Environ(), fmt.Sprintf("SAVECRAFT_TEST_CLEANUP_INSTANCE=cleanup-%d", os.Getpid()))
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("restart: %s %v", out, runErr)
+	}
+	if !os.SameFile(original, installedImageInfo(t, target)) {
+		t.Fatal("changed live daemon during cleanup")
+	}
+	assertHandoffClean(t, target)
+}
 
 func TestComponentInstanceTransfer(t *testing.T) {
 	name := fmt.Sprintf("handoff-test-%d", os.Getpid())

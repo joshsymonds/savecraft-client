@@ -215,8 +215,11 @@ func commitImage(child *handoff.Child, path string, restore func(string, string)
 			return errors.Join(err, fmt.Errorf("restore prior image: %w", restoreErr))
 		}
 		return errors.Join(err, errRolledBack)
-	} else if previous != "" {
-		cleanupTempFiles(previous)
+	}
+	if previous != "" {
+		if cleanupErr := removeRollback(previous); cleanupErr != nil {
+			fmt.Fprintf(os.Stderr, "clean up rollback image: %v\n", cleanupErr)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("commit replacement: %w", err)
