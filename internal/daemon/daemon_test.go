@@ -606,7 +606,7 @@ type fakePluginManager struct {
 	ensureErr    map[string]error
 	manifests    map[string]pluginmgr.PluginInfo
 	manifestErr  error
-	updateResult []string
+	updateResult []pluginmgr.Activation
 	updateErr    error
 	mu           sync.Mutex
 }
@@ -623,7 +623,11 @@ func (pm *fakePluginManager) EnsurePlugin(_ context.Context, gameID string) erro
 	return nil
 }
 
-func (pm *fakePluginManager) CheckForUpdates(_ context.Context) ([]string, error) {
+func (pm *fakePluginManager) ActivateAvailable(ctx context.Context, gameID, announced string) (string, error) {
+	return announced, pm.EnsurePlugin(ctx, gameID)
+}
+
+func (pm *fakePluginManager) CheckForUpdates(_ context.Context) ([]pluginmgr.Activation, error) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	return pm.updateResult, pm.updateErr
@@ -4006,7 +4010,7 @@ func TestSentMessagesAreGzipCompressed(t *testing.T) {
 
 func TestUpdatePlugins_Success(t *testing.T) {
 	ws := newFakeWSClient()
-	pm := &fakePluginManager{updateResult: []string{"d2r"}}
+	pm := &fakePluginManager{updateResult: []pluginmgr.Activation{{GameID: "d2r"}}}
 	cfg := Config{
 		SourceID: "test",
 		Version:  "0.1.0",
@@ -4049,7 +4053,7 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 		files: map[string][]byte{"/saves/Hero.d2s": []byte("save")},
 		dirs:  map[string][]string{"/saves": {"Hero.d2s"}},
 	}
-	pm := &fakePluginManager{updateResult: []string{"d2r"}}
+	pm := &fakePluginManager{updateResult: []pluginmgr.Activation{{GameID: "d2r"}}}
 	d := New(Config{Games: map[string]GameConfig{
 		"d2r": {SavePath: "/saves", FileExtensions: []string{".d2s"}},
 	}}, fsys, newFakeWatcher(), runner, ws, pm, nil, testLogger())
@@ -4090,7 +4094,7 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 	}
 	d.lastPushedSectionHashes["/saves/Hero.d2s"] = &sectionHashCache{gameID: "d2r"}
 	delete(d.watchedDirs, "/saves")
-	d.handlePluginAvailable(context.Background(), &pb.PluginAvailable{GameId: "d2r"})
+	d.handlePluginAvailable(context.Background(), &pb.PluginAvailable{GameId: "d2r", Version: "2.0.0"})
 	if _, ok := d.lastPushedSectionHashes["/saves/Hero.d2s"]; ok {
 		t.Fatal("server-notified plugin change retained cache entry")
 	}
