@@ -399,11 +399,15 @@ func TestParseAndPush_ParseFailureDeduplication(t *testing.T) {
 
 	t.Run("failure success failure", func(t *testing.T) {
 		ws := newFakeWSClient()
-		r := &fakeRunner{errors: map[string]error{"d2r": errors.New("bad")}, results: map[string]*GameState{"d2r": {}}}
+		r := &fakeRunner{
+			errors:  map[string]error{"d2r": errors.New("bad")},
+			results: map[string]*GameState{"d2r": newD2RState()},
+		}
 		d := newDaemon(ws, r)
 		runFailure(d, []byte("same"))
 		delete(r.errors, "d2r")
-		runFailure(d, []byte("same"))
+		runFailure(d, []byte("recovered"))
+		ackPush(t, d, ws, 0)
 		r.errors["d2r"] = errors.New("bad")
 		runFailure(d, []byte("same"))
 		if got := countEventType(ws, "parseFailed"); got != 2 {
@@ -1199,7 +1203,7 @@ func TestParseAndPush_FileReadError(t *testing.T) {
 	}
 }
 
-func TestPushState_SkipsNonObjectSections(t *testing.T) {
+func TestPushState_RejectsPartialSnapshot(t *testing.T) {
 	ws := newFakeWSClient()
 	cfg := d2rConfig()
 
@@ -1216,18 +1220,10 @@ func TestPushState_SkipsNonObjectSections(t *testing.T) {
 		},
 	}
 
-	d.pushState(context.Background(), "d2r", "/saves/d2r/test.d2s", state)
-
-	msg := ws.sentProto("pushSave", 0)
-	if msg == nil {
-		t.Fatal("missing pushSave message")
-	}
-	push := msg.GetPushSave()
-	if len(push.Sections) != 1 {
-		t.Fatalf("got %d sections, want 1 (only the valid object)", len(push.Sections))
-	}
-	if push.Sections[0].Name != "valid_object" {
-		t.Errorf("got section %q, want %q", push.Sections[0].Name, "valid_object")
+	d.runner = &fakeRunner{results: map[string]*GameState{"d2r": state}}
+	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/test.d2s", "test.d2s", []byte("fixture"), true)
+	if countEventType(ws, "pushSave") != 0 || countEventType(ws, "parseFailed") != 1 {
+		t.Fatal("partial parse must not advertise complete membership")
 	}
 }
 
@@ -1245,7 +1241,8 @@ func TestPushState_CarriesFileName(t *testing.T) {
 		},
 	}
 
-	d.pushState(context.Background(), "d2r", "/saves/d2r/test.d2s", state)
+	d.runner = &fakeRunner{results: map[string]*GameState{"d2r": state}}
+	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/test.d2s", "test.d2s", []byte("fixture"), true)
 
 	msg := ws.sentProto("pushSave", 0)
 	if msg == nil {
@@ -1962,9 +1959,12 @@ func TestPushSaveResult_GameRemoved_UnwatchesAndRemoves(t *testing.T) {
 	d := New(cfg, d2rFS(), watcher, d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
 	d.watchedDirs["/saves/d2r"] = "d2r"
 
+	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, true)
+	push := ws.sentProto("pushSave", 0).GetPushSave()
 	// Send PushSaveResult with GAME_REMOVED error
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_PushSaveResult{PushSaveResult: &pb.PushSaveResult{
 		Error:  pb.PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED,
+		PushId: push.PushId,
 		GameId: "d2r",
 	}}})
 	d.handleCommand(context.Background(), cmd)
@@ -1998,9 +1998,12 @@ func TestPushSaveResult_GameRemoved_EvictsStickySaveNames(t *testing.T) {
 	d.lastKnownSaveNames["/saves/d2r/Hammerdin.d2s"] = "Hammerdin"
 	d.lastKnownSaveNames["/saves/other/Sorceress.d2s"] = "Sorceress"
 
+	d.parseAndPush(t.Context(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, true)
+	push := ws.sentProto("pushSave", 0).GetPushSave()
 	// Send PushSaveResult with GAME_REMOVED error
 	cmd, _ := proto.Marshal(&pb.Message{Payload: &pb.Message_PushSaveResult{PushSaveResult: &pb.PushSaveResult{
 		Error:  pb.PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED,
+		PushId: push.PushId,
 		GameId: "d2r",
 	}}})
 	d.handleCommand(context.Background(), cmd)
@@ -3202,6 +3205,14 @@ func TestRun_ReconnectReannounces(t *testing.T) {
 		}
 	}
 
+	waitFor(t, func() bool { return countEventType(ws, "pushSave") == 1 })
+	ws.messages <- ackBytes(t, ws.sentProto("pushSave", 0).GetPushSave())
+	waitFor(t, func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return len(d.lastPushedSectionHashes) == 1
+	})
+
 	// Simulate reconnect.
 	ws.connected <- struct{}{}
 
@@ -3473,6 +3484,7 @@ func TestParseAndPush_SkipsPushWhenOutputUnchanged(t *testing.T) {
 
 	// First parse — should push.
 	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
+	ackPush(t, d, ws, 0)
 
 	pushCount1 := countEventType(ws, "pushSave")
 	if pushCount1 != 1 {
@@ -3480,7 +3492,7 @@ func TestParseAndPush_SkipsPushWhenOutputUnchanged(t *testing.T) {
 	}
 
 	// Second parse with identical output — should skip push.
-	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
+	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", []byte("edited"), false)
 
 	pushCount2 := countEventType(ws, "pushSave")
 	if pushCount2 != 1 {
@@ -3518,6 +3530,7 @@ func TestParseAndPush_PushesWhenOutputChanges(t *testing.T) {
 
 	// First parse.
 	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
+	ackPush(t, d, ws, 0)
 
 	// Change the runner output to simulate leveling up.
 	runner.mu.Lock()
@@ -3525,7 +3538,7 @@ func TestParseAndPush_PushesWhenOutputChanges(t *testing.T) {
 	runner.mu.Unlock()
 
 	// Second parse with different output — should push.
-	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
+	d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", []byte("edited"), false)
 
 	pushCount := countEventType(ws, "pushSave")
 	if pushCount != 2 {
@@ -3534,7 +3547,7 @@ func TestParseAndPush_PushesWhenOutputChanges(t *testing.T) {
 }
 
 func TestParseAndPush_HashUpdatedOnlyAfterSuccessfulPush(t *testing.T) {
-	t.Run("caches section hashes after successful send", func(t *testing.T) {
+	t.Run("caches section hashes after acknowledgement", func(t *testing.T) {
 		ws := newFakeWSClient()
 		runner := d2rRunner()
 		fsys := d2rFS()
@@ -3543,6 +3556,11 @@ func TestParseAndPush_HashUpdatedOnlyAfterSuccessfulPush(t *testing.T) {
 		d := New(cfg, fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
 
 		d.parseAndPush(context.Background(), "d2r", "/saves/d2r/Hammerdin.d2s", "Hammerdin.d2s", nil, false)
+
+		if len(d.lastPushedSectionHashes) != 0 {
+			t.Fatal("transport write advanced baseline")
+		}
+		ackPush(t, d, ws, 0)
 
 		if len(d.lastPushedSectionHashes) != 1 {
 			t.Fatalf("lastPushedSectionHashes has %d entries, want 1", len(d.lastPushedSectionHashes))
@@ -3611,6 +3629,7 @@ func TestParseAndPush_OnlyChangedSectionsSent(t *testing.T) {
 
 	// First push — all 3 sections should be sent.
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	ackPush(t, d, ws, 0)
 
 	push1 := ws.sentProto("pushSave", 0)
 	if push1 == nil {
@@ -3627,7 +3646,7 @@ func TestParseAndPush_OnlyChangedSectionsSent(t *testing.T) {
 	runner.mu.Unlock()
 
 	// Second push — only game_log should be sent.
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
 
 	push2 := ws.sentProto("pushSave", 1)
 	if push2 == nil {
@@ -3699,6 +3718,7 @@ func TestParseAndPush_CrossIdentityDelta_FullPushOnIdentityChange(t *testing.T) 
 
 	// First parse — identity "Player A" — full push.
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	ackPush(t, d, ws, 0)
 
 	push1 := ws.sentProto("pushSave", 0)
 	if push1 == nil {
@@ -3714,7 +3734,7 @@ func TestParseAndPush_CrossIdentityDelta_FullPushOnIdentityChange(t *testing.T) 
 	runner.results["magic"] = stateB
 	runner.mu.Unlock()
 
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
 
 	push2 := ws.sentProto("pushSave", 1)
 	if push2 == nil {
@@ -3756,12 +3776,14 @@ func TestParseAndPush_IdentityFlap_RescopesCacheOnReturn(t *testing.T) {
 
 	// A: full push.
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	ackPush(t, d, ws, 0)
 
 	// B: identity changed, cache must be cold, full push.
 	runner.mu.Lock()
 	runner.results["magic"] = stateB
 	runner.mu.Unlock()
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
+	ackPush(t, d, ws, 1)
 
 	// Back to A with unchanged content — the cache was re-scoped to B in
 	// between, so this must be a full push again, not a delta or a skip
@@ -3769,7 +3791,7 @@ func TestParseAndPush_IdentityFlap_RescopesCacheOnReturn(t *testing.T) {
 	runner.mu.Lock()
 	runner.results["magic"] = stateA
 	runner.mu.Unlock()
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited again"), false)
 
 	push3 := ws.sentProto("pushSave", 2)
 	if push3 == nil {
@@ -3786,7 +3808,7 @@ func TestParseAndPush_IdentityFlap_RescopesCacheOnReturn(t *testing.T) {
 // client restart), so the plugin emits an empty saveName ("identity
 // unknown" — see plugins/magic/parser.resolveSaveName). The daemon must
 // substitute the last-known name for the file path BEFORE the
-// identity-scoped delta cache (filterChangedSections) is consulted, so the
+// identity-scoped delta cache is consulted, so the
 // boot-only re-parse deltas against the same save instead of forking a new
 // "Unknown Player" save.
 func TestParseAndPush_StickyIdentity_EmptySaveNameDeltasAgainstLastKnownName(t *testing.T) {
@@ -3815,6 +3837,7 @@ func TestParseAndPush_StickyIdentity_EmptySaveNameDeltasAgainstLastKnownName(t *
 
 	// First parse — named identity — full push.
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	ackPush(t, d, ws, 0)
 	push1 := ws.sentProto("pushSave", 0)
 	if push1 == nil {
 		t.Fatal("first push not sent")
@@ -3835,7 +3858,7 @@ func TestParseAndPush_StickyIdentity_EmptySaveNameDeltasAgainstLastKnownName(t *
 	}
 	runner.mu.Unlock()
 
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
 
 	push2 := ws.sentProto("pushSave", 1)
 	if push2 == nil {
@@ -3933,6 +3956,7 @@ func TestParseAndPush_StickyIdentity_UpdatesAfterNamedParseReturns(t *testing.T)
 
 	// First parse: no prior name — falls back to "Unknown Player".
 	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	ackPush(t, d, ws, 0)
 	push1 := ws.sentProto("pushSave", 0)
 	if push1 == nil || push1.GetPushSave().Identity.Name != "Unknown Player" {
 		t.Fatalf("first push saveName = %v, want %q", push1, "Unknown Player")
@@ -3943,7 +3967,8 @@ func TestParseAndPush_StickyIdentity_UpdatesAfterNamedParseReturns(t *testing.T)
 	runner.mu.Lock()
 	runner.results["magic"] = namedState
 	runner.mu.Unlock()
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited"), false)
+	ackPush(t, d, ws, 1)
 	push2 := ws.sentProto("pushSave", 1)
 	if push2 == nil {
 		t.Fatal("second push not sent")
@@ -3970,7 +3995,7 @@ func TestParseAndPush_StickyIdentity_UpdatesAfterNamedParseReturns(t *testing.T)
 		},
 	}
 	runner.mu.Unlock()
-	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", nil, false)
+	d.parseAndPush(context.Background(), "magic", "/saves/mtga/Player.log", "Player.log", []byte("edited again"), false)
 	push3 := ws.sentProto("pushSave", 2)
 	if push3 == nil {
 		t.Fatal("third push not sent")
@@ -4058,7 +4083,8 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 		"d2r": {SavePath: "/saves", FileExtensions: []string{".d2s"}},
 	}}, fsys, newFakeWatcher(), runner, ws, pm, nil, testLogger())
 	d.watchedDirs["/saves"] = "d2r"
-	d.pushState(context.Background(), "d2r", "/saves/Hero.d2s", state)
+	d.parseAndPush(t.Context(), "d2r", "/saves/Hero.d2s", "Hero.d2s", nil, true)
+	ackPush(t, d, ws, 0)
 	if got := countEventType(ws, "pushSave"); got != 1 {
 		t.Fatalf("initial pushSave count = %d, want 1", got)
 	}
@@ -4070,6 +4096,7 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 	if _, err := d.UpdatePlugins(context.Background()); err != nil {
 		t.Fatalf("UpdatePlugins() error: %v", err)
 	}
+	ackPush(t, d, ws, 1)
 	if _, ok := d.lastPushedSectionHashes["/saves/Hero.d2s"]; !ok {
 		t.Fatal("expected rescanned save to repopulate its cache")
 	}
@@ -4089,8 +4116,8 @@ func TestPluginChangeInvalidatesOnlyGameAndRepushes(t *testing.T) {
 	if _, ok := d.parseFailures["/other/save"]; !ok {
 		t.Fatal("plugin change deleted another game's parse failure")
 	}
-	if len(runner.calls) != 1 {
-		t.Fatalf("rescan runner calls = %d, want 1", len(runner.calls))
+	if len(runner.calls) != 2 {
+		t.Fatalf("rescan runner calls = %d, want 2", len(runner.calls))
 	}
 	d.lastPushedSectionHashes["/saves/Hero.d2s"] = &sectionHashCache{gameID: "d2r"}
 	delete(d.watchedDirs, "/saves")
@@ -4115,9 +4142,9 @@ func TestUnwatchGameEvictsParseFailures(t *testing.T) {
 
 // TestUnwatchGame_DirectoryUnit_EvictsSnapshotHashAndRedispatches closes the
 // Q3 coverage gap: scanning a palworld-style directory-unit fixture seeds
-// dirUnitSnapshotHashes for the resolved save directory (see
+// lastPushedSectionHashes for the resolved save directory (see
 // dispatchDirectoryUnit); unwatchGame must evict that entry
-// (evictUnwatchedPathCaches already handles dirUnitSnapshotHashes, but
+// (evictUnwatchedPathCaches already handles lastPushedSectionHashes, but
 // nothing exercised the directory-unit path specifically), and a later
 // re-scan with byte-identical on-disk content must still re-dispatch, since
 // the aggregate dedup has nothing left to compare against.
@@ -4133,17 +4160,18 @@ func TestUnwatchGame_DirectoryUnit_EvictsSnapshotHashAndRedispatches(t *testing.
 		t.Fatalf("setup: runner called %d times, want 1", len(runner.calls))
 	}
 
+	ackPush(t, d, ws, 0)
 	d.mu.RLock()
-	_, seeded := d.dirUnitSnapshotHashes[palworldSaveDir]
+	_, seeded := d.lastPushedSectionHashes[palworldSaveDir]
 	d.mu.RUnlock()
 	if !seeded {
-		t.Fatal("setup: dirUnitSnapshotHashes not seeded by the initial scan")
+		t.Fatal("setup: lastPushedSectionHashes not seeded by the initial scan")
 	}
 
 	d.unwatchGame(context.Background(), cfg.Games["palworld"].SavePath)
 
 	d.mu.RLock()
-	_, stillThere := d.dirUnitSnapshotHashes[palworldSaveDir]
+	_, stillThere := d.lastPushedSectionHashes[palworldSaveDir]
 	d.mu.RUnlock()
 	if stillThere {
 		t.Error("unwatchGame did not evict the directory-unit snapshot hash")
@@ -5077,6 +5105,7 @@ func TestHandleFileEvent_DirectoryUnit_AggregateDedup_UnchangedSkipsReparse(t *t
 	d.watchedDirs[palworldSaveDir] = "palworld"
 
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
+	ackPush(t, d, ws, 0)
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 
 	if len(runner.calls) != 1 {
@@ -5098,6 +5127,7 @@ func TestHandleFileEvent_DirectoryUnit_AggregateDedup_ChangedMemberReparses(t *t
 
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 	fsys.files[palworldSaveDir+"/Level.sav"] = []byte("level data v2")
+	ackPush(t, d, ws, 0)
 	d.handleFileEvent(context.Background(), FileEvent{Path: palworldSaveDir, Op: FileModify})
 
 	if len(runner.calls) != 2 {
@@ -5134,7 +5164,7 @@ func TestDiscoverGames_DirectoryUnit_CountsDirectoriesNotMembers(t *testing.T) {
 // (mirroring scanGame) instead of unconditionally calling rescanQuiet, whose
 // ReadDir+filterSaveFiles path would dispatch raw member files under file
 // identities to a plugin that expects one tar archive under the directory
-// identity. It also proves the stale dirUnitSnapshotHashes entry for the
+// identity. It also proves the stale lastPushedSectionHashes entry for the
 // save directory is invalidated, so the forced re-parse below isn't itself
 // suppressed by the aggregate dedup.
 func TestPluginChanged_DirectoryUnit_DispatchesOneTarNoPerFileEvents(t *testing.T) {
@@ -5145,8 +5175,9 @@ func TestPluginChanged_DirectoryUnit_DispatchesOneTarNoPerFileEvents(t *testing.
 
 	d := New(cfg, palworldFS(), newFakeWatcher(), runner, ws, pm, nil, testLogger())
 	// Initial scan watches the save directory and dispatches the initial
-	// tar, seeding dirUnitSnapshotHashes with the current (unchanged) content.
+	// tar, seeding lastPushedSectionHashes with the current (unchanged) content.
 	d.scanGame(context.Background(), "palworld", cfg.Games["palworld"], false)
+	ackPush(t, d, ws, 0)
 	if len(runner.calls) != 1 {
 		t.Fatalf("setup: runner called %d times, want 1", len(runner.calls))
 	}

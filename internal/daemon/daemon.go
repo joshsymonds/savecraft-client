@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -20,7 +19,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -307,27 +305,15 @@ type Daemon struct {
 	// plugin WASM file changes on disk. Nil when local plugin dir is not set.
 	pluginReloadCh <-chan string
 
-	// lastPushedSectionHashes caches per-section SHA-256 hashes of the last
-	// successfully pushed GameSection proto bytes, keyed by file path. Each
-	// entry also records the save identity (saveName) the hashes belong to.
-	// On re-parse, only sections whose hash changed are included in the
-	// PushSave. If no sections changed, the push is skipped entirely.
-	//
-	// The cache is scoped to save identity, not just file path, because the
-	// server routes pushes by (gameID, saveName) rather than by file path.
-	// A single file can parse to different save identities across
-	// consecutive reads (e.g. MTGA log rotation, where a boot-only log
-	// parses to the fallback name "Unknown Player" and the next session log
-	// parses back to the real player name). If the cache were keyed by file
-	// path alone, a delta would be computed against a different save's
-	// content, so the push would carry only sections that happen to differ
-	// between the two saves — the server would then create/update a save
-	// from that partial payload, permanently missing every section whose
-	// hash happened to match. When the current parse's saveName differs
-	// from the cached one (or there is no cached entry), the cache is
-	// treated as cold: the push includes all sections, and the cache is
-	// re-seeded under the new identity.
+	// Delivery state is protected by mu. Only confirmed snapshots are
+	// eligible for input deduplication and section deltas.
 	lastPushedSectionHashes map[string]*sectionHashCache
+	scans                   map[string]*saveScan
+	pending                 map[string]*pendingSave
+	attempts                map[string]*pendingSave
+	lastMillis              map[string]int64
+	pushMu                  sync.Mutex
+	now                     func() time.Time
 
 	// lastKnownSaveNames caches the most recently observed non-empty save
 	// identity name for each file path, keyed by file path. The plugin
@@ -345,19 +331,6 @@ type Daemon struct {
 	// parseFailures remembers failures that were successfully delivered, keyed
 	// by path, so unchanged failures do not repeat on rescans.
 	parseFailures map[string]parseFailure
-
-	// dirUnitSnapshotHashes caches, per directory-unit save root, the
-	// aggregate hash of the (relative member path, content hash) set from
-	// the last attempted dispatch (see aggregateHash) — not "last
-	// successfully parsed": the hash is recorded before parseAndPush runs
-	// (see dispatchDirectoryUnit), so a failed parse still suppresses a
-	// retry against an unchanged snapshot. pluginChanged is the invalidation
-	// path: it clears the entries for a game's directories so a plugin fix
-	// forces a re-parse regardless of this dedup. When a directory-unit
-	// event fires and the freshly computed snapshot hashes to the same
-	// value, the parse is skipped entirely — the aggregate dedup layered
-	// above the watcher's own per-file quiescence.
-	dirUnitSnapshotHashes map[string][32]byte
 
 	// regexPatterns caches compiled file-pattern regular expressions.
 	regexPatterns regexPatternCache
@@ -390,15 +363,6 @@ type Daemon struct {
 type linkCodeResult struct {
 	Code      string
 	ExpiresAt time.Time
-}
-
-// sectionHashCache holds the per-section SHA-256 hashes from the last
-// successful push for a file path, along with the save identity (saveName)
-// those hashes were computed under. See lastPushedSectionHashes.
-type sectionHashCache struct {
-	gameID   string
-	saveName string
-	hashes   map[string][32]byte
 }
 
 type parseFailure struct {
@@ -470,7 +434,11 @@ func New(
 		lastKnownSaveNames:      make(map[string]string),
 		parseFailures:           make(map[string]parseFailure),
 		pluginGenerations:       make(map[string]uint64),
-		dirUnitSnapshotHashes:   make(map[string][32]byte),
+		scans:                   make(map[string]*saveScan),
+		pending:                 make(map[string]*pendingSave),
+		attempts:                make(map[string]*pendingSave),
+		lastMillis:              make(map[string]int64),
+		now:                     time.Now,
 	}
 }
 
@@ -702,6 +670,8 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 		defer selfUpdateTicker.Stop()
 	}
 
+	retryTicker := time.NewTicker(time.Second)
+	defer retryTicker.Stop()
 	heartbeatTicker := time.NewTicker(heartbeatInterval)
 	defer heartbeatTicker.Stop()
 
@@ -720,6 +690,8 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 			d.checkPluginUpdates(ctx)
 		case <-selfUpdateCh:
 			d.checkSelfUpdate(ctx)
+		case <-retryTicker.C:
+			d.retrySaves(ctx)
 		case <-heartbeatTicker.C:
 			d.sendHeartbeat(ctx)
 		case <-d.pluginUpdateResetCh:
@@ -738,6 +710,7 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 // Called on initial connect and after each reconnect.
 func (d *Daemon) announceOnline(ctx context.Context) {
 	reconnect := d.hasAnnounced
+	d.resetPending("")
 
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -895,9 +868,7 @@ func (d *Daemon) handlePluginReload(ctx context.Context, gameID string) {
 // (mirroring scanGame's own branch) rather than falling through to
 // rescanQuiet: rescanQuiet's ReadDir+filterSaveFiles path would dispatch raw
 // member files under file identities to a plugin that expects a single
-// tar-archived directory identity. The stale dirUnitSnapshotHashes entries
-// for this game's watched directories are cleared first so the forced
-// re-parse below isn't itself suppressed by the aggregate dedup.
+// tar-archived directory identity.
 func (d *Daemon) pluginChanged(ctx context.Context, gameID string, cfg GameConfig) {
 	d.mu.Lock()
 	d.pluginGenerations[gameID]++
@@ -911,9 +882,14 @@ func (d *Daemon) pluginChanged(ctx context.Context, gameID string, cfg GameConfi
 			delete(d.parseFailures, path)
 		}
 	}
-	for dir, dirGameID := range d.watchedDirs {
-		if dirGameID == gameID {
-			delete(d.dirUnitSnapshotHashes, dir)
+	for path, scan := range d.scans {
+		if scan.gameID == gameID {
+			delete(d.scans, path)
+		}
+	}
+	for path, p := range d.pending {
+		if p.scan.gameID == gameID {
+			d.forgetPending(path)
 		}
 	}
 	d.mu.Unlock()
@@ -1073,6 +1049,22 @@ func (d *Daemon) discoverGames(ctx context.Context) {
 	}}})
 }
 
+// Keep the connection alive even when hashing an entire library takes
+// longer than the event loop heartbeat interval.
+func (d *Daemon) scanProgress(ctx context.Context) func() bool {
+	next := d.now().Add(heartbeatInterval)
+	return func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if now := d.now(); !now.Before(next) {
+			d.sendHeartbeat(ctx)
+			next = now.Add(heartbeatInterval)
+		}
+		return true
+	}
+}
+
 // rescanQuiet re-parses files for an already-watched game without sending
 // discovery/scan/watch messages. Returns true if handled (dir was already
 // watched), false if the caller should fall through to a full scan.
@@ -1095,6 +1087,7 @@ func (d *Daemon) rescanQuiet(
 	if !anyWatched {
 		return false
 	}
+	progress := d.scanProgress(ctx)
 
 	for _, dir := range dirs {
 		entries, err := d.fs.ReadDir(dir)
@@ -1103,6 +1096,9 @@ func (d *Daemon) rescanQuiet(
 		}
 		matchingFiles := d.filterSaveFiles(entries, cfg.FileExtensions, cfg.FilePatterns, cfg.ExcludeSaves)
 		for _, fileName := range matchingFiles {
+			if !progress() {
+				return true
+			}
 			fullPath := filepath.Join(dir, fileName)
 			d.parseAndPush(ctx, gameID, fullPath, fileName, nil, true)
 		}
@@ -1133,8 +1129,12 @@ func (d *Daemon) rescanQuietDirectoryUnit(
 	if !anyWatched {
 		return false
 	}
+	progress := d.scanProgress(ctx)
 
 	for _, dir := range dirs {
+		if !progress() {
+			return true
+		}
 		if stat, statErr := d.fs.Stat(dir); statErr != nil || !stat.IsDir() {
 			continue
 		}
@@ -1164,7 +1164,9 @@ func matchesMember(rel string, members []string) bool {
 	return false
 }
 
-// directoryUnitMembers walks dir (respecting excludeDirs, matching the
+// directoryUnitMembers returns nil for an incomplete traversal and a
+// non-nil empty slice for a complete traversal with no matching files.
+// It walks dir (respecting excludeDirs, matching the
 // daemon's existing case-insensitive exclude semantics) and returns the
 // sorted, slash-separated paths — relative to dir — of every file matching
 // one of the members include patterns. Recursion is driven by the ReadDir
@@ -1177,12 +1179,14 @@ func matchesMember(rel string, members []string) bool {
 // the save directory, silently pulling arbitrary host filesystem content
 // into a save's tar snapshot.
 func (d *Daemon) directoryUnitMembers(dir string, members, excludeDirs []string) []string {
-	var matches []string
+	matches := []string{}
+	var failed bool
 	var walk func(prefix string)
 	walk = func(prefix string) {
 		full := filepath.Join(dir, prefix)
 		entries, err := d.fs.ReadDir(full)
 		if err != nil {
+			failed = true
 			return
 		}
 		for _, entry := range entries {
@@ -1204,6 +1208,9 @@ func (d *Daemon) directoryUnitMembers(dir string, members, excludeDirs []string)
 		}
 	}
 	walk("")
+	if failed {
+		return nil
+	}
 	sort.Strings(matches)
 	return matches
 }
@@ -1315,8 +1322,7 @@ func tarFromDirUnitMembers(members []dirUnitMember) ([]byte, error) {
 // collide two genuinely different snapshots onto the same hash. Comparing
 // this scalar across scans is the aggregate (path,hash) dedup: an unchanged
 // value means no member's content differs, and no member was added or
-// removed, since the last attempted dispatch for this directory (see
-// dispatchDirectoryUnit for what "attempted" means here).
+// removed since the last acknowledged snapshot.
 func aggregateHash(memberHashes map[string][32]byte) [32]byte {
 	names := make([]string, 0, len(memberHashes))
 	for name := range memberHashes {
@@ -1338,34 +1344,40 @@ func aggregateHash(memberHashes map[string][32]byte) [32]byte {
 	return sha256.Sum256(buf.Bytes())
 }
 
-// dispatchDirectoryUnit reads and hashes dir's current member snapshot
-// (readDirectoryUnitMembers) and, unless the resulting aggregate is
-// identical to the last attempted dispatch for this directory (checked and
-// stored in the same locked section below — the compare-and-set must be
-// atomic even though today's single event-loop goroutine makes the race
-// theoretical; pluginChanged is what invalidates a stale entry after a
-// plugin change), tar-archives the already-read member bytes and dispatches
-// through the existing parseAndPush pipeline exactly like a file-unit save.
-// Comparing before ever building a tar means an unchanged directory costs a
-// read+hash pass but never a tar assembly; a changed directory costs exactly
-// one read per member, never two.
-//
-// relPaths is dir's current member listing (see directoryUnitMembers):
-// callers that already computed it while resolving save directories (see
-// resolveDirectoryUnitSaveDirs) pass that same list through instead of
-// walking dir a second time; callers reacting to a live filesystem change or
-// a rescan compute it fresh immediately before calling.
-//
-// preloadedData bypasses parseAndPush's ReadFile branch (the tar bytes are
-// already in hand), fullPath is the directory itself — the cache/identity
-// key a directory-unit save is tracked under — and fileName is the
-// directory's own base name, per the Runner.Run(gameID, fileName, saveBytes)
-// contract (fileName = dir name for directory units).
+// Compare the member set and contents before building a tar. Only a full
+// read can establish membership. A partial archive could erase stored data.
 func (d *Daemon) dispatchDirectoryUnit(
 	ctx context.Context, gameID, dir string, relPaths []string, quiet bool,
 ) {
+	d.mu.RLock()
+	excluded := isExcludedSave(filepath.Base(dir), d.cfg.Games[gameID].ExcludeSaves)
+	d.mu.RUnlock()
+	if excluded {
+		return
+	}
+	scan := d.beginScan(gameID, dir, true)
+	defer d.endScan(scan)
+	if relPaths == nil {
+		d.failedScan(scan)
+		return
+	}
+	if len(relPaths) == 0 {
+		d.mu.Lock()
+		if d.current(scan) {
+			d.forgetSave(dir)
+		}
+		d.mu.Unlock()
+		return
+	}
+	if d.skipRead(scan, relPaths, quiet) {
+		return
+	}
 	members, err := d.readDirectoryUnitMembers(ctx, dir, relPaths)
+	if err == nil && len(members) != len(relPaths) {
+		err = errors.New("incomplete directory unit")
+	}
 	if err != nil {
+		d.failedScan(scan)
 		d.log.ErrorContext(ctx, "failed to build directory-unit archive",
 			slog.String("game_id", gameID),
 			slog.String("path", dir),
@@ -1378,23 +1390,13 @@ func (d *Daemon) dispatchDirectoryUnit(
 	for _, member := range members {
 		memberHashes[member.rel] = member.hash
 	}
-	agg := aggregateHash(memberHashes)
-
-	d.mu.Lock()
-	prevAgg, seen := d.dirUnitSnapshotHashes[dir]
-	if seen && agg == prevAgg {
-		d.mu.Unlock()
-		d.log.DebugContext(ctx, "directory unit unchanged, skipping re-parse",
-			slog.String("game_id", gameID),
-			slog.String("path", dir),
-		)
+	if !d.verifyRead(scan, relPaths) || !d.prepareInput(scan, aggregateHash(memberHashes)) {
 		return
 	}
-	d.dirUnitSnapshotHashes[dir] = agg
-	d.mu.Unlock()
 
 	tarBytes, tarErr := tarFromDirUnitMembers(members)
 	if tarErr != nil {
+		d.failedScan(scan)
 		d.log.ErrorContext(ctx, "failed to build directory-unit archive",
 			slog.String("game_id", gameID),
 			slog.String("path", dir),
@@ -1403,7 +1405,7 @@ func (d *Daemon) dispatchDirectoryUnit(
 		return
 	}
 
-	d.parseAndPush(ctx, gameID, dir, filepath.Base(dir), tarBytes, quiet)
+	d.runScan(ctx, scan, filepath.Base(dir), tarBytes, quiet)
 }
 
 func (d *Daemon) scanGame(
@@ -1702,7 +1704,7 @@ func (d *Daemon) collectSaveFiles(dirs, extensions, patterns, excludeSaves []str
 func (d *Daemon) handleFileEvent(ctx context.Context, ev FileEvent) {
 	if ev.Op == FileRemove {
 		d.mu.Lock()
-		delete(d.parseFailures, ev.Path)
+		d.forgetSave(ev.Path)
 		d.mu.Unlock()
 		return
 	}
@@ -1771,9 +1773,8 @@ func (d *Daemon) parseAndPush(
 	ctx context.Context, gameID, fullPath, fileName string,
 	preloadedData []byte, quiet bool,
 ) {
-	d.mu.RLock()
-	generation := d.pluginGenerations[gameID]
-	d.mu.RUnlock()
+	scan := d.beginScan(gameID, fullPath, false)
+	defer d.endScan(scan)
 	d.log.DebugContext(ctx, "parsing save file", slog.String("game_id", gameID), slog.String("file_name", fileName))
 
 	// Read before announcing: a file the scan listed but the game has since
@@ -1781,10 +1782,18 @@ func (d *Daemon) parseAndPush(
 	// nothing to parse — so it must not leave a dangling ParseStarted or a
 	// "read file: ... cannot find" ParseFailed behind.
 	saveBytes := preloadedData
+	if saveBytes == nil && d.skipRead(scan, nil, quiet) {
+		return
+	}
 	if saveBytes == nil {
 		var err error
 		saveBytes, err = d.fs.ReadFile(fullPath)
 		if errors.Is(err, fs.ErrNotExist) {
+			d.mu.Lock()
+			if d.current(scan) {
+				d.forgetSave(fullPath)
+			}
+			d.mu.Unlock()
 			d.log.DebugContext(
 				ctx,
 				"save file vanished before read",
@@ -1794,6 +1803,7 @@ func (d *Daemon) parseAndPush(
 			return
 		}
 		if err != nil {
+			d.failedScan(scan)
 			d.log.ErrorContext(
 				ctx,
 				"failed to read save file",
@@ -1810,6 +1820,13 @@ func (d *Daemon) parseAndPush(
 			return
 		}
 	}
+	if d.verifyRead(scan, nil) && d.prepareInput(scan, sha256.Sum256(saveBytes)) {
+		d.runScan(ctx, scan, fileName, saveBytes, quiet)
+	}
+}
+
+func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, saveBytes []byte, quiet bool) {
+	gameID, fullPath := scan.gameID, scan.path
 	if !quiet {
 		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ParseStarted{ParseStarted: &pb.ParseStarted{
 			GameId:   gameID,
@@ -1818,6 +1835,9 @@ func (d *Daemon) parseAndPush(
 	}
 
 	onStatus := func(message string) {
+		if quiet {
+			return
+		}
 		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginStatus{PluginStatus: &pb.PluginStatus{
 			GameId:   gameID,
 			FileName: fileName,
@@ -1826,20 +1846,26 @@ func (d *Daemon) parseAndPush(
 	}
 
 	state, err := d.runner.Run(ctx, gameID, fileName, saveBytes, onStatus)
+	var cache *sectionHashCache
+	var sections []*pb.GameSection
+	if err == nil {
+		cache, sections, err = buildSnapshot(scan, state)
+	}
 	if err != nil {
-		d.handleParseFailure(ctx, gameID, fullPath, fileName, saveBytes, err, generation)
+		d.failedScan(scan)
+		d.handleParseFailure(ctx, scan, fileName, err)
 		return
 	}
 	d.mu.Lock()
-	if d.pluginGenerations[gameID] == generation {
-		delete(d.parseFailures, fullPath)
+	if !d.current(scan) {
+		d.mu.Unlock()
+		return
 	}
+	delete(d.parseFailures, fullPath)
+	identity := d.resolveIdentity(fullPath, state.Identity)
+	cache.saveName = identity.SaveName
+	cache.identity.Name = identity.SaveName
 	d.mu.Unlock()
-
-	// Resolve the save identity once, before anything downstream consumes
-	// it, so ParseCompleted and the push (and the delta cache it consults)
-	// all agree on the same name. See resolveIdentity.
-	state.Identity = d.resolveIdentity(fullPath, state.Identity)
 
 	if !quiet {
 		d.log.InfoContext(
@@ -1854,39 +1880,24 @@ func (d *Daemon) parseAndPush(
 		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ParseCompleted{ParseCompleted: &pb.ParseCompleted{
 			GameId:        gameID,
 			FileName:      fileName,
-			Identity:      toProtoIdentity(state.Identity),
+			Identity:      cache.identity,
 			Summary:       state.Summary,
 			SectionsCount: int32(len(state.Sections)), // #nosec G115 -- bounded by game limits
 		}}})
 	}
 
-	d.pushState(ctx, gameID, fullPath, state, generation)
+	d.pushState(ctx, scan, cache, sections)
 }
 
-func (d *Daemon) handleParseFailure(
-	ctx context.Context,
-	gameID, fullPath, fileName string,
-	saveBytes []byte,
-	err error,
-	generation ...uint64,
-) {
-	gen := uint64(0)
-	if len(generation) > 0 {
-		gen = generation[0]
-	}
-	d.mu.RLock()
-	current := d.pluginGenerations[gameID]
-	d.mu.RUnlock()
-	if current != gen {
-		return
-	}
+func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileName string, err error) {
+	gameID, fullPath := scan.gameID, scan.path
 	errorType := "PARSE_ERROR_TYPE_PARSE_ERROR"
 	if pluginErr, ok := errors.AsType[*PluginError](err); ok {
 		errorType = pluginErr.Type
 	}
 	failure := parseFailure{
 		gameID:      gameID,
-		contentHash: sha256.Sum256(saveBytes),
+		contentHash: scan.input,
 		errorType:   toParseErrorType(errorType),
 		message:     err.Error(),
 	}
@@ -1914,14 +1925,14 @@ func (d *Daemon) handleParseFailure(
 		GameId: gameID, FileName: fileName, ErrorType: failure.errorType, Message: err.Error(),
 	}}}
 	d.mu.RLock()
-	current = d.pluginGenerations[gameID]
+	current := d.current(scan)
 	d.mu.RUnlock()
-	if current != gen {
+	if !current {
 		return
 	}
 	if sendErr := d.sendMessageReturningError(ctx, msg); sendErr == nil {
 		d.mu.Lock()
-		if d.pluginGenerations[gameID] == gen {
+		if d.current(scan) {
 			d.parseFailures[fullPath] = failure
 		}
 		d.mu.Unlock()
@@ -1939,9 +1950,8 @@ func (d *Daemon) handleParseFailure(
 // lastKnownSaveNames is updated only when the parse itself produced a
 // non-empty saveName, so a substituted or fallback name can never overwrite
 // a real remembered name.
+// Caller holds d.mu.
 func (d *Daemon) resolveIdentity(filePath string, identity Identity) Identity {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	if identity.SaveName != "" {
 		d.lastKnownSaveNames[filePath] = identity.SaveName
 		return identity
@@ -1952,174 +1962,6 @@ func (d *Daemon) resolveIdentity(filePath string, identity Identity) Identity {
 		identity.SaveName = unknownSaveName
 	}
 	return identity
-}
-
-func (d *Daemon) pushState(
-	ctx context.Context, gameID, filePath string, state *GameState, generation ...uint64,
-) {
-	gen := uint64(0)
-	if len(generation) > 0 {
-		gen = generation[0]
-	}
-	d.mu.RLock()
-	current := d.pluginGenerations[gameID]
-	d.mu.RUnlock()
-	if current != gen {
-		return
-	}
-	sections := d.protoSections(ctx, gameID, state.Sections)
-
-	// Sort sections by name for deterministic hashing (map iteration order is random).
-	slices.SortFunc(sections, func(a, b *pb.GameSection) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-
-	changed, newHashes := d.filterChangedSections(ctx, gameID, filePath, state.Identity.SaveName, sections)
-	if len(changed) == 0 {
-		d.log.DebugContext(ctx, "save data unchanged, skipping push",
-			slog.String("game_id", gameID),
-			slog.String("file_path", filePath),
-		)
-		return
-	}
-
-	d.log.InfoContext(ctx, "pushing save data",
-		slog.String("game", d.gameName(ctx, gameID)),
-		slog.String("game_id", gameID),
-		slog.String("summary", state.Summary),
-		slog.Int("sections_changed", len(changed)),
-		slog.Int("sections_total", len(sections)),
-	)
-
-	d.sendState(ctx, gameID, filePath, state, changed, sections, newHashes, gen)
-}
-
-func (d *Daemon) protoSections(
-	ctx context.Context, gameID string, source map[string]Section,
-) []*pb.GameSection {
-	sections := make([]*pb.GameSection, 0, len(source))
-	for name, section := range source {
-		if section.Data.Kind() != '{' {
-			d.log.ErrorContext(ctx, "section data is not a JSON object, skipping",
-				slog.String("game_id", gameID),
-				slog.String("section", name),
-				slog.String("kind", string(section.Data.Kind())),
-			)
-			continue
-		}
-
-		var dataMap map[string]any
-		if err := json.Unmarshal(section.Data, &dataMap); err != nil {
-			d.log.ErrorContext(ctx, "failed to unmarshal section data",
-				slog.String("game_id", gameID),
-				slog.String("section", name),
-				slog.String("error", err.Error()),
-			)
-			continue
-		}
-
-		dataStruct, err := structpb.NewStruct(dataMap)
-		if err != nil {
-			d.log.ErrorContext(ctx, "failed to convert section data to proto struct",
-				slog.String("game_id", gameID),
-				slog.String("section", name),
-				slog.String("error", err.Error()),
-			)
-			continue
-		}
-
-		sections = append(sections, &pb.GameSection{
-			Name:        name,
-			Description: section.Description,
-			Data:        dataStruct,
-		})
-	}
-	return sections
-}
-
-func (d *Daemon) sendState(
-	ctx context.Context, gameID, filePath string, state *GameState,
-	changed, sections []*pb.GameSection, newHashes map[string][32]byte, gen uint64,
-) {
-	allNames := make([]string, len(sections))
-	for i, section := range sections {
-		allNames[i] = section.Name
-	}
-
-	pushSave := &pb.PushSave{
-		Identity:        toProtoIdentity(state.Identity),
-		Summary:         state.Summary,
-		Sections:        changed,
-		GameId:          gameID,
-		ParsedAt:        timestamppb.Now(),
-		AllSectionNames: allNames,
-		FileName:        filepath.Base(filePath),
-	}
-	opts := proto.MarshalOptions{Deterministic: true}
-	msg := &pb.Message{Payload: &pb.Message_PushSave{PushSave: pushSave}}
-	data, err := opts.Marshal(msg)
-	if err != nil {
-		d.log.ErrorContext(ctx, "failed to marshal PushSave message",
-			slog.String("game_id", gameID),
-			slog.String("error", err.Error()),
-		)
-		return
-	}
-	d.mu.RLock()
-	current := d.pluginGenerations[gameID]
-	d.mu.RUnlock()
-	if current != gen {
-		return
-	}
-	if sendErr := d.sendCompressed(data); sendErr != nil {
-		d.log.WarnContext(ctx, "failed to send message", slog.String("error", sendErr.Error()))
-		return
-	}
-	d.mu.Lock()
-	if d.pluginGenerations[gameID] == gen {
-		d.lastPushedSectionHashes[filePath] = &sectionHashCache{
-			gameID: gameID, saveName: state.Identity.SaveName, hashes: newHashes,
-		}
-	}
-	d.mu.Unlock()
-}
-
-// filterChangedSections hashes each section individually and returns only those
-// whose content differs from the last successful push for this file path under
-// the same save identity. If the cached entry belongs to a different saveName
-// (or there is no cached entry), the cache is treated as cold and every section
-// is reported as changed — see lastPushedSectionHashes for why.
-func (d *Daemon) filterChangedSections(
-	ctx context.Context, gameID, filePath, saveName string, sections []*pb.GameSection,
-) ([]*pb.GameSection, map[string][32]byte) {
-	opts := proto.MarshalOptions{Deterministic: true}
-	var prevHashes map[string][32]byte
-	d.mu.RLock()
-	cached := d.lastPushedSectionHashes[filePath]
-	d.mu.RUnlock()
-	if cached != nil && cached.gameID == gameID && cached.saveName == saveName {
-		prevHashes = cached.hashes
-	}
-	newHashes := make(map[string][32]byte, len(sections))
-	var changed []*pb.GameSection
-
-	for _, section := range sections {
-		sectionBytes, err := opts.Marshal(section)
-		if err != nil {
-			d.log.ErrorContext(ctx, "failed to marshal section for hashing",
-				slog.String("game_id", gameID),
-				slog.String("section", section.Name),
-				slog.String("error", err.Error()),
-			)
-			continue
-		}
-		h := sha256.Sum256(sectionBytes)
-		newHashes[section.Name] = h
-		if prev, ok := prevHashes[section.Name]; !ok || prev != h {
-			changed = append(changed, section)
-		}
-	}
-	return changed, newHashes
 }
 
 func (d *Daemon) handleCommand(ctx context.Context, data []byte) {
@@ -2136,7 +1978,8 @@ func (d *Daemon) handleCommand(ctx context.Context, data []byte) {
 		d.mu.RLock()
 		gameCfg, ok := d.cfg.Games[cmd.RescanGame.GameId]
 		d.mu.RUnlock()
-		if ok {
+		if ok && gameCfg.Enabled {
+			d.resetPending(cmd.RescanGame.GameId)
 			d.scanGame(ctx, cmd.RescanGame.GameId, gameCfg, false)
 		}
 	case *pb.Message_TestPath:
@@ -2301,11 +2144,28 @@ func defaultSaveRoots() []string {
 
 // storeGameCfg atomically replaces the config for gameID, returning the
 // previous config and whether it existed.
-func (d *Daemon) storeGameCfg(gameID string, c GameConfig) (GameConfig, bool) {
+func (d *Daemon) storeGameCfg(gameID string, cfg GameConfig) (GameConfig, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	old, existed := d.cfg.Games[gameID]
-	d.cfg.Games[gameID] = c
+	if len(cfg.ExcludeSaves) > 0 {
+		for path, scan := range d.scans {
+			if scan.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
+				d.forgetSave(path)
+			}
+		}
+		for path, ack := range d.lastPushedSectionHashes {
+			if ack.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
+				d.forgetSave(path)
+			}
+		}
+		for path, pending := range d.pending {
+			if pending.scan.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
+				d.forgetSave(path)
+			}
+		}
+	}
+	d.cfg.Games[gameID] = cfg
 	return old, existed
 }
 
@@ -2398,36 +2258,6 @@ func (d *Daemon) buildGameResult(resolvedPath string, excludeDirs []string) conf
 		return configGameResult{Success: true, ResolvedPath: resolvedPath}
 	}
 	return configGameResult{Error: fmt.Sprintf("path not found: %s", resolvedPath), ResolvedPath: resolvedPath}
-}
-
-func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveResult) {
-	if result.Error == pb.PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED {
-		gameID := result.GameId
-		d.mu.Lock()
-		gameCfg, existed := d.cfg.Games[gameID]
-		if existed {
-			delete(d.cfg.Games, gameID)
-		}
-		d.mu.Unlock()
-		if existed {
-			d.log.InfoContext(ctx, "game removed by server",
-				slog.String("game", d.gameName(ctx, gameID)),
-				slog.String("game_id", gameID),
-			)
-			d.unwatchGame(ctx, gameCfg.SavePath)
-		}
-		return
-	}
-	if result.Error == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {
-		d.log.WarnContext(ctx, "save removed by server",
-			slog.String("game_id", result.GameId),
-			slog.String("save_uuid", result.SaveUuid),
-		)
-		return
-	}
-	d.log.InfoContext(ctx, "push acknowledged",
-		slog.String("save_uuid", result.SaveUuid),
-	)
 }
 
 func (d *Daemon) handleConfigUpdate(
@@ -2571,6 +2401,15 @@ func (d *Daemon) unwatchGame(ctx context.Context, savePath string) {
 	dirs := resolveGlob(d.fs, savePath, nil)
 
 	d.mu.Lock()
+	// A removed directory can no longer be found by expanding the old
+	// glob. Retire its outstanding pushes and watcher registration too.
+	if hasGlobMeta(savePath) {
+		for dir := range d.watchedDirs {
+			if match, err := filepath.Match(savePath, dir); err == nil && match {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
 	var toRemove []string
 	for _, dir := range dirs {
 		if _, ok := d.watchedDirs[dir]; ok {
@@ -2595,9 +2434,7 @@ func (d *Daemon) unwatchGame(ctx context.Context, savePath string) {
 }
 
 // evictUnwatchedPathCaches removes per-file state for the supplied
-// directories, including a directory-unit's own aggregate snapshot cache
-// (dirUnitSnapshotHashes is keyed by the directory itself, not a child path
-// within it — see pathInDirectories). d.mu must be held by the caller.
+// directories. Caller holds d.mu.
 func (d *Daemon) evictUnwatchedPathCaches(dirs []string) {
 	for filePath := range d.lastPushedSectionHashes {
 		if pathInDirectories(filePath, dirs) {
@@ -2614,16 +2451,19 @@ func (d *Daemon) evictUnwatchedPathCaches(dirs []string) {
 			delete(d.parseFailures, filePath)
 		}
 	}
-	for dir := range d.dirUnitSnapshotHashes {
-		if pathInDirectories(dir, dirs) {
-			delete(d.dirUnitSnapshotHashes, dir)
+	for path := range d.scans {
+		if pathInDirectories(path, dirs) {
+			delete(d.scans, path)
+		}
+	}
+	for path := range d.pending {
+		if pathInDirectories(path, dirs) {
+			d.forgetPending(path)
 		}
 	}
 }
 
-// pathInDirectories reports whether filePath is one of dirs (a
-// directory-unit save is cached under its own directory path — see
-// dirUnitSnapshotHashes) or lies inside one of them.
+// A directory unit is keyed by its root; a file by its full path.
 func pathInDirectories(filePath string, dirs []string) bool {
 	for _, dir := range dirs {
 		if filePath == dir || strings.HasPrefix(filePath, dir+"/") || strings.HasPrefix(filePath, dir+"\\") {
