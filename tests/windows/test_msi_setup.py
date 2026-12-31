@@ -223,18 +223,26 @@ def visible_code(pid, code, previous="", *, click=False):
             [Windows.Automation.AutomationElement]::NameProperty, $name)
         $root.FindAll($descendants, $condition) | Where-Object { !$_.Current.IsOffscreen }
     }
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $stage = "window"
     while ($true) {
+        if ($elapsed.Elapsed.TotalSeconds -gt 50) { throw "Pairing UI stalled at $stage" }
         Start-Sleep -Milliseconds 250
         try {
             $windows = @($desktop.FindAll($children, $owner) | Where-Object {
                 $_.Current.ClassName -eq 'webview' -and $_.Current.Name -eq 'Savecraft' -and
                 !$_.Current.IsOffscreen
             })
+            $stage = "window"
             if ($windows.Count -ne 1) { continue }
             $root = $windows[0]
+            $stage = "current code"
             if (!(VisibleNamed $root $expected)) { continue }
+            $stage = "heading"
             if (!(VisibleNamed $root "Link this computer")) { continue }
+            $stage = "skip button"
             if (!(VisibleNamed $root "Skip for now")) { continue }
+            $stage = "old code retirement"
             if ($previous -and (VisibleNamed $root $previous)) { continue }
             if (!$click) { exit 0 }
             # Exercise the same accessible action players use.
@@ -244,6 +252,7 @@ def visible_code(pid, code, previous="", *, click=False):
             $links = @($root.FindAll($descendants, $button) | Where-Object {
                 !$_.Current.IsOffscreen -and $_.Current.Name -ieq 'Link Account'
             })
+            $stage = "link button"
             if ($links.Count -ne 1) { continue }
             $invoke = $links[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
         } catch [Windows.Automation.ElementNotAvailableException] { continue }
