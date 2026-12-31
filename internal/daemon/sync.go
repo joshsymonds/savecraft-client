@@ -35,6 +35,7 @@ type saveScan struct {
 	input        [32]byte
 	retries      int
 	parseRetries int
+	version      *snapshotVersion
 	stamps       map[string]fileStamp
 }
 
@@ -45,8 +46,6 @@ type pendingSave struct {
 	scan      *saveScan
 	candidate *sectionHashCache
 	id        string
-	millis    int64
-	ambiguous bool
 	due       time.Time // ACK deadline or next retry. Zero parks this input.
 	rejected  bool
 	queued    bool
@@ -138,6 +137,10 @@ func (d *Daemon) replacePending(scan *saveScan, pending *pendingSave) bool {
 			return false
 		}
 	}
+	// A failed read can leave the pending scan without an input digest.
+	// Carry the previous version until versionSnapshot checks the actual
+	// recovered bytes and resolved save identity.
+	scan.version = pending.scan.version
 	if same {
 		scan.retries = pending.scan.retries
 		scan.parseRetries = pending.scan.parseRetries
@@ -182,6 +185,7 @@ func (d *Daemon) failedScan(scan *saveScan) {
 	}
 	if pending := d.pending[scan.path]; pending != nil {
 		scan.parseRetries = pending.scan.parseRetries
+		scan.version = pending.scan.version
 		scan.retries = pending.scan.retries
 		d.forgetPending(scan.path)
 		delete(d.lastPushedSectionHashes, scan.path)
@@ -345,6 +349,47 @@ func (d *Daemon) delta(scan *saveScan, cache *sectionHashCache, sections []*pb.G
 	return changed, true
 }
 
+type saveKey struct {
+	gameID, saveName string
+}
+
+type snapshotVersion struct {
+	key       saveKey
+	input     [32]byte
+	at        time.Time
+	ambiguous bool
+}
+
+// Workers compare versions at millisecond precision. A fresh edit must
+// advance even if the clock stalls. An unchanged replay must keep its age
+// so it cannot overwrite an intervening edit from another source.
+// Caller holds d.mu. Retry deadlines use the actual clock independently.
+func (d *Daemon) versionSnapshot(scan *saveScan, name string, now time.Time) {
+	key := saveKey{scan.gameID, name}
+	if v := scan.version; v != nil && v.key == key && v.input == scan.input {
+		return
+	}
+	if prev, ok := d.lastSnapshot[key]; ok && now.UnixMilli() <= prev {
+		now = time.UnixMilli(prev + 1)
+	}
+	ms := now.UnixMilli()
+	d.lastSnapshot[key] = ms
+	scan.version = &snapshotVersion{key: key, input: scan.input, at: now}
+
+	// Legacy ACKs identify only game and millisecond. Mark both versions
+	// ambiguous even when one is parked between attempts.
+	if last, seen := d.lastMillis[scan.gameID]; !seen || ms > last {
+		d.lastMillis[scan.gameID] = ms
+		return
+	}
+	scan.version.ambiguous = true
+	for _, other := range d.pending {
+		if v := other.scan.version; v != nil && v.key.gameID == scan.gameID && v.at.UnixMilli() == ms {
+			v.ambiguous = true
+		}
+	}
+}
+
 func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHashCache, sections []*pb.GameSection) {
 	// The local plugin update API may rescan concurrently with the event
 	// loop. Serialize the final check and writes in observation order.
@@ -362,25 +407,12 @@ func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHa
 	}
 
 	now := d.now()
+	d.versionSnapshot(scan, cache.saveName, now)
 	pending := &pendingSave{
 		scan:      scan,
 		candidate: cache,
 		id:        rand.Text(),
-		millis:    now.UnixMilli(),
 		due:       now.Add(ackTimeout),
-	}
-	// Workers round-trip timestamps through Date. Never reuse a legacy
-	// correlation key, even after removal, retry, reconnect or clock rollback.
-	last, seen := d.lastMillis[scan.gameID]
-	if seen && pending.millis <= last {
-		pending.ambiguous = true
-		for _, other := range d.attempts {
-			if other.scan.gameID == scan.gameID && other.millis == pending.millis {
-				other.ambiguous = true
-			}
-		}
-	} else {
-		d.lastMillis[scan.gameID] = pending.millis
 	}
 	id := pending.id
 	d.pending[scan.path] = pending
@@ -391,7 +423,7 @@ func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHa
 		Identity:             cache.identity,
 		Summary:              cache.summary,
 		Sections:             changed,
-		ParsedAt:             timestamppb.New(now),
+		ParsedAt:             timestamppb.New(scan.version.at),
 		GameId:               scan.gameID,
 		FileName:             filepath.Base(scan.path),
 		AllSectionNames:      slices.Sorted(maps.Keys(cache.hashes)),
@@ -426,8 +458,8 @@ func (d *Daemon) matchResult(result *pb.PushSaveResult) *pendingSave {
 		return nil
 	}
 	for _, pending := range d.attempts {
-		if !pending.ambiguous && pending.scan.gameID == result.GameId &&
-			pending.millis == result.SnapshotTimestamp.AsTime().UnixMilli() {
+		if !pending.scan.version.ambiguous && pending.scan.gameID == result.GameId &&
+			pending.scan.version.at.UnixMilli() == result.SnapshotTimestamp.AsTime().UnixMilli() {
 			return pending
 		}
 	}

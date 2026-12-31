@@ -771,3 +771,57 @@ func TestLostDeletionOnlyDeltaReplaysSurvivingSections(t *testing.T) {
 		f.checkSettled(t, "A")
 	})
 }
+
+func TestSnapshotTimeOrdersEditsAndSurvivesRetry(t *testing.T) {
+	bothUnits(t, func(t *testing.T, f *syncFixture) {
+		t.Helper()
+		f.event(t)
+		first := f.persist(t, 0, true)
+		f.edit("B")
+		f.event(t)
+		edit := f.push(t, 1)
+		if edit.ParsedAt.AsTime().UnixMilli() <= first.ParsedAt.AsTime().UnixMilli() {
+			t.Error("same-millisecond edit would be refused as stale")
+		}
+		f.tick(t, ackTimeout)
+		f.tick(t, time.Second)
+		retry := f.push(t, 2)
+		f.now = f.now.Add(time.Hour)
+		f.d.announceOnline(t.Context())
+		replay := f.push(t, 3)
+		for _, p := range []*pb.PushSave{retry, replay} {
+			if !proto.Equal(p.ParsedAt, edit.ParsedAt) || p.GetPushId() == edit.GetPushId() || len(p.Sections) != 2 {
+				t.Error("a replay must keep its original time, include every section and refresh its attempt ID")
+			}
+		}
+		ackPush(t, f.d, f.ws, 1)
+		ackPush(t, f.d, f.ws, 2)
+		if len(f.d.pending) != 1 {
+			t.Fatal("retired ACK acknowledged replay")
+		}
+		f.persist(t, 3, true)
+		f.now = f.now.Add(-2 * time.Hour)
+		f.edit("C")
+		f.event(t)
+		if f.push(t, 4).ParsedAt.AsTime().UnixMilli() <= edit.ParsedAt.AsTime().UnixMilli() {
+			t.Fatal("clock rollback broke ordering")
+		}
+	})
+}
+
+func TestSnapshotTimeSurvivesBusyFile(t *testing.T) {
+	bothUnits(t, func(t *testing.T, f *syncFixture) {
+		t.Helper()
+		f.event(t)
+		first := f.push(t, 0)
+		f.tick(t, ackTimeout)
+		f.fs.readErrs = map[string]error{f.member: errors.New("busy")}
+		f.tick(t, time.Second)
+		delete(f.fs.readErrs, f.member)
+		f.tick(t, time.Minute)
+		replay := f.push(t, 1)
+		if !proto.Equal(replay.ParsedAt, first.ParsedAt) || replay.GetPushId() == first.GetPushId() {
+			t.Fatal("busy file made old bytes appear new")
+		}
+	})
+}

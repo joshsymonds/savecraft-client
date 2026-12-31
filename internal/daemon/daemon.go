@@ -312,6 +312,7 @@ type Daemon struct {
 	pending                 map[string]*pendingSave
 	attempts                map[string]*pendingSave
 	lastMillis              map[string]int64
+	lastSnapshot            map[saveKey]int64
 	pushMu                  sync.Mutex
 	now                     func() time.Time
 
@@ -438,6 +439,7 @@ func New(
 		pending:                 make(map[string]*pendingSave),
 		attempts:                make(map[string]*pendingSave),
 		lastMillis:              make(map[string]int64),
+		lastSnapshot:            make(map[saveKey]int64),
 		now:                     time.Now,
 	}
 }
