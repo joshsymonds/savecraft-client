@@ -1,16 +1,89 @@
 package svcmgr
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 )
+
+type migrationRegistry map[string]pluginmgr.PluginInfo
+
+func (r migrationRegistry) FetchManifest(context.Context) (map[string]pluginmgr.PluginInfo, error) {
+	return r, nil
+}
+
+func (migrationRegistry) Download(context.Context, string) ([]byte, error) {
+	return nil, errors.New("unexpected download during cache migration")
+}
+
+func (migrationRegistry) LoadPluginWithCommit(_ context.Context, _ string, _, _ []byte, commit func() error) error {
+	return commit()
+}
+
+func TestRemovalMigratedDirectoryCache(t *testing.T) {
+	key, priv, err := signing.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugins := filepath.Join(t.TempDir(), "plugins")
+	game := filepath.Join(plugins, "palworld")
+	if err := os.MkdirAll(game, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("synthetic wasm")
+	info := pluginmgr.PluginInfo{
+		Version: "1.4.0", SHA256: fmt.Sprintf("%x", sha256.Sum256(payload)), Unit: "directory",
+		Members: []string{"Level.sav", "Players/*.sav"}, ExcludeDirs: []string{"backup"},
+	}
+	for name, data := range map[string][]byte{
+		"parser.wasm": payload, "parser.wasm.sig": signing.Sign(priv, payload),
+		"version.txt": []byte(info.Version + "\n"), "sha256.txt": []byte(info.SHA256 + "\n"),
+	} {
+		if err := os.WriteFile(filepath.Join(game, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Activation migrates the flat files and persists the manifest's input contract.
+	reg := migrationRegistry{"palworld": info}
+	manager := pluginmgr.NewManager(reg, pluginmgr.NewCache(plugins), reg, key, slog.Default())
+	if err := manager.EnsurePlugin(t.Context(), "palworld"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(game, "parser.cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(data, []byte{'\n'})
+	var header pluginHeader
+	if err := json.Unmarshal(line, &header); err != nil {
+		t.Fatal(err)
+	}
+	if got := header.Contract; got.Unit != info.Unit || !slices.Equal(got.Members, info.Members) ||
+		!slices.Equal(got.ExcludeDirs, info.ExcludeDirs) {
+		t.Fatalf("missing directory contract in %s", line)
+	}
+	plan := new(removalPlan)
+	if err := plan.addPlugins(plugins, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(game); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected both cache formats removed, remaining entries %v, err %v", entries, err)
+	}
+}
 
 func TestRemovalFlatVersion(t *testing.T) {
 	key, priv, err := signing.GenerateKeypair()

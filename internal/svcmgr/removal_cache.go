@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -23,9 +24,40 @@ const (
 )
 
 type pluginHeader struct {
-	Version   string `json:"version"`
-	SHA256    string `json:"sha256"`
-	Signature []byte `json:"signature"`
+	Version   string         `json:"version"`
+	SHA256    string         `json:"sha256"`
+	Signature []byte         `json:"signature"`
+	Contract  pluginContract `json:"contract,omitzero"`
+}
+
+// Only recognize the input selection fields written by the plugin manager.
+// They are unsigned and never used to locate files during removal.
+type pluginContract struct {
+	Unit        string   `json:"unit,omitempty"`
+	Members     []string `json:"members,omitempty"`
+	ExcludeDirs []string `json:"exclude_dirs,omitempty"` //nolint:tagliatelle // Cache wire format.
+}
+
+func decodePluginHeader(line []byte) (pluginHeader, bool) {
+	// The writer omits absent fields. JSON null would otherwise silently
+	// decode to the same zero values as an omitted contract or file unit.
+	rejectNull := json.UnmarshalFromFunc(func(dec *jsontext.Decoder, _ any) error {
+		if dec.PeekKind() == 'n' {
+			return errors.New("unexpected null in plugin cache header")
+		}
+		return json.SkipFunc
+	})
+	var header pluginHeader
+	err := json.Unmarshal(line, &header, json.RejectUnknownMembers(true), json.WithUnmarshalers(rejectNull))
+	if err != nil || len(header.Signature) != ed25519.SignatureSize {
+		return pluginHeader{}, false
+	}
+	switch header.Contract.Unit {
+	case "", "file", "directory":
+		return header, true
+	default:
+		return pluginHeader{}, false
+	}
 }
 
 func (header pluginHeader) authentic(key ed25519.PublicKey, payload []byte) bool {
@@ -80,11 +112,9 @@ func verifyGeneration(src io.Reader, size, bodyLimit int64, key ed25519.PublicKe
 	if bodySize <= 0 || bodySize > bodyLimit {
 		return false, nil
 	}
-	var header pluginHeader
 	// A malformed cache is not evidence of ownership. Preserve it.
-	decoded := json.Unmarshal(line, &header, json.RejectUnknownMembers(true)) == nil
-	if !decoded ||
-		len(header.Signature) != ed25519.SignatureSize {
+	header, ok := decodePluginHeader(line)
+	if !ok {
 		return false, nil
 	}
 	payload := make([]byte, bodySize)

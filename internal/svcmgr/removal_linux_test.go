@@ -409,6 +409,9 @@ func TestRemovalCoexistingPluginFormats(t *testing.T) {
 		return string(header) + "\n" + string(payload)
 	}
 	valid := generation("1.0", digest, sig)
+	withContract := func(contract string) string {
+		return strings.Replace(valid, "{", `{"contract":`+contract+",", 1)
+	}
 	override := filepath.Join(t.TempDir(), "custom")
 	t.Setenv("SAVECRAFT_CACHE_DIR", override)
 	writeFixture(t, filepath.Join(override, "game", "parser.cache"), valid)
@@ -417,6 +420,15 @@ func TestRemovalCoexistingPluginFormats(t *testing.T) {
 		removeCache, removeFlat bool
 	}{
 		{"both", valid, digest, true, true},
+		{"default contract", withContract(`{}`), digest, true, true},
+		{"file contract", withContract(`{"unit":"file"}`), digest, true, true},
+		{"unknown unit", withContract(`{"unit":"future"}`), digest, false, true},
+		{"unknown contract key", withContract(`{"unit":"directory","save":1}`), digest, false, true},
+		{"duplicate contract key", withContract(`{"unit":"file","unit":"directory"}`), digest, false, true},
+		{"invalid members", withContract(`{"members":"*.sav"}`), digest, false, true},
+		{"invalid exclude dirs", withContract(`{"exclude_dirs":[1]}`), digest, false, true},
+		{"null contract", withContract(`null`), digest, false, true},
+		{"null member", withContract(`{"members":[null]}`), digest, false, true},
 		{"corrupt-flat", valid, "bad", true, false},
 		{"missing newline", "{}", digest, false, true},
 		{"broken header", "bad\n" + string(payload), digest, false, true},
@@ -490,6 +502,7 @@ func TestRemovalCacheBudgets(t *testing.T) {
 					Version:   "v",
 					SHA256:    fmt.Sprintf("%x", sha256.Sum256(payload)),
 					Signature: signing.Sign(priv, payload),
+					Contract:  pluginContract{Unit: "directory", Members: []string{"world.sav"}},
 				},
 			)
 			if err != nil {
