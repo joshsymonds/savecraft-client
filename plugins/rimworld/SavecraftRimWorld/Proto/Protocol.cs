@@ -165,35 +165,41 @@ namespace Savecraft.V1 {
             "KAkSEQoJbGlua19jb2RlGAMgASgJEjgKFGxpbmtfY29kZV9leHBpcmVzX2F0",
             "GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCJXCgtHYW1lU2Vj",
             "dGlvbhIMCgRuYW1lGAEgASgJEhMKC2Rlc2NyaXB0aW9uGAIgASgJEiUKBGRh",
-            "dGEYAyABKAsyFy5nb29nbGUucHJvdG9idWYuU3RydWN0IuQBCghQdXNoU2F2",
+            "dGEYAyABKAsyFy5nb29nbGUucHJvdG9idWYuU3RydWN0IsYCCghQdXNoU2F2",
             "ZRIsCghpZGVudGl0eRgBIAEoCzIaLnNhdmVjcmFmdC52MS5TYXZlSWRlbnRp",
             "dHkSDwoHc3VtbWFyeRgCIAEoCRIrCghzZWN0aW9ucxgDIAMoCzIZLnNhdmVj",
             "cmFmdC52MS5HYW1lU2VjdGlvbhItCglwYXJzZWRfYXQYBCABKAsyGi5nb29n",
             "bGUucHJvdG9idWYuVGltZXN0YW1wEg8KB2dhbWVfaWQYBSABKAkSGQoRYWxs",
-            "X3NlY3Rpb25fbmFtZXMYBiADKAkSEQoJZmlsZV9uYW1lGAcgASgJIpgBCg5Q",
-            "dXNoU2F2ZVJlc3VsdBIRCglzYXZlX3V1aWQYASABKAkSNgoSc25hcHNob3Rf",
-            "dGltZXN0YW1wGAIgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIq",
-            "CgVlcnJvchgDIAEoDjIbLnNhdmVjcmFmdC52MS5QdXNoU2F2ZUVycm9yEg8K",
-            "B2dhbWVfaWQYBCABKAkiEQoPUmVmcmVzaExpbmtDb2RlIloKFVJlZnJlc2hM",
-            "aW5rQ29kZVJlc3VsdBIRCglsaW5rX2NvZGUYASABKAkSLgoKZXhwaXJlc19h",
-            "dBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAiIQoMU291cmNl",
-            "TGlua2VkEhEKCXVzZXJfdXVpZBgBIAEoCSIOCgxVbmxpbmtTb3VyY2UiEgoQ",
-            "RGVyZWdpc3RlclNvdXJjZSJaCgxTYXZlSWRlbnRpdHkSDAoEbmFtZRgBIAEo",
-            "CRImCgVleHRyYRgCIAEoCzIXLmdvb2dsZS5wcm90b2J1Zi5TdHJ1Y3QSFAoM",
-            "ZGlzcGxheV9uYW1lGAMgASgJKsYBCg5QYXJzZUVycm9yVHlwZRIgChxQQVJT",
-            "RV9FUlJPUl9UWVBFX1VOU1BFQ0lGSUVEEAASKAokUEFSU0VfRVJST1JfVFlQ",
-            "RV9VTlNVUFBPUlRFRF9WRVJTSU9OEAESIQodUEFSU0VfRVJST1JfVFlQRV9D",
-            "T1JSVVBUX0ZJTEUQAhIgChxQQVJTRV9FUlJPUl9UWVBFX1BBUlNFX0VSUk9S",
-            "EAMSIwofUEFSU0VfRVJST1JfVFlQRV9SRVNPVVJDRV9MSU1JVBAEKs0BCg5H",
-            "YW1lU3RhdHVzRW51bRIgChxHQU1FX1NUQVRVU19FTlVNX1VOU1BFQ0lGSUVE",
-            "EAASHQoZR0FNRV9TVEFUVVNfRU5VTV9ERVRFQ1RFRBABEh0KGUdBTUVfU1RB",
-            "VFVTX0VOVU1fV0FUQ0hJTkcQAhIaChZHQU1FX1NUQVRVU19FTlVNX0VSUk9S",
-            "EAMSHgoaR0FNRV9TVEFUVVNfRU5VTV9OT1RfRk9VTkQQBBIfChtHQU1FX1NU",
-            "QVRVU19FTlVNX0FDVElWQVRJTkcQBSp0Cg1QdXNoU2F2ZUVycm9yEh8KG1BV",
-            "U0hfU0FWRV9FUlJPUl9VTlNQRUNJRklFRBAAEiAKHFBVU0hfU0FWRV9FUlJP",
-            "Ul9HQU1FX1JFTU9WRUQQARIgChxQVVNIX1NBVkVfRVJST1JfU0FWRV9SRU1P",
-            "VkVEEAJCOFo2Z2l0aHViLmNvbS9qb3Noc3ltb25kcy9zYXZlY3JhZnQtY2xp",
-            "ZW50L2ludGVybmFsL3Byb3RvYgZwcm90bzM="));
+            "X3NlY3Rpb25fbmFtZXMYBiADKAkSEQoJZmlsZV9uYW1lGAcgASgJEhQKB3B1",
+            "c2hfaWQYCCABKAlIAIgBARIjChZzZWN0aW9uX25hbWVzX2NvbXBsZXRlGAkg",
+            "ASgISAGIAQFCCgoIX3B1c2hfaWRCGQoXX3NlY3Rpb25fbmFtZXNfY29tcGxl",
+            "dGUiugEKDlB1c2hTYXZlUmVzdWx0EhEKCXNhdmVfdXVpZBgBIAEoCRI2ChJz",
+            "bmFwc2hvdF90aW1lc3RhbXAYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGlt",
+            "ZXN0YW1wEioKBWVycm9yGAMgASgOMhsuc2F2ZWNyYWZ0LnYxLlB1c2hTYXZl",
+            "RXJyb3ISDwoHZ2FtZV9pZBgEIAEoCRIUCgdwdXNoX2lkGAUgASgJSACIAQFC",
+            "CgoIX3B1c2hfaWQiEQoPUmVmcmVzaExpbmtDb2RlIloKFVJlZnJlc2hMaW5r",
+            "Q29kZVJlc3VsdBIRCglsaW5rX2NvZGUYASABKAkSLgoKZXhwaXJlc19hdBgC",
+            "IAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAiIQoMU291cmNlTGlu",
+            "a2VkEhEKCXVzZXJfdXVpZBgBIAEoCSIOCgxVbmxpbmtTb3VyY2UiEgoQRGVy",
+            "ZWdpc3RlclNvdXJjZSJaCgxTYXZlSWRlbnRpdHkSDAoEbmFtZRgBIAEoCRIm",
+            "CgVleHRyYRgCIAEoCzIXLmdvb2dsZS5wcm90b2J1Zi5TdHJ1Y3QSFAoMZGlz",
+            "cGxheV9uYW1lGAMgASgJKsYBCg5QYXJzZUVycm9yVHlwZRIgChxQQVJTRV9F",
+            "UlJPUl9UWVBFX1VOU1BFQ0lGSUVEEAASKAokUEFSU0VfRVJST1JfVFlQRV9V",
+            "TlNVUFBPUlRFRF9WRVJTSU9OEAESIQodUEFSU0VfRVJST1JfVFlQRV9DT1JS",
+            "VVBUX0ZJTEUQAhIgChxQQVJTRV9FUlJPUl9UWVBFX1BBUlNFX0VSUk9SEAMS",
+            "IwofUEFSU0VfRVJST1JfVFlQRV9SRVNPVVJDRV9MSU1JVBAEKs0BCg5HYW1l",
+            "U3RhdHVzRW51bRIgChxHQU1FX1NUQVRVU19FTlVNX1VOU1BFQ0lGSUVEEAAS",
+            "HQoZR0FNRV9TVEFUVVNfRU5VTV9ERVRFQ1RFRBABEh0KGUdBTUVfU1RBVFVT",
+            "X0VOVU1fV0FUQ0hJTkcQAhIaChZHQU1FX1NUQVRVU19FTlVNX0VSUk9SEAMS",
+            "HgoaR0FNRV9TVEFUVVNfRU5VTV9OT1RfRk9VTkQQBBIfChtHQU1FX1NUQVRV",
+            "U19FTlVNX0FDVElWQVRJTkcQBSr8AQoNUHVzaFNhdmVFcnJvchIfChtQVVNI",
+            "X1NBVkVfRVJST1JfVU5TUEVDSUZJRUQQABIgChxQVVNIX1NBVkVfRVJST1Jf",
+            "R0FNRV9SRU1PVkVEEAESIAocUFVTSF9TQVZFX0VSUk9SX1NBVkVfUkVNT1ZF",
+            "RBACEiEKHVBVU0hfU0FWRV9FUlJPUl9JTlZBTElEX0lOUFVUEAMSJQohUFVT",
+            "SF9TQVZFX0VSUk9SX1RPT19NQU5ZX1NFQ1RJT05TEAQSHQoZUFVTSF9TQVZF",
+            "X0VSUk9SX1RPT19MQVJHRRAFEh0KGVBVU0hfU0FWRV9FUlJPUl9SRVRSWUFC",
+            "TEUQBkI4WjZnaXRodWIuY29tL2pvc2hzeW1vbmRzL3NhdmVjcmFmdC1jbGll",
+            "bnQvaW50ZXJuYWwvcHJvdG9iBnByb3RvMw=="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::Google.Protobuf.WellKnownTypes.TimestampReflection.Descriptor, global::Google.Protobuf.WellKnownTypes.StructReflection.Descriptor, },
           new pbr::GeneratedClrTypeInfo(new[] {typeof(global::Savecraft.V1.ParseErrorType), typeof(global::Savecraft.V1.GameStatusEnum), typeof(global::Savecraft.V1.PushSaveError), }, null, new pbr::GeneratedClrTypeInfo[] {
@@ -239,8 +245,8 @@ namespace Savecraft.V1 {
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.Register), global::Savecraft.V1.Register.Parser, new[]{ "Hostname", "Os", "Arch", "Device" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.RegisterResult), global::Savecraft.V1.RegisterResult.Parser, new[]{ "SourceUuid", "SourceToken", "LinkCode", "LinkCodeExpiresAt" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.GameSection), global::Savecraft.V1.GameSection.Parser, new[]{ "Name", "Description", "Data" }, null, null, null, null),
-            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.PushSave), global::Savecraft.V1.PushSave.Parser, new[]{ "Identity", "Summary", "Sections", "ParsedAt", "GameId", "AllSectionNames", "FileName" }, null, null, null, null),
-            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.PushSaveResult), global::Savecraft.V1.PushSaveResult.Parser, new[]{ "SaveUuid", "SnapshotTimestamp", "Error", "GameId" }, null, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.PushSave), global::Savecraft.V1.PushSave.Parser, new[]{ "Identity", "Summary", "Sections", "ParsedAt", "GameId", "AllSectionNames", "FileName", "PushId", "SectionNamesComplete" }, new[]{ "PushId", "SectionNamesComplete" }, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.PushSaveResult), global::Savecraft.V1.PushSaveResult.Parser, new[]{ "SaveUuid", "SnapshotTimestamp", "Error", "GameId", "PushId" }, new[]{ "PushId" }, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.RefreshLinkCode), global::Savecraft.V1.RefreshLinkCode.Parser, null, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.RefreshLinkCodeResult), global::Savecraft.V1.RefreshLinkCodeResult.Parser, new[]{ "LinkCode", "ExpiresAt" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceLinked), global::Savecraft.V1.SourceLinked.Parser, new[]{ "UserUuid" }, null, null, null, null),
@@ -281,6 +287,13 @@ namespace Savecraft.V1 {
     [pbr::OriginalName("PUSH_SAVE_ERROR_UNSPECIFIED")] Unspecified = 0,
     [pbr::OriginalName("PUSH_SAVE_ERROR_GAME_REMOVED")] GameRemoved = 1,
     [pbr::OriginalName("PUSH_SAVE_ERROR_SAVE_REMOVED")] SaveRemoved = 2,
+    [pbr::OriginalName("PUSH_SAVE_ERROR_INVALID_INPUT")] InvalidInput = 3,
+    [pbr::OriginalName("PUSH_SAVE_ERROR_TOO_MANY_SECTIONS")] TooManySections = 4,
+    [pbr::OriginalName("PUSH_SAVE_ERROR_TOO_LARGE")] TooLarge = 5,
+    /// <summary>
+    /// Persistence was not confirmed. Retry the current snapshot with backoff.
+    /// </summary>
+    [pbr::OriginalName("PUSH_SAVE_ERROR_RETRYABLE")] Retryable = 6,
   }
 
   #endregion
@@ -14333,6 +14346,7 @@ namespace Savecraft.V1 {
   {
     private static readonly pb::MessageParser<PushSave> _parser = new pb::MessageParser<PushSave>(() => new PushSave());
     private pb::UnknownFieldSet _unknownFields;
+    private int _hasBits0;
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public static pb::MessageParser<PushSave> Parser { get { return _parser; } }
@@ -14360,6 +14374,7 @@ namespace Savecraft.V1 {
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public PushSave(PushSave other) : this() {
+      _hasBits0 = other._hasBits0;
       identity_ = other.identity_ != null ? other.identity_.Clone() : null;
       summary_ = other.summary_;
       sections_ = other.sections_.Clone();
@@ -14367,6 +14382,8 @@ namespace Savecraft.V1 {
       gameId_ = other.gameId_;
       allSectionNames_ = other.allSectionNames_.Clone();
       fileName_ = other.fileName_;
+      pushId_ = other.pushId_;
+      sectionNamesComplete_ = other.sectionNamesComplete_;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -14443,8 +14460,8 @@ namespace Savecraft.V1 {
     /// <summary>
     /// Complete list of section names the plugin currently produces.
     /// Sections stored in D1 whose names are not in this list are deleted
-    /// (the plugin stopped emitting them). When empty, no deletion occurs
-    /// — this preserves backwards compatibility with older daemons.
+    /// (the plugin stopped emitting them). An empty list preserves existing
+    /// sections unless section_names_complete explicitly declares it complete.
     /// </summary>
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
@@ -14469,6 +14486,67 @@ namespace Savecraft.V1 {
       }
     }
 
+    /// <summary>Field number for the "push_id" field.</summary>
+    public const int PushIdFieldNumber = 8;
+    private readonly static string PushIdDefaultValue = "";
+
+    private string pushId_;
+    /// <summary>
+    /// Opaque per-attempt identifier echoed on success and rejection. Absent on
+    /// legacy clients. A retry has a new ID even when the save has not changed.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string PushId {
+      get { return pushId_ ?? PushIdDefaultValue; }
+      set {
+        pushId_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "push_id" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasPushId {
+      get { return pushId_ != null; }
+    }
+    /// <summary>Clears the value of the "push_id" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearPushId() {
+      pushId_ = null;
+    }
+
+    /// <summary>Field number for the "section_names_complete" field.</summary>
+    public const int SectionNamesCompleteFieldNumber = 9;
+    private readonly static bool SectionNamesCompleteDefaultValue = false;
+
+    private bool sectionNamesComplete_;
+    /// <summary>
+    /// True when all_section_names is authoritative, including an empty set.
+    /// A nonempty list remains authoritative for compatibility with older sources.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool SectionNamesComplete {
+      get { if ((_hasBits0 & 1) != 0) { return sectionNamesComplete_; } else { return SectionNamesCompleteDefaultValue; } }
+      set {
+        _hasBits0 |= 1;
+        sectionNamesComplete_ = value;
+      }
+    }
+    /// <summary>Gets whether the "section_names_complete" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasSectionNamesComplete {
+      get { return (_hasBits0 & 1) != 0; }
+    }
+    /// <summary>Clears the value of the "section_names_complete" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearSectionNamesComplete() {
+      _hasBits0 &= ~1;
+    }
+
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override bool Equals(object other) {
@@ -14491,6 +14569,8 @@ namespace Savecraft.V1 {
       if (GameId != other.GameId) return false;
       if(!allSectionNames_.Equals(other.allSectionNames_)) return false;
       if (FileName != other.FileName) return false;
+      if (PushId != other.PushId) return false;
+      if (SectionNamesComplete != other.SectionNamesComplete) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -14505,6 +14585,8 @@ namespace Savecraft.V1 {
       if (GameId.Length != 0) hash ^= GameId.GetHashCode();
       hash ^= allSectionNames_.GetHashCode();
       if (FileName.Length != 0) hash ^= FileName.GetHashCode();
+      if (HasPushId) hash ^= PushId.GetHashCode();
+      if (HasSectionNamesComplete) hash ^= SectionNamesComplete.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -14545,6 +14627,14 @@ namespace Savecraft.V1 {
         output.WriteRawTag(58);
         output.WriteString(FileName);
       }
+      if (HasPushId) {
+        output.WriteRawTag(66);
+        output.WriteString(PushId);
+      }
+      if (HasSectionNamesComplete) {
+        output.WriteRawTag(72);
+        output.WriteBool(SectionNamesComplete);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -14577,6 +14667,14 @@ namespace Savecraft.V1 {
         output.WriteRawTag(58);
         output.WriteString(FileName);
       }
+      if (HasPushId) {
+        output.WriteRawTag(66);
+        output.WriteString(PushId);
+      }
+      if (HasSectionNamesComplete) {
+        output.WriteRawTag(72);
+        output.WriteBool(SectionNamesComplete);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -14603,6 +14701,12 @@ namespace Savecraft.V1 {
       size += allSectionNames_.CalculateSize(_repeated_allSectionNames_codec);
       if (FileName.Length != 0) {
         size += 1 + pb::CodedOutputStream.ComputeStringSize(FileName);
+      }
+      if (HasPushId) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(PushId);
+      }
+      if (HasSectionNamesComplete) {
+        size += 1 + 1;
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -14638,6 +14742,12 @@ namespace Savecraft.V1 {
       allSectionNames_.Add(other.allSectionNames_);
       if (other.FileName.Length != 0) {
         FileName = other.FileName;
+      }
+      if (other.HasPushId) {
+        PushId = other.PushId;
+      }
+      if (other.HasSectionNamesComplete) {
+        SectionNamesComplete = other.SectionNamesComplete;
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -14690,6 +14800,14 @@ namespace Savecraft.V1 {
           }
           case 58: {
             FileName = input.ReadString();
+            break;
+          }
+          case 66: {
+            PushId = input.ReadString();
+            break;
+          }
+          case 72: {
+            SectionNamesComplete = input.ReadBool();
             break;
           }
         }
@@ -14745,6 +14863,14 @@ namespace Savecraft.V1 {
             FileName = input.ReadString();
             break;
           }
+          case 66: {
+            PushId = input.ReadString();
+            break;
+          }
+          case 72: {
+            SectionNamesComplete = input.ReadBool();
+            break;
+          }
         }
       }
     }
@@ -14795,6 +14921,7 @@ namespace Savecraft.V1 {
       snapshotTimestamp_ = other.snapshotTimestamp_ != null ? other.snapshotTimestamp_.Clone() : null;
       error_ = other.error_;
       gameId_ = other.gameId_;
+      pushId_ = other.pushId_;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -14852,6 +14979,36 @@ namespace Savecraft.V1 {
       }
     }
 
+    /// <summary>Field number for the "push_id" field.</summary>
+    public const int PushIdFieldNumber = 5;
+    private readonly static string PushIdDefaultValue = "";
+
+    private string pushId_;
+    /// <summary>
+    /// Copied from the request. Legacy servers omit this field. Only a positive
+    /// response with a resolved save UUID confirms that storage accepted a push.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string PushId {
+      get { return pushId_ ?? PushIdDefaultValue; }
+      set {
+        pushId_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "push_id" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasPushId {
+      get { return pushId_ != null; }
+    }
+    /// <summary>Clears the value of the "push_id" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearPushId() {
+      pushId_ = null;
+    }
+
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override bool Equals(object other) {
@@ -14871,6 +15028,7 @@ namespace Savecraft.V1 {
       if (!object.Equals(SnapshotTimestamp, other.SnapshotTimestamp)) return false;
       if (Error != other.Error) return false;
       if (GameId != other.GameId) return false;
+      if (PushId != other.PushId) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -14882,6 +15040,7 @@ namespace Savecraft.V1 {
       if (snapshotTimestamp_ != null) hash ^= SnapshotTimestamp.GetHashCode();
       if (Error != global::Savecraft.V1.PushSaveError.Unspecified) hash ^= Error.GetHashCode();
       if (GameId.Length != 0) hash ^= GameId.GetHashCode();
+      if (HasPushId) hash ^= PushId.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -14916,6 +15075,10 @@ namespace Savecraft.V1 {
         output.WriteRawTag(34);
         output.WriteString(GameId);
       }
+      if (HasPushId) {
+        output.WriteRawTag(42);
+        output.WriteString(PushId);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -14942,6 +15105,10 @@ namespace Savecraft.V1 {
         output.WriteRawTag(34);
         output.WriteString(GameId);
       }
+      if (HasPushId) {
+        output.WriteRawTag(42);
+        output.WriteString(PushId);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -14963,6 +15130,9 @@ namespace Savecraft.V1 {
       }
       if (GameId.Length != 0) {
         size += 1 + pb::CodedOutputStream.ComputeStringSize(GameId);
+      }
+      if (HasPushId) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(PushId);
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -14990,6 +15160,9 @@ namespace Savecraft.V1 {
       }
       if (other.GameId.Length != 0) {
         GameId = other.GameId;
+      }
+      if (other.HasPushId) {
+        PushId = other.PushId;
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -15029,6 +15202,10 @@ namespace Savecraft.V1 {
             GameId = input.ReadString();
             break;
           }
+          case 42: {
+            PushId = input.ReadString();
+            break;
+          }
         }
       }
     #endif
@@ -15065,6 +15242,10 @@ namespace Savecraft.V1 {
           }
           case 34: {
             GameId = input.ReadString();
+            break;
+          }
+          case 42: {
+            PushId = input.ReadString();
             break;
           }
         }
