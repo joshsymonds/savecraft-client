@@ -8,6 +8,7 @@ import sys
 import test_msi_setup as setup
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from http.client import HTTPConnection
 from io import StringIO
@@ -67,6 +68,17 @@ class FixtureTests(unittest.TestCase):
             response.getheader.return_value = "different"
             with self.assertRaisesRegex(AssertionError, "wrong daemon profile"):
                 setup.api("link")
+
+    def test_installed_app_uses_tray_icon(self):
+        root = Path(__file__).resolve().parents[2]
+        package = ET.parse(root / "install/windows/savecraft.wxs")
+        key = package.find(".//{*}Property[@Id='ARPPRODUCTICON']").get("Value")
+        icon = package.find(f".//{{*}}Icon[@Id='{key}']")
+        self.assertEqual(icon.get("SourceFile"), "cmd/savecraft-tray/assets/icon.ico")
+        data = (root / icon.get("SourceFile")).read_bytes()
+        self.assertEqual(data[:4], b"\x00\x00\x01\x00")
+        sizes = {data[6 + 16 * i] or 256 for i in range(int.from_bytes(data[4:6], "little"))}
+        self.assertTrue({16, 20, 24, 32, 48, 256} <= sizes)
 
     def test_upgrade_scope(self):
         setup.check_process_scope()

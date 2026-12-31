@@ -19,6 +19,9 @@
          Setup below owns relaunch and checks the installed version. -->
     <Property Id="MSIDISABLERMRESTART" Value="1" />
 
+    <Icon Id="Savecraft.ico" SourceFile="cmd/savecraft-tray/assets/icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Savecraft.ico" />
+
     <MediaTemplate EmbedCab="yes" />
 
     <Feature Id="Main" Title="Savecraft" Level="1">

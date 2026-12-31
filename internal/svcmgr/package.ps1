@@ -80,6 +80,9 @@ function Get-Layout($db, $legacy, $reference) {
     }
     foreach ($table in (Read-Rows $db 'SELECT `Name` FROM `_Tables`')) {
         if ($table -eq 'MsiFileHash' -or ($legacy -and $table -eq 'Wix4CloseApplication')) { continue }
+        # Only the new source has an Add/Remove Programs icon. Project it
+        # out of the reference when comparing to a pre-marker product.
+        if ($legacy -and $reference -and $table -eq 'Icon') { continue }
         $rows += 'Table:' + $table
     }
     $normal = Get-Digest $rows
