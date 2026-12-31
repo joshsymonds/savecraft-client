@@ -57,7 +57,9 @@ if [[ $1 == version ]]; then
         SAVECRAFT_MSI_LAYOUT=$(bash install/windows/layout.sh)
         export SAVECRAFT_MSI_LAYOUT
     fi
-    just build-daemon windows amd64 "$3" "$4" "$5" "$6" "$7" "$8"
+    if [[ ${9:-} != tray ]]; then
+        just build-daemon windows amd64 "$3" "$4" "$5" "$6" "$7" "$8"
+    fi
     just build-tray windows amd64 "$6" "$7" "$8" "$3"
 else
     setup=install/windows/setup/setup_windows_amd64.syso

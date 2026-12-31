@@ -18,6 +18,10 @@ on:
       - 'Justfile'
       - '.github/workflows/test-windows.yml'
   workflow_call:
+    inputs:
+      release-gate:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 concurrency:
@@ -31,7 +35,36 @@ env:
   GOEXPERIMENT: jsonv2
 
 jobs:
+  # Mixed main pushes also invoke this suite from Deploy Daemon. Keep its
+  # required release gate, and only run standalone for test-only pushes.
+  route:
+    if: github.event_name == 'push' && !inputs.release-gate
+    runs-on: ubuntu-latest
+    outputs:
+      standalone: ${{ steps.route.outputs.standalone }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: route
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          inputs=$(yq -r '.on.push.paths[]' .github/workflows/deploy-daemon.yml)
+          mapfile -t paths <<< "$inputs"
+          # Keep coverage when the push diff is unavailable or may exceed
+          # GitHub's 300-file path-filter window.
+          if ! git rev-parse --verify --quiet "$BEFORE^{commit}" ||
+             [[ $(git diff --name-only "$BEFORE" HEAD | wc -l) -gt 300 ]] ||
+             git diff --quiet "$BEFORE" HEAD -- "${paths[@]}"; then
+            echo "standalone=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-msi:
+    needs: route
+    if: &run-suite >-
+      !cancelled() && (needs.route.result == 'skipped' || needs.route.outputs.standalone == 'true')
     name: Build loopback MSI fixtures
     runs-on: windows-latest
     steps:
@@ -119,9 +152,14 @@ jobs:
           Copy-Item $old.FullName dist/first/newer.exe
 
           foreach ($version in "1.1.0", "1.1.5", "1.2.0") {
-            just build-windows $version $version $origin $origin savecraft 39182 $origin
+            if ($version -eq "1.1.5") {
+              bash install/windows/resources.sh version $version $version $origin $origin savecraft 39182 $origin tray
+            } else {
+              just build-windows $version $version $origin $origin savecraft 39182 $origin
+            }
             if ($LASTEXITCODE) { throw "component build failed" }
-            foreach ($component in "daemon", "tray") {
+            $components = if ($version -eq "1.1.5") { "tray" } else { "daemon", "tray" }
+            foreach ($component in $components) {
               $path = "dist/savecraft-$component-windows-amd64.exe"
               if ((Get-Item $path).VersionInfo.FileVersion -ne "$version.0") { throw "wrong file version" }
               Sign-Fixture $path
@@ -182,6 +220,7 @@ jobs:
 
   test-msi:
     needs: build-msi
+    if: ${{ !cancelled() && needs.build-msi.result == 'success' }}
     name: MSI ${{ matrix.journey }}
     strategy:
       fail-fast: false
@@ -234,6 +273,8 @@ jobs:
         run: python tests/windows/test_msi_setup.py --disposable --${{ matrix.journey }}
 
   test-go-windows:
+    needs: route
+    if: *run-suite
     name: Go Tests (Windows)
     runs-on: windows-latest
     steps:

@@ -214,6 +214,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/test-windows.yml
+    with:
+      release-gate: true
 
   build-windows:
     name: Build signed Windows setup

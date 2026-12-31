@@ -52,8 +52,6 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           if ($LASTEXITCODE) { throw "WiX installation failed" }
-          wix extension add WixToolset.Util.wixext/5.0.2
-          if ($LASTEXITCODE) { throw "WiX extension failed" }
           go test -tags savecraft_fixture -count=1 -v -skip '^TestInstalledLifecycle$' ./tests/desktop
       - name: Exercise installer startup and migration
         if: runner.os == 'Linux'
