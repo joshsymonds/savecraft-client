@@ -36,13 +36,24 @@ func retireLegacyTray(target string) error {
 }
 
 func inspectLegacyTray(target string, retire bool) error {
-	marker, err := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
-	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-		return nil
-	}
+	// Object comparison requires no rights on the global mutex.
+	marker, err := windows.OpenMutex(0, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
 	if err == nil {
 		defer windows.CloseHandle(marker)
+	}
+	return checkLegacyMarker(target, retire, marker, err)
+}
+
+func checkLegacyMarker(target string, retire bool, marker windows.Handle, err error) error {
+	switch {
+	case errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
+		return nil
+	case err == nil:
 		err = scanLegacyTray(target, marker, retire)
+	case errors.Is(err, windows.ERROR_ACCESS_DENIED):
+		// Another login's marker alone proves nothing about this user.
+		// A plausible local holder still blocks, but can never be closed.
+		err = scanLegacyTray(target, 0, false)
 	}
 	if err != nil {
 		return fmt.Errorf(

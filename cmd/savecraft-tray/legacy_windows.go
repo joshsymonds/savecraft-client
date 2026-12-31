@@ -27,6 +27,12 @@ func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
 	if err != nil {
 		return fmt.Errorf("identify current user: %w", err)
 	}
+	// A renamed supervisor still has the systray window. Include named
+	// trays even during initialization or in a different session.
+	trays, err := legacyWindows()
+	if err != nil {
+		return err
+	}
 	probe := legacyProbe{target, marker, user.User.Sid, retire}
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
@@ -34,7 +40,8 @@ func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
 		if entry.ProcessID == 0 || entry.ProcessID == windows.GetCurrentProcessId() {
 			continue
 		}
-		if checkErr := probe.inspect(entry.ProcessID, windows.UTF16ToString(entry.ExeFile[:])); checkErr != nil {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if checkErr := probe.inspect(entry.ProcessID, name, trays[entry.ProcessID] != 0); checkErr != nil {
 			return fmt.Errorf("inspect legacy tray (PID %d): %w", entry.ProcessID, checkErr)
 		}
 	}
@@ -44,21 +51,30 @@ func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
 	return nil
 }
 
-func (p legacyProbe) inspect(pid uint32, name string) error {
+func (p legacyProbe) inspect(pid uint32, name string, hasWindow bool) error {
+	named := legacyTrayName(p.target, name)
+	if !named && !hasWindow {
+		return nil
+	}
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		// System processes commonly deny access. An exited PID is gone.
+		// An exited PID is gone. Don't infer a local holder from an
+		// inaccessible process and an inaccessible global marker.
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) ||
-			(errors.Is(err, windows.ERROR_ACCESS_DENIED) && !legacyTrayName(p.target, name)) {
+			(errors.Is(err, windows.ERROR_ACCESS_DENIED) && (!named || p.marker == 0)) {
 			return nil
 		}
 		return fmt.Errorf("open process: %w", err)
 	}
 	defer windows.CloseHandle(process)
+	own, err := p.owns(process)
+	if err != nil || !own {
+		return err
+	}
 	var path [32768]uint16
 	size := uint32(len(path))
 	if err = windows.QueryFullProcessImageName(process, 0, &path[0], &size); err != nil {
-		if legacyTrayName(p.target, name) {
+		if named {
 			return fmt.Errorf("query process image: %w", err)
 		}
 		return nil
@@ -70,10 +86,10 @@ func (p legacyProbe) inspect(pid uint32, name string) error {
 func (p legacyProbe) checkImage(pid uint32, process windows.Handle, image string) error {
 	var holder windows.Handle
 	held, err := legacyTrayConflict(p.target, image, func() (bool, error) {
-		own, checkErr := p.owns(process)
-		if checkErr != nil || !own {
-			return false, checkErr
+		if p.marker == 0 {
+			return false, fmt.Errorf("cannot verify legacy tray mutex: %w", windows.ERROR_ACCESS_DENIED)
 		}
+		var checkErr error
 		holder, checkErr = windows.OpenProcess(
 			windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_DUP_HANDLE|windows.SYNCHRONIZE,
 			false,
@@ -126,22 +142,21 @@ func (p legacyProbe) owns(process windows.Handle) (bool, error) {
 	return owner.User.Sid.Equals(p.user), nil
 }
 
-type legacyWindow struct {
-	pid  uint32
-	hwnd windows.HWND
+func legacyWindows() (map[uint32]windows.HWND, error) {
+	trays := make(map[uint32]windows.HWND)
+	if err := windows.EnumWindows(windows.NewCallback(findLegacyWindow), unsafe.Pointer(&trays)); err != nil {
+		return nil, fmt.Errorf("enumerate tray windows: %w", err)
+	}
+	return trays, nil
 }
 
-func findLegacyWindow(hwnd windows.HWND, match *legacyWindow) uintptr {
-	var pid uint32
-	if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err == nil && pid == match.pid {
-		var class [64]uint16
-		if _, err := windows.GetClassName(
-			hwnd,
-			&class[0],
-			int32(len(class)),
-		); err == nil &&
-			windows.UTF16ToString(class[:]) == "SystrayClass" {
-			match.hwnd = hwnd
+func findLegacyWindow(hwnd windows.HWND, trays *map[uint32]windows.HWND) uintptr {
+	var class [64]uint16
+	if _, err := windows.GetClassName(hwnd, &class[0], int32(len(class))); err == nil &&
+		windows.UTF16ToString(class[:]) == "SystrayClass" {
+		var pid uint32
+		if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err == nil {
+			(*trays)[pid] = hwnd
 		}
 	}
 	return 1
@@ -150,13 +165,14 @@ func findLegacyWindow(hwnd windows.HWND, match *legacyWindow) uintptr {
 // Use fyne.io/systray's normal Quit message. Never fall back to killing
 // by name or PID, even for a hung or cross-session predecessor.
 func closeLegacyTray(pid uint32, holder windows.Handle) error {
-	match := legacyWindow{pid: pid}
-	if err := windows.EnumWindows(windows.NewCallback(findLegacyWindow), unsafe.Pointer(&match)); err != nil {
-		return fmt.Errorf("enumerate tray windows: %w", err)
+	trays, err := legacyWindows()
+	if err != nil {
+		return err
 	}
+	hwnd := trays[pid]
 	post := windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
 	var owner uint32
-	if _, err := windows.GetWindowThreadProcessId(match.hwnd, &owner); err != nil || owner != pid {
+	if _, err := windows.GetWindowThreadProcessId(hwnd, &owner); err != nil || owner != pid {
 		return errors.New("cannot locate earlier tray window")
 	}
 	state, err := windows.WaitForSingleObject(holder, 0)
@@ -164,7 +180,7 @@ func closeLegacyTray(pid uint32, holder windows.Handle) error {
 		return errors.New("tray changed before shutdown")
 	}
 	const wmClose = 0x0010
-	if ok, _, postErr := post.Call(uintptr(match.hwnd), wmClose, 0, 0); ok == 0 {
+	if ok, _, postErr := post.Call(uintptr(hwnd), wmClose, 0, 0); ok == 0 {
 		return fmt.Errorf("request tray exit: %w", postErr)
 	}
 	state, err = windows.WaitForSingleObject(holder, 5000)

@@ -59,23 +59,36 @@ func TestLaunchFailureUsesFreshLog(t *testing.T) {
 }
 
 func TestTrayPollMatchesInstalledSession(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "savecraft-tray.exe")
+	staged := exe + ".next.exe"
 	status := bootStatus{Generation: "fixture", Version: "1.0"}
 	event, err := windows.CreateEvent(nil, 0, 0, pollEvent(exe, "9182", status))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(event)
-	trayReporter("9183")(status)
-	trayReporter("9182")(bootStatus{Version: "1.0", Generation: "stale"})
-	if result, _ := windows.WaitForSingleObject(event, 0); result == windows.WAIT_OBJECT_0 {
-		t.Fatal("unrelated boot poll confirmed setup")
-	}
-	trayReporter("9182")(status)
-	if result, _ := windows.WaitForSingleObject(event, 0); result != windows.WAIT_OBJECT_0 {
-		t.Fatal("missed installed tray poll")
+	for _, tc := range []struct {
+		name, image, port string
+		replacement       bool
+		boot              bootStatus
+		want              bool
+	}{
+		{"installed", exe, "9182", false, status, true},
+		{"published", staged, "9182", true, status, true},
+		{"direct staged launch", staged, "9182", false, status, false},
+		{"outside", filepath.Join(dir, "other", "savecraft-tray.exe"), "9182", false, status, false},
+		{"outside update", filepath.Join(dir, "other", "savecraft-tray.exe.next.exe"), "9182", true, status, false},
+		{"port", exe, "9183", false, status, false},
+		{"version", exe, "9182", false, bootStatus{Version: "2.0", Generation: "fixture"}, false},
+		{"generation", exe, "9182", false, bootStatus{Version: "1.0", Generation: "stale"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trayReporterFor(tc.image, tc.port, tc.replacement)(tc.boot)
+			result, err := windows.WaitForSingleObject(event, 0)
+			if err != nil || (result == windows.WAIT_OBJECT_0) != tc.want {
+				t.Fatalf("poll wait = %d, %v, want signal %t", result, err, tc.want)
+			}
+		})
 	}
 }

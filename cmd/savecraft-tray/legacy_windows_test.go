@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"testing"
 	"time"
-	"unsafe"
 
 	"fyne.io/systray"
 	"golang.org/x/sys/windows"
@@ -24,25 +23,7 @@ func TestLegacyTrayHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if name := os.Getenv("SAVECRAFT_TEST_TRAY_MUTEX"); name != "" {
-		marker, openErr := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(name))
-		if openErr != nil {
-			t.Fatal(openErr)
-		}
-		defer windows.CloseHandle(marker)
-		if err := scanLegacyTray(exe, marker, false); !errors.Is(err, errLegacyActive) {
-			t.Fatalf("missed earlier tray holding the same mutex: %v", err)
-		}
-		if err := scanLegacyTray(exe, marker, true); !errors.Is(err, errLegacyActive) {
-			t.Fatalf("outside holder should block retirement: %v", err)
-		}
-		other, createErr := windows.CreateMutex(nil, false, nil)
-		if createErr != nil {
-			t.Fatal(createErr)
-		}
-		defer windows.CloseHandle(other)
-		if err := scanLegacyTray(exe, other, false); err != nil {
-			t.Fatal("same image holding a different mutex blocked startup")
-		}
+		testLegacyTrayProbe(t, exe, name)
 		return
 	}
 	name := `Local\Savecraft_Test_` + rand.Text()
@@ -54,8 +35,8 @@ func TestLegacyTrayHolder(t *testing.T) {
 	if err := scanLegacyTray(exe, holder, false); err != nil {
 		t.Fatal("probe counted its own handle")
 	}
-	// The new installation has a different image path and basename.
-	installed := filepath.Join(t.TempDir(), "savecraft-tray.exe")
+	// The named holder must be found even before it has a window.
+	installed := filepath.Join(t.TempDir(), filepath.Base(exe))
 	data, err := os.ReadFile(exe)
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +48,74 @@ func TestLegacyTrayHolder(t *testing.T) {
 	cmd.Env = append(os.Environ(), "SAVECRAFT_TEST_TRAY_MUTEX="+name)
 	if output, runErr := cmd.CombinedOutput(); runErr != nil {
 		t.Fatalf("holder check failed (%v) %s", runErr, output)
+	}
+}
+
+func testLegacyTrayProbe(t *testing.T, exe, name string) {
+	t.Helper()
+	marker, openErr := windows.OpenMutex(0, false, windows.StringToUTF16Ptr(name))
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer windows.CloseHandle(marker)
+	if err := scanLegacyTray(exe, marker, false); !errors.Is(err, errLegacyActive) {
+		t.Fatalf("missed earlier tray holding the same mutex: %v", err)
+	}
+	if err := scanLegacyTray(exe, marker, true); !errors.Is(err, errLegacyActive) {
+		t.Fatalf("outside holder should block retirement: %v", err)
+	}
+	other, createErr := windows.CreateMutex(nil, false, nil)
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	defer windows.CloseHandle(other)
+	if err := scanLegacyTray(exe, other, false); err != nil {
+		t.Fatal("same image holding a different mutex blocked startup")
+	}
+	err := checkLegacyMarker(exe, true, 0, windows.ERROR_ACCESS_DENIED)
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("expected unverified local holder to block retirement: %v", err)
+	}
+}
+
+func TestLegacyMarkerAccess(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, retire := range []bool{false, true} {
+		if err := checkLegacyMarker(exe, retire, 0, windows.ERROR_ACCESS_DENIED); err != nil {
+			t.Fatalf("inaccessible marker alone blocked operation (retire=%t): %v", retire, err)
+		}
+	}
+	err = checkLegacyMarker(exe, true, 0, windows.ERROR_INVALID_HANDLE)
+	if !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+		t.Fatalf("unexpected marker error lost: %v", err)
+	}
+}
+
+func TestLegacyTrayCandidates(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This process is a matching Go image. With no verifiable marker,
+	// reaching its image check will block the operation.
+	probe := legacyProbe{target: "savecraft-tray.exe", user: user.User.Sid}
+	for _, tc := range []struct {
+		name   string
+		window bool
+		want   error
+	}{
+		{"other.exe", false, nil},
+		{"other.exe", true, windows.ERROR_ACCESS_DENIED},
+		{"SAVECRAFT-TRAY.EXE", false, windows.ERROR_ACCESS_DENIED},
+		{"savecraft-tray.exe.next.exe", false, windows.ERROR_ACCESS_DENIED},
+	} {
+		err := probe.inspect(windows.GetCurrentProcessId(), tc.name, tc.window)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%q window=%t: %v", tc.name, tc.window, err)
+		}
 	}
 }
 
@@ -119,16 +168,36 @@ func TestRetireLegacyTrayWindow(t *testing.T) {
 	}()
 	// A headless Windows runner can lack Explorer. The hidden window
 	// still receives WM_CLOSE even when the icon cannot be registered.
-	match := legacyWindow{pid: uint32(cmd.Process.Pid)}
-	for match.hwnd == 0 {
-		if err := windows.EnumWindows(windows.NewCallback(findLegacyWindow), unsafe.Pointer(&match)); err != nil {
+	pid := uint32(cmd.Process.Pid)
+	for {
+		trays, err := legacyWindows()
+		if err != nil {
 			t.Fatal(err)
+		}
+		if trays[pid] != 0 {
+			break
 		}
 		select {
 		case <-ctx.Done():
 			t.Fatal("waiting for child tray window")
 		case <-time.After(25 * time.Millisecond):
 		}
+	}
+	// A renamed supervisor is discoverable through its window. It must
+	// block both operations without receiving the shutdown request.
+	installed := filepath.Join(t.TempDir(), "savecraft-tray.exe")
+	for _, retire := range []bool{false, true} {
+		if err := scanLegacyTray(installed, marker, retire); !errors.Is(err, errLegacyActive) {
+			t.Fatalf("missed renamed holder (retire=%t): %v", retire, err)
+		}
+	}
+	foreign, err := windows.CreateWellKnownSid(windows.WinNullSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := legacyProbe{target: exe, user: foreign, marker: marker, retire: true}
+	if err := probe.inspect(pid, filepath.Base(exe), true); err != nil {
+		t.Fatalf("foreign user blocked retirement: %v", err)
 	}
 	if err := scanLegacyTray(exe, marker, false); !errors.Is(err, errLegacyActive) {
 		t.Fatalf("expected read-only conflict: %v", err)

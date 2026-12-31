@@ -36,8 +36,7 @@ func TestLegacyTrayScope(t *testing.T) {
 	}{
 		{"surviving predecessor", target, true, true, false},
 		{"case variation", strings.ToUpper(target), true, true, false},
-		{"other profile path", filepath.Join(root, "Bob", "Savecraft", "savecraft-tray.exe"), true, false, true},
-		{"staging", filepath.Join(root, "Alice", "Savecraft-staging", "savecraft-tray.exe"), true, false, true},
+		{"unreadable holder", filepath.Join(root, "missing", "savecraft-tray.exe"), true, false, true},
 		{"unrelated holder", unrelated, true, false, false},
 		{"outside namesake without mutex", filepath.Join(root, "other", "savecraft-tray.exe"), false, false, false},
 		{"unknown image", "", true, false, true},
@@ -116,5 +115,33 @@ func TestLegacyTrayInspectionFailure(t *testing.T) {
 		if held || !errors.Is(probeErr, os.ErrPermission) {
 			t.Fatalf("inspection failure lost: %t, %v", held, probeErr)
 		}
+	}
+}
+
+func TestLegacyBuildScope(t *testing.T) {
+	self, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Fatal("missing build info")
+	}
+	for _, tc := range []struct {
+		name, path, flags                  string
+		wantProbe, wantConflict, wantError bool
+	}{
+		{"production", self.Path, "-X main.defaultStatusPort=9182", true, true, false},
+		{"staging", self.Path, "-X main.defaultStatusPort=9183", false, false, false},
+		{"different command", "other", "-X main.defaultStatusPort=9182", false, false, false},
+		{"ambiguous", self.Path, "-X main.defaultStatusPort=9999", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &debug.BuildInfo{Path: tc.path, Settings: []debug.BuildSetting{{Key: "-ldflags", Value: tc.flags}}}
+			probed := false
+			held, err := legacyBuildConflict(info, func() (bool, error) {
+				probed = true
+				return true, nil
+			})
+			if probed != tc.wantProbe || held != tc.wantConflict || (err != nil) != tc.wantError {
+				t.Fatalf("probed=%t held=%t err=%v", probed, held, err)
+			}
+		})
 	}
 }

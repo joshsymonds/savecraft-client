@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -68,6 +69,29 @@ func TestExpiredOrIncompleteCodeIsHidden(t *testing.T) {
 	} {
 		if validLink(tc.code, tc.url, tc.expiry, now) != tc.valid {
 			t.Error(tc)
+		}
+	}
+}
+
+func TestPublishedTrayPath(t *testing.T) {
+	dir := filepath.Join("profile.next.exe", "Savecraft")
+	installed := filepath.Join(dir, "savecraft-tray.exe")
+	staged := installed + ".next.exe"
+	for _, tc := range []struct {
+		launch      string
+		replacement bool
+		want        string
+	}{
+		{installed, false, installed},
+		{installed, true, installed},
+		{staged, true, installed},
+		{installed + ".NEXT.EXE", true, installed},
+		{staged, false, staged},
+		{staged + ".next.exe", true, staged + ".next.exe"},
+		{"other.exe.next.exe", true, "other.exe.next.exe"},
+	} {
+		if got := publishedTrayPath(tc.launch, tc.replacement); got != tc.want {
+			t.Errorf("publishedTrayPath(%q, %t) = %q, want %q", tc.launch, tc.replacement, got, tc.want)
 		}
 	}
 }

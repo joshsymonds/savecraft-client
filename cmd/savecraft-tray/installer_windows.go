@@ -25,11 +25,16 @@ func pollEvent(exe, port string, b bootStatus) *uint16 {
 	return trayObject(fmt.Sprintf("Ready_%x", sha256.Sum256([]byte(key))))
 }
 
-func trayReporter(port string) func(bootStatus) {
+func trayReporter(port string, replacement bool) func(bootStatus) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil
 	}
+	return trayReporterFor(exe, port, replacement)
+}
+
+func trayReporterFor(exe, port string, replacement bool) func(bootStatus) {
+	exe = publishedTrayPath(exe, replacement)
 	return func(b bootStatus) {
 		event, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, pollEvent(exe, port, b))
 		if err == nil {
@@ -227,8 +232,13 @@ func startupHealthy(log *os.File, exe, version string) bool {
 	var samples startupSamples
 	for ctx.Err() == nil {
 		b, err := readBoot(ctx, client)
-		if samples.observe(b, version, err == nil && b.ready() && trayReady(exe, port, b) && checkLegacyTray() == nil) {
-			return true
+		ready := err == nil && b.ready() && b.Version == version && trayReady(exe, port, b)
+		if samples.observe(b, version, ready) {
+			// Check for a late predecessor once, after the installed tray has settled.
+			if checkLegacyTray() == nil {
+				return true
+			}
+			samples = startupSamples{}
 		}
 		time.Sleep(time.Second)
 	}

@@ -15,10 +15,6 @@ func legacyTrayConflict(target, image string, holdsMutex func() (bool, error)) (
 	if image == "" {
 		return false, errors.New("unknown process image")
 	}
-	self, ok := debug.ReadBuildInfo()
-	if !ok || self.Path == "" {
-		return false, errors.New("cannot identify current tray")
-	}
 	if strings.EqualFold(target, image) {
 		image = target
 	}
@@ -35,6 +31,14 @@ func legacyTrayConflict(target, image string, holdsMutex func() (bool, error)) (
 		}
 		return false, fmt.Errorf("identify legacy mutex holder: %w", err)
 	}
+	return legacyBuildConflict(other, holdsMutex)
+}
+
+func legacyBuildConflict(other *debug.BuildInfo, holdsMutex func() (bool, error)) (bool, error) {
+	self, ok := debug.ReadBuildInfo()
+	if !ok || self.Path == "" {
+		return false, errors.New("cannot identify current tray")
+	}
 	if other.Path != self.Path {
 		return false, nil
 	}
@@ -50,8 +54,8 @@ func legacyTrayConflict(target, image string, holdsMutex func() (bool, error)) (
 }
 
 func legacyTrayName(target, name string) bool {
-	return strings.EqualFold(name, filepath.Base(target)) || strings.EqualFold(name, "savecraft-tray.exe") ||
-		strings.EqualFold(name, "savecraft-tray.exe.next.exe")
+	return strings.EqualFold(name, filepath.Base(target)) || strings.EqualFold(name, installedTrayName) ||
+		strings.EqualFold(name, stagedTrayName)
 }
 
 func legacyTrayApp(info *debug.BuildInfo) string {

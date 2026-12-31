@@ -81,7 +81,9 @@ func main() {
 
 	systray.Run(func() {
 		app.onReady(func() bool {
-			return publishTrayReady(replacement, handoff.Ready, func() { app.reportBoot = trayReporter(port) })
+			return publishTrayReady(replacement, handoff.Ready, func() {
+				app.reportBoot = trayReporter(port, replacement)
+			})
 		})
 	}, app.onExit)
 }
