@@ -2,6 +2,7 @@ package wsconn
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -170,14 +171,21 @@ func TestMessages_FromServer(t *testing.T) {
 	}
 }
 
+func TestSend_BeforeConnect(t *testing.T) {
+	client := New("ws://example.invalid", "")
+	if err := client.Send(nil); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("Send before Start = %v, want ErrDisconnected", err)
+	}
+}
+
 func TestSend_DropsWhenClosed(t *testing.T) {
 	srv := echoServer(t)
 
 	client := connectClient(t, wsURL(srv.URL))
 	client.Close()
 
-	if err := client.Send([]byte("hello")); err != nil {
-		t.Errorf("Send after Close should return nil, got: %v", err)
+	if err := client.Send([]byte("hello")); !errors.Is(err, ErrDisconnected) {
+		t.Errorf("Send after Close should return ErrDisconnected, got: %v", err)
 	}
 }
 

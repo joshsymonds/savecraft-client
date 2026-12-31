@@ -3,6 +3,7 @@ package wsconn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -207,15 +208,17 @@ func nextDelay(current, base, maximum time.Duration) time.Duration {
 	return min(current*backoffMultiplier, maximum)
 }
 
-// Send writes a message to the WebSocket. Returns nil if disconnected (message dropped).
+// ErrDisconnected indicates that the message was dropped before a write.
+var ErrDisconnected = errors.New("websocket disconnected")
+
+// Send reports transport errors. A successful write does not imply persistence.
 func (c *Client) Send(msg []byte) error {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
 
 	if conn == nil {
-		c.log.Debug("ws send dropped, not connected")
-		return nil
+		return ErrDisconnected
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), c.writeTimeout)
