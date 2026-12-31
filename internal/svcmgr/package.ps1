@@ -193,13 +193,16 @@ if ($related.Count -eq 0) {
 if ($related.Count -ne 1) { throw 'multiple registrations' }
 $product = Get-Code $related[0]
 $instances = @($installer.ProductsEx($product, '', 7))
-if ($instances.Count -ne 1 -or $instances[0].Context -ne 2 -or
-    $instances[0].UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
-    $installer.ProductInfo($product, 'AssignmentType') -ne '0' -or
-    $installer.ProductInfo($product, 'ProductName') -cne 'Savecraft' -or
-    $installer.ProductInfo($product, 'Transforms') -or @($installer.Patches($product)).Count) {
-    throw 'unrecognized registration'
-}
+if ($instances.Count -ne 1) { throw 'unexpected registration count' }
+$instance = $instances[0]
+$context = $instance.GetType().InvokeMember('Context', 'GetProperty', $null, $instance, $null)
+$sid = $instance.GetType().InvokeMember('UserSid', 'GetProperty', $null, $instance, $null)
+if ($context -ne 2) { throw 'unexpected installation context' }
+if ($sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { throw 'unexpected account' }
+if ($installer.ProductInfo($product, 'AssignmentType') -ne '0') { throw 'unexpected assignment' }
+if ($installer.ProductInfo($product, 'ProductName') -cne 'Savecraft') { throw 'unexpected product name' }
+if ($installer.ProductInfo($product, 'Transforms')) { throw 'transformed product' }
+if (@($installer.Patches($product)).Count) { throw 'patched product' }
 $version = $installer.ProductInfo($product, 'VersionString')
 $package = Get-Code ($installer.ProductInfo($product, 'PackageCode'))
 $db = $installer.OpenDatabase($installer.ProductInfo($product, 'LocalPackage'), 0)
