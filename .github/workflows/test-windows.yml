@@ -190,6 +190,15 @@ jobs:
             }
           }
 
+          & ./tests/windows/build-recache.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recache-msi
+          path: dist/recache/
+          if-no-files-found: error
+          retention-days: 1
+
       - uses: actions/upload-artifact@v4
         with:
           name: marked-msi
@@ -271,6 +280,30 @@ jobs:
       - name: Exercise automatic upgrade controls
         if: matrix.journey == 'interactive' || matrix.journey == 'interrupted' || matrix.journey == 'foreign' || matrix.journey == 'marked-foreign'
         run: python tests/windows/test_msi_setup.py --disposable --${{ matrix.journey }}
+
+  test-recache:
+    needs: build-msi
+    name: MSI recache ${{ matrix.mode }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [commit, rollback-on, rollback-off]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: upgrade-msis
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: recache-msi
+          path: dist/recache
+      - name: Check recache evidence controls
+        if: matrix.mode == 'commit'
+        run: python -m unittest discover -s tests/windows -p test_msi_recache_controls.py
+      - name: Interrupt registration and retry signed setup
+        run: python tests/windows/test_msi_recache.py --disposable ${{ matrix.mode }}
 
   test-go-windows:
     needs: route
