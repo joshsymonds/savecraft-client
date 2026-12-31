@@ -448,21 +448,7 @@ func buildPlayerSummarySection(save *SaveGame, sections map[string]any) map[stri
 
 	// Key relationship summary: spouse + heart counts.
 	spouse := p.Spouse
-	maxedFriends := 0
-	totalFriends := 0
-	for _, item := range p.FriendshipData {
-		if ignoredNPCs[item.Key] {
-			continue
-		}
-		totalFriends++
-		threshold := 2500
-		if datableNPCs[item.Key] {
-			threshold = 2000
-		}
-		if item.Friendship.Points >= threshold {
-			maxedFriends++
-		}
-	}
+	maxedFriends, totalFriends := greatFriendsProgress(p.FriendshipData)
 
 	// Farm summary.
 	farmData := sections["farm"].(map[string]any)["data"].(map[string]any)
@@ -556,11 +542,34 @@ var ignoredNPCs = map[string]bool{
 	"Fizz": true, "Pet": true, "Raccoon": true, "Truffle Crab": true,
 }
 
-// datableNPCs is the set of NPCs that can be romanced (max 10 hearts, or 14 if married).
+// datableNPCs is the set of NPCs that can be romanced.
 var datableNPCs = map[string]bool{
 	"Abigail": true, "Alex": true, "Elliott": true, "Emily": true,
 	"Haley": true, "Harvey": true, "Leah": true, "Maru": true,
 	"Penny": true, "Sam": true, "Sebastian": true, "Shane": true,
+}
+
+const pointsPerHeart = 250
+
+func friendshipCap(name string) int {
+	if datableNPCs[name] {
+		return 8
+	}
+	return 10
+}
+
+// Great Friends uses the friendship cap even when a relationship has unlocked extra hearts.
+func greatFriendsProgress(items []FriendshipItem) (maxed, total int) {
+	for _, item := range items {
+		if ignoredNPCs[item.Key] {
+			continue
+		}
+		total++
+		if item.Friendship.Points >= friendshipCap(item.Key)*pointsPerHeart {
+			maxed++
+		}
+	}
+	return maxed, total
 }
 
 func buildSocialSection(save *SaveGame) map[string]any {
@@ -572,13 +581,7 @@ func buildSocialSection(save *SaveGame) map[string]any {
 			continue
 		}
 		f := item.Friendship
-		heartLevel := f.Points / 250
-
-		maxHearts := 8
-		if datableNPCs[item.Key] {
-			maxHearts = 10
-		}
-
+		maxHearts := friendshipCap(item.Key)
 		status := f.Status
 		if status == "" {
 			status = "Friendly"
@@ -587,15 +590,11 @@ func buildSocialSection(save *SaveGame) map[string]any {
 		switch status {
 		case "Married":
 			maxHearts = 14
-		case "Dating", "Engaged":
-			maxHearts = 10
-		case "Roommate":
+		case "Dating", "Engaged", "Roommate":
 			maxHearts = 10
 		}
 
-		if heartLevel > maxHearts {
-			heartLevel = maxHearts
-		}
+		heartLevel := min(f.Points/pointsPerHeart, maxHearts)
 
 		rel := map[string]any{
 			"name":             item.Key,
@@ -1176,22 +1175,7 @@ func buildPerfectionSection(save *SaveGame) map[string]any {
 	// Fishing
 	fishingCount := len(p.FishCaught)
 
-	// Great Friends: datable NPCs maxed at 2000 pts, others at 2500
-	friendsMaxed := 0
-	friendsTotal := 0
-	for _, item := range p.FriendshipData {
-		if ignoredNPCs[item.Key] {
-			continue
-		}
-		friendsTotal++
-		threshold := 2500
-		if datableNPCs[item.Key] {
-			threshold = 2000
-		}
-		if item.Friendship.Points >= threshold {
-			friendsMaxed++
-		}
-	}
+	friendsMaxed, friendsTotal := greatFriendsProgress(p.FriendshipData)
 
 	// Skills: farmer level = floor(sum_of_levels / 2), max 25
 	skillSum := 0

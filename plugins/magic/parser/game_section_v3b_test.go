@@ -604,7 +604,7 @@ func TestGameSectionV3b_OnlyAffectsGameSections(t *testing.T) {
 	}
 
 	// deck section uses the full Deck struct — cardName, arenaId preserved
-	deckSection := sections["deck:TestDeck"].(map[string]any)
+	deckSection := sections["deck:id:d1"].(map[string]any)
 	deckData, ok := deckSection["data"].(Deck)
 	if !ok {
 		t.Fatalf("deck section data should be a Deck struct, got %T", deckSection["data"])

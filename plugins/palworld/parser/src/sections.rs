@@ -1430,42 +1430,68 @@ fn build_guilds(world: &World, warnings: &mut Vec<String>) -> Vec<Guild> {
         .collect()
 }
 
-/// The host's own `CharacterSaveParameterMap` group id: the character
-/// carrying `IsPlayer` (this is always a single-player world's host), or --
-/// if no such character resolved -- the first `Players/*.sav`'s own
-/// character via its `IndividualId` join.
-fn resolve_host_group_id(world: &World, players: &[Save]) -> Option<FGuid> {
-    if let Some(host) = world
-        .characters
-        .values()
-        .find(|c| pal_bool(&c.object, "IsPlayer") == Some(true))
-    {
-        return Some(guid_bytes_to_fguid(&host.group_id));
+/// The local host's PlayerUId is 00000000-0000-0000-0000-000000000001.
+/// Its IndividualId points to the character, even when names are duplicated.
+fn resolve_host_instance_id(
+    world: &World,
+    players: &[Save],
+    host_name: Option<&str>,
+) -> Option<FGuid> {
+    let local_uid = FGuid::new(0, 0, 0, 1);
+    let mut hosts = players.iter().filter(|p| player_uid(p) == Some(local_uid));
+    if let Some(host) = hosts.next() {
+        if hosts.next().is_some() {
+            return None;
+        }
+        return player_individual_instance_id(host);
     }
-    players
-        .iter()
-        .find_map(|player| {
-            player_individual_instance_id(player)
-                .and_then(|instance_id| world.find_character(instance_id))
-        })
-        .map(|host| guid_bytes_to_fguid(&host.group_id))
+
+    // Without the local host save, require a unique LevelMeta name match.
+    // Without either signal, only a lone player can identify the host.
+    let name = host_name.filter(|s| !s.is_empty());
+    if name.is_none() && players.len() > 1 {
+        return None;
+    }
+    let mut candidates = world.characters.iter().filter(|(_, c)| {
+        pal_bool(&c.object, "IsPlayer") == Some(true)
+            && name.is_none_or(|n| pal_str(&c.object, "NickName").as_deref() == Some(n))
+    });
+    let (&instance_id, _) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    if name.is_none()
+        && let [player] = players
+        && player_individual_instance_id(player) != Some(instance_id)
+    {
+        return None;
+    }
+    Some(instance_id)
 }
 
-/// The overview's `guildName`: the Guild-type group the host player
-/// actually belongs to, not an arbitrary `guilds.first()` pick (a world can
-/// have more than one Guild-type entry). Falls back to `guilds.first()`
-/// (with this comment marking why) when no host resolves at all, so the
-/// overview still names *a* guild rather than going empty.
-fn resolve_guild_name(world: &World, players: &[Save], guilds: &[Guild]) -> Option<String> {
-    if let Some(host_group_id) = resolve_host_group_id(world, players) {
-        let host_guild = world.groups.iter().find(|(group_id, group_type, _)| {
-            *group_id == host_group_id && group_type == "EPalGroupType::Guild"
-        });
-        if let Some((_, _, g)) = host_guild {
-            return Some(g.group_name.clone());
-        }
+fn resolve_guild_name(world: &World, players: &[Save], host_name: Option<&str>) -> Option<String> {
+    let instance_id = resolve_host_instance_id(world, players, host_name)?;
+    let host = world.find_character(instance_id)?;
+    if pal_bool(&host.object, "IsPlayer") != Some(true) {
+        return None;
     }
-    guilds.first().map(|g| g.name.clone())
+
+    // Pals share their owner's UID. Check the player's own instance in the
+    // guild roster as well as the character's group id.
+    let group_id = guid_bytes_to_fguid(&host.group_id);
+    let mut guilds = world
+        .groups
+        .iter()
+        .filter(|(id, kind, _)| *id == group_id && kind == "EPalGroupType::Guild");
+    let (_, _, guild) = guilds.next()?;
+    if guilds.next().is_some() || guild.group_id != host.group_id {
+        return None;
+    }
+    guild
+        .member_handle_ids
+        .iter()
+        .any(|(_, instance)| guid_bytes_to_fguid(instance) == instance_id)
+        .then(|| guild.group_name.clone())
 }
 
 fn build_inventory_item(slot: &ItemSlot, world: &World) -> InventoryItem {
@@ -1746,7 +1772,7 @@ fn assemble_sections(
         .map(|p| build_player_inventory(p, world, &mut warnings))
         .collect();
 
-    overview.guild_name = resolve_guild_name(world, players, &guild);
+    overview.guild_name = resolve_guild_name(world, players, overview.host_player_name.as_deref());
     overview.base_count = bases.len();
 
     BuildResult {
@@ -2814,6 +2840,107 @@ mod tests {
         );
     }
 
+    fn guild_player(world: &mut World, uid: u32, tag: u8, name: &str, guild: &str) -> Save {
+        let uid_bytes = synthetic_guid_bytes(0, uid);
+        let instance = synthetic_guid_bytes(1, tag.into());
+        let group_id = synthetic_guid_bytes(2, tag.into());
+        let instance_id = guid_bytes_to_fguid(&instance);
+        let mut save_data = Properties::default();
+        save_data.insert("PlayerUId", guid_prop(guid_bytes_to_fguid(&uid_bytes)));
+        save_data.insert("IndividualId", individual_id_prop(instance_id));
+
+        let mut character = character_entry(vec![
+            pal_prop("NickName", rawdata::PalValue::Str(name.to_string())),
+            pal_prop("IsPlayer", rawdata::PalValue::Bool(true)),
+        ]);
+        character.group_id = group_id;
+        world.characters.insert(instance_id, character);
+        world.groups.push((
+            guid_bytes_to_fguid(&group_id),
+            "EPalGroupType::Guild".to_string(),
+            rawdata::GroupSaveData {
+                group_id,
+                group_name: guild.to_string(),
+                member_handle_ids: vec![(uid_bytes, instance)],
+                trailing: Vec::new(),
+            },
+        ));
+        player_save(save_data)
+    }
+
+    fn overview_guild(world: &World, players: &[Save], host: Option<&str>) -> Option<String> {
+        let overview = Overview {
+            host_player_name: host.map(str::to_owned),
+            ..Overview::default()
+        };
+        assemble_sections(overview, world, players, Vec::new())
+            .overview
+            .guild_name
+    }
+
+    #[test]
+    fn host_guild_follows_player_identity_in_either_order() {
+        for reverse in [false, true] {
+            // The local host UID disambiguates identical nicknames. In worlds
+            // without that UID, LevelMeta identifies the host by name.
+            for (uid, guest_name) in [(1, "Host"), (7, "Guest")] {
+                let mut world = empty_world();
+                let mut players = Vec::new();
+                let mut entries = [(uid, 10, "Host", "North"), (8, 20, guest_name, "South")];
+                if reverse {
+                    entries.reverse();
+                }
+                for (uid, tag, name, guild) in entries {
+                    players.push(guild_player(&mut world, uid, tag, name, guild));
+                }
+                assert_eq!(
+                    overview_guild(&world, &players, Some("Host")).as_deref(),
+                    Some("North")
+                );
+                players.reverse();
+                assert_eq!(
+                    overview_guild(&world, &players, Some("Host")).as_deref(),
+                    Some("North")
+                );
+                assert_eq!(
+                    overview_guild(&world, &players, None).as_deref(),
+                    (uid == 1).then_some("North")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_missing_host_does_not_pick_a_guild() {
+        let mut world = empty_world();
+        let players = [
+            guild_player(&mut world, 7, 10, "Same", "North"),
+            guild_player(&mut world, 8, 20, "Same", "South"),
+        ];
+        assert_eq!(overview_guild(&world, &players, Some("Same")), None);
+        assert_eq!(overview_guild(&world, &players, Some("Missing")), None);
+        assert_eq!(overview_guild(&world, &players, None), None);
+        world.characters.clear();
+        assert_eq!(overview_guild(&world, &[], None), None);
+    }
+
+    #[test]
+    fn unresolved_host_membership_does_not_fall_back_to_guest() {
+        let mut world = empty_world();
+        let players = [
+            guild_player(&mut world, 8, 20, "Guest", "South"),
+            guild_player(&mut world, 1, 10, "Host", "North"),
+        ];
+        world.groups[1].2.member_handle_ids.clear();
+        assert_eq!(overview_guild(&world, &players, Some("Host")), None);
+        world.groups.pop();
+        assert_eq!(overview_guild(&world, &players, Some("Host")), None);
+        world
+            .characters
+            .remove(&player_individual_instance_id(&players[1]).unwrap());
+        assert_eq!(overview_guild(&world, &players, None), None);
+    }
+
     #[test]
     fn resolve_guild_name_picks_the_hosts_guild_not_the_first_one() {
         let host_instance_bytes = synthetic_guid_bytes(30, 0);
@@ -2867,7 +2994,7 @@ mod tests {
             "sanity: guilds[0] is the non-host guild, proving a plain .first() pick would choose wrong"
         );
 
-        let name = resolve_guild_name(&world, &[], &guilds);
+        let name = resolve_guild_name(&world, &[], None);
         assert_eq!(name, Some("Host Guild".to_string()));
     }
 

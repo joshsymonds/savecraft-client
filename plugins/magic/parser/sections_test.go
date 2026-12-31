@@ -183,6 +183,96 @@ func TestBuildStartHookDecksBothSummaryKeysNewWins(t *testing.T) {
 	}
 }
 
+func TestStartHookDeckIdentity(t *testing.T) {
+	const (
+		std         = `"Std-01":{"MainDeck":[{"cardId":82159,"quantity":4}]}`
+		hist        = `"Hist-02":{"MainDeck":[{"cardId":82160,"quantity":2}]}`
+		stdSummary  = `{"DeckId":"Std-01","Name":"Burn","Attributes":[{"name":"Format","value":"Standard"}]}`
+		histSummary = `{"DeckId":"Hist-02","Name":"Burn","Attributes":[{"name":"Format","value":"Historic"}]}`
+	)
+	hook := func(decks, summaries string) string {
+		return fmt.Sprintf(`[UnityCrossThreadLogger]<== StartHook {"Decks":{%s},"DeckSummaries":[%s]}`+"\n", decks, summaries)
+	}
+	both := hook(std+","+hist, stdSummary+","+histSummary)
+	reversed := hook(hist+","+std, histSummary+","+stdSummary)
+	renamed := strings.Replace(reversed, "Burn", "Burn Again", 1)
+	for _, tc := range []struct {
+		name, log, historicName string
+		wantStandard            bool
+	}{
+		{"same name", both, "Burn", true},
+		{"reversed", reversed, "Burn", true},
+		{"renamed", both + renamed, "Burn Again", true},
+		{"removed standard", both + hook(hist, histSummary), "Burn", false},
+		{"removed all", both + hook("", ""), "", false},
+		{"partial update", both + `[UnityCrossThreadLogger]<== StartHook {"InventoryInfo":{"Gold":1}}`, "Burn", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := BuildGameState(DecodeLogString(tc.log))
+			sections := buildOutputSections(gs)
+			summary := sections["player_summary"].(map[string]any)["data"].(map[string]any)
+			index := summary["decks"].([]map[string]any)
+			var want []Deck
+			if tc.historicName != "" {
+				want = append(want, Deck{ID: "Hist-02", Name: tc.historicName, Format: "Historic", Cards: []DeckCard{{ArenaID: 82160, Count: 2}}})
+			}
+			if tc.wantStandard {
+				want = append(want, Deck{ID: "Std-01", Name: "Burn", Format: "Standard", Cards: []DeckCard{{ArenaID: 82159, Count: 4}}})
+			}
+			if len(index) != len(want) || len(sections) != len(want)+1 || buildExtra(gs)["deckCount"] != len(want) {
+				t.Fatalf("want %d decks plus summary, got %d sections and index %v", len(want), len(sections), index)
+			}
+			// A historical match linked to Std-01 must never resolve to
+			// Historic Burn, even if that is the only Burn left.
+			const matchDeckID = "Std-01"
+			matchDeck, found := sections["deck:id:"+matchDeckID]
+			if found != tc.wantStandard || (found && matchDeck.(map[string]any)["data"].(Deck).ID != matchDeckID) {
+				t.Errorf("match deck %q resolved to %v", matchDeckID, matchDeck)
+			}
+			for i, deck := range want {
+				key := "deck:id:" + deck.ID
+				entry := index[i]
+				if entry["section"] != key || entry["name"] != deck.Name || entry["format"] != deck.Format {
+					t.Fatalf("index[%d] = %v, want %s (%s) at %s", i, entry, deck.Name, deck.Format, key)
+				}
+				got := sections[key].(map[string]any)["data"].(Deck)
+				if got.ID != deck.ID || got.Name != deck.Name || got.Format != deck.Format || len(got.Cards) != 1 ||
+					got.Cards[0].ArenaID != deck.Cards[0].ArenaID || got.Cards[0].Count != deck.Cards[0].Count {
+					t.Errorf("%s = %+v, want %+v", key, got, deck)
+				}
+			}
+		})
+	}
+}
+
+func TestDeckWithoutIDUsesLegacyName(t *testing.T) {
+	gs := &GameState{ActiveDecks: &ActiveDecksSection{Decks: []Deck{
+		{Name: "Burn"}, {ID: "A", Name: "Burn"},
+	}}}
+	sections := buildOutputSections(gs)
+	index := sections["player_summary"].(map[string]any)["data"].(map[string]any)["decks"].([]map[string]any)
+	if len(index) != 2 || index[0]["section"] != "deck:Burn" || index[1]["section"] != "deck:id:A" {
+		t.Fatalf("unexpected deck pointers %v", index)
+	}
+	if deck := sections["deck:Burn"].(map[string]any)["data"].(Deck); deck.ID != "" || deck.Name != "Burn" {
+		t.Errorf("legacy section = %+v", deck)
+	}
+}
+
+func TestLegacyNameCannotOverwriteDeckID(t *testing.T) {
+	legacy, stable := Deck{Name: "id:A"}, Deck{ID: "A", Name: "Burn"}
+	for _, decks := range [][]Deck{{legacy, stable}, {stable, legacy}} {
+		sections := map[string]any{}
+		index := buildDeckSections(&ActiveDecksSection{Decks: decks}, sections)
+		if len(index) != 1 || index[0]["section"] != "deck:id:A" || index[0]["name"] != "Burn" {
+			t.Fatalf("unexpected index %v", index)
+		}
+		if got := sections["deck:id:A"].(map[string]any)["data"].(Deck); got.ID != stable.ID {
+			t.Errorf("stable deck overwritten by %+v", got)
+		}
+	}
+}
+
 func TestPreconDecksFiltered(t *testing.T) {
 	hookJSON := `{
 		"Decks": {
@@ -1673,8 +1763,8 @@ func TestBuildOutputSectionsPlayerSummary(t *testing.T) {
 		t.Errorf("expected deck format 'Standard', got %v", decks[0]["format"])
 	}
 	// Deck summary should reference the section name
-	if decks[0]["section"] != "deck:[S] Landfall" {
-		t.Errorf("expected section 'deck:[S] Landfall', got %v", decks[0]["section"])
+	if decks[0]["section"] != "deck:id:d1" {
+		t.Errorf("expected section 'deck:id:d1', got %v", decks[0]["section"])
 	}
 	matches := data["matches"].([]map[string]any)
 	if len(matches) != 1 {
@@ -1699,11 +1789,11 @@ func TestBuildOutputSectionsPlayerSummary(t *testing.T) {
 	}
 
 	// Per-deck sections
-	if _, ok := sections["deck:[S] Landfall"]; !ok {
-		t.Error("expected deck:[S] Landfall section")
+	if _, ok := sections["deck:id:d1"]; !ok {
+		t.Error("expected deck:id:d1 section")
 	}
-	if _, ok := sections["deck:[HB] Slivers"]; !ok {
-		t.Error("expected deck:[HB] Slivers section")
+	if _, ok := sections["deck:id:d2"]; !ok {
+		t.Error("expected deck:id:d2 section")
 	}
 
 	// Per-match sections with full metadata including opponent cards
@@ -1865,8 +1955,8 @@ func TestBuildOutputSectionsSkipsEmptyDeckName(t *testing.T) {
 	if _, ok := sections["deck:"]; ok {
 		t.Error("did not expect a section literally named 'deck:' (empty deck name)")
 	}
-	if _, ok := sections["deck:Valid Deck"]; !ok {
-		t.Error("expected section 'deck:Valid Deck' to be present")
+	if _, ok := sections["deck:id:d-valid"]; !ok {
+		t.Error("expected section 'deck:id:d-valid' to be present")
 	}
 
 	psMap := sections["player_summary"].(map[string]any)
@@ -1878,8 +1968,8 @@ func TestBuildOutputSectionsSkipsEmptyDeckName(t *testing.T) {
 	if decks[0]["name"] != "Valid Deck" {
 		t.Errorf("expected remaining deck name 'Valid Deck', got %v", decks[0]["name"])
 	}
-	if decks[0]["section"] != "deck:Valid Deck" {
-		t.Errorf("expected remaining deck section 'deck:Valid Deck', got %v", decks[0]["section"])
+	if decks[0]["section"] != "deck:id:d-valid" {
+		t.Errorf("expected remaining deck section 'deck:id:d-valid', got %v", decks[0]["section"])
 	}
 }
 
