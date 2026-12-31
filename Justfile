@@ -20,7 +20,10 @@ test-go:
         if ls "$dir"/*_test.go &>/dev/null; then echo "$pkg"; fi
     done)
     if [[ -z "$internal_pkgs" ]]; then echo "No internal test packages found"; exit 1; fi
-    internal_output=$(echo "$internal_pkgs" | xargs go test -cover)
+    internal_output=$(echo "$internal_pkgs" | xargs go test -cover) || {
+        echo "$internal_output" >&2
+        exit 1
+    }
     echo "$internal_output"
     fail=0
     while IFS= read -r line; do

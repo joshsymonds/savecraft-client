@@ -11,19 +11,26 @@ $source = $env:SAVECRAFT_PACKAGE
 
 
 function Read-Rows($db, $sql) {
-    $view = $db.OpenView($sql)
-    # Windows PowerShell emits COM void returns into the output pipeline.
-    [void]$view.Execute()
-    while ($row = $view.Fetch()) {
-        # Nullable MSI fields still occupy a column. Keep their positions
-        # independent of how Windows PowerShell enumerates a null COM result.
-        $values = [string[]]::new($row.FieldCount)
-        for ($i=1; $i -le $values.Length; $i++) {
-            $values[$i-1] = [string]$row.StringData($i)
+    # Use the Installer automation interface explicitly. Windows PowerShell
+    # otherwise adapts COM record properties differently across hosts.
+    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($sql))
+    [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+    try {
+        while ($true) {
+            $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+            if ($null -eq $record) { break }
+            $count = $record.GetType().InvokeMember('FieldCount', 'GetProperty', $null, $record, $null)
+            if ($count -lt 1) { throw 'missing MSI fields' }
+            $values = [string[]]::new($count)
+            for ($i=1; $i -le $count; $i++) {
+                $value = $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @($i))
+                $values[$i-1] = [string]$value
+            }
+            $values -join [char]31
         }
-        [string]::Join([string][char]31, $values)
+    } finally {
+        [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
     }
-    [void]$view.Close()
 }
 
 function Get-Value($db, $name) {
@@ -60,6 +67,7 @@ function Get-Layout($db, $legacy, $reference) {
             $parts = $row.Split([char]31)
             $columns = $tables[$table].Split(',').Length
             if ($parts.Length -ne $columns -or $row.Contains("`n")) {
+                if ($Layout) { [Console]::Error.WriteLine("Layout query $sql returned " + ($parts -join '|')) }
                 throw "invalid $table row ($($parts.Length) fields, expected $columns)"
             }
             if ($legacy -and $reference -and
