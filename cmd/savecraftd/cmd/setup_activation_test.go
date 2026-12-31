@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -52,16 +53,20 @@ func TestSetupStaleVerificationCannotActivate(t *testing.T) {
 }
 
 func TestActivationDoesNotStopStartingReplacement(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/boot" {
-			t.Error("retired daemon before it identified its registration")
-		}
-		fmt.Fprint(w, `{"state":"registering"}`)
-	}))
-	defer api.Close()
-	stopped, _ := shutdownStaleDaemon(t.Context(), localapi.NewClient(api.URL), "current")
-	if stopped {
-		t.Error("requested shutdown")
+	for _, state := range []localapi.State{localapi.StateStarting, localapi.StateRegistering} {
+		t.Run(string(state), func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/boot" {
+					t.Error("retired daemon before it identified its registration")
+				}
+				fmt.Fprintf(w, `{"state":%q}`, state)
+			}))
+			defer api.Close()
+			stopped, err := shutdownStaleDaemon(t.Context(), localapi.NewClient(api.URL), "current")
+			if stopped || !errors.Is(err, errIdentifying) {
+				t.Fatalf("expected to wait for identity, stopped=%t err=%v", stopped, err)
+			}
+		})
 	}
 }
 
@@ -71,7 +76,12 @@ func TestSupervisorReplacesDaemonBetweenMutexSamples(t *testing.T) {
 		switch r.URL.Path {
 		case "/boot":
 			switch probes.Add(1) {
-			case 1, 3:
+			case 1:
+				fmt.Fprint(w, `{"state":"starting"}`)
+			case 3:
+				if stops.Load() != 1 {
+					t.Error("replacement started before stale registration was stopped")
+				}
 				fmt.Fprint(w, `{"state":"starting"}`)
 			case 2:
 				fmt.Fprint(w, `{"state":"running","registrationId":"previous"}`)
@@ -79,7 +89,11 @@ func TestSupervisorReplacesDaemonBetweenMutexSamples(t *testing.T) {
 				fmt.Fprint(w, `{"state":"running","registrationId":"current"}`)
 			}
 		case "/shutdown":
-			stops.Add(1)
+			if probes.Load() != 2 || stops.Add(1) != 1 {
+				t.Error("shutdown must target the identified previous registration exactly once")
+				http.Error(w, "wrong generation", http.StatusConflict)
+				return
+			}
 			fmt.Fprint(w, `{"ok":true}`)
 		}
 	}))
