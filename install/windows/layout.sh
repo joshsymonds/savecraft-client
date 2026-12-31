@@ -8,5 +8,5 @@ wix build -arch x64 -d Version=1.0.0 -d DaemonPath=go.mod -d TrayPath=go.mod \
     -o "$tmp/layout.msi" install/windows/savecraft.wxs >&2
 fingerprint=$(powershell.exe -NoProfile -NonInteractive -File internal/svcmgr/package.ps1 -Layout "$tmp/layout.msi")
 fingerprint=${fingerprint%$'\r'}
-[[ $fingerprint =~ ^[a-zA-Z0-9+/]{43}=$ ]]
+[[ $fingerprint =~ ^[a-zA-Z0-9+/]{43}=[.][a-zA-Z0-9+/]{43}=$ ]]
 printf '%s' "$fingerprint"

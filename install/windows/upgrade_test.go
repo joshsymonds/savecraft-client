@@ -20,6 +20,8 @@ func TestUpgrade(t *testing.T) {
 	}{
 		{"ambiguous", nil, "", nil, false},
 		{"fresh", []Registration{{Kind: "absent"}, current}, "", []string{"install"}, true},
+		{"missing next package", []Registration{{Kind: "legacy", Product: product, Package: "old"}}, "", nil, false},
+		{"reused package", []Registration{{Kind: "legacy", Product: product, Package: "old", Next: "old"}}, "", nil, false},
 		{"convert", []Registration{old, converted, current}, "", []string{"convert", "install"}, true},
 		{"before commit", []Registration{old, converted, current}, "convert", []string{"convert"}, false},
 		{"unchanged", []Registration{old, old}, "", []string{"convert"}, false},
@@ -60,7 +62,7 @@ func TestUpgrade(t *testing.T) {
 
 func TestMaintenanceMatchesRegistration(t *testing.T) {
 	current := Registration{Kind: "scoped", Product: "this", Version: "1.0.0"}
-	old := Registration{Kind: "scoped", Product: "old"}
+	old := Registration{Kind: "scoped", Product: "old", Version: current.Version}
 	for _, tc := range []struct {
 		actual            Registration
 		detected          string

@@ -15,6 +15,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
 // Send the resume notification only to the installed daemon's message-only
@@ -94,10 +96,37 @@ func TestMSILifecycle(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 		defer cancel()
-		run(t, exec.CommandContext(ctx, "msiexec.exe", action, msi, "/qn", "/norestart"))
+		log := filepath.Join(t.TempDir(), "install.log")
+		if err := exec.CommandContext(ctx, "msiexec.exe", action, msi, "/qn", "/norestart", "/l*v", log).Run(); err != nil {
+			data, _ := os.ReadFile(log)
+			for line := range strings.SplitSeq(string(data), "\n") {
+				if strings.HasPrefix(line, "Action ended") && strings.Contains(line, "Return value 3") {
+					t.Log(strings.TrimSpace(line))
+				}
+			}
+			t.Fatalf("MSI %s %s: %v", action, version, err)
+		}
 	}
 	install("/i", "1.0.0")
 	f.uploads(t, func() { f.resumeWindows(t) })
+	// Exercise the linked maintenance contract against a running installation
+	// separately so failures here are distinguishable from MSI error 1603.
+	layout, err := exec.CommandContext(t.Context(), "bash", "install/windows/layout.sh").Output()
+	check(t, err)
+	base := os.Getenv("LOCALAPPDATA")
+	inspect := exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-File", "internal/svcmgr/package.ps1")
+	inspect.Env = append(os.Environ(), "SAVECRAFT_LAYOUT="+strings.TrimSpace(string(layout)), "SAVECRAFT_FOLDER="+filepath.Dir(f.bin))
+	out, err := inspect.CombinedOutput()
+	if err != nil {
+		t.Fatalf("installed MSI inspection: %v: %s", err, out)
+	}
+	var reg struct{ Product, Kind string }
+	check(t, json.Unmarshal(out, &reg))
+	if reg.Kind != "scoped" || reg.Product == "" {
+		t.Fatal("unexpected registration after fresh install")
+	}
+	_, err = svcmgr.CheckSetup(base, "savecraft", reg.Product, "install", "1.1.0", nil)
+	check(t, err)
 	install("/i", "1.1.0")
 	f.restarted(t)
 	install("/fa", "")

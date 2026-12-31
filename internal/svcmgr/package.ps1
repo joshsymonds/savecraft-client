@@ -8,6 +8,7 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $installer.UILevel = 2
 $upgrade = '{ABFD37BD-EE90-4422-8423-2ECCD3326A30}'
 $source = $env:SAVECRAFT_PACKAGE
+$conversionGuard = 'NOT UPGRADINGPRODUCTCODE AND NOT (REINSTALLMODE = "vpmus" AND REINSTALL = "Main" AND NOT REMOVE)'
 
 
 function Read-Rows($db, $sql) {
@@ -59,6 +60,7 @@ function Get-Layout($db, $legacy, $reference) {
     if (!$legacy) {
         $tables.CustomAction='Action,Type,Source,Target'
         $tables.Binary='Name'
+        $tables.InstallExecuteSequence='Action,Condition,Sequence'
     }
     [string[]]$rows = foreach ($table in $tables.Keys) {
         $fields = $tables[$table].Replace(',', '`,`')
@@ -80,6 +82,27 @@ function Get-Layout($db, $legacy, $reference) {
         if ($table -eq 'MsiFileHash' -or ($legacy -and $table -eq 'Wix4CloseApplication')) { continue }
         $rows += 'Table:' + $table
     }
+    $normal = Get-Digest $rows
+    if ($legacy -or !$reference) { return $normal }
+
+    # A retry may encounter the exact small update built by New-Update.
+    # Predict its sequence from our own WiX definition, never from the
+    # installed package. Both forms must schedule the maintenance guard.
+    [string[]]$converted = foreach ($row in $rows) {
+        if ($row.StartsWith('InstallExecuteSequence:')) {
+            $parts = $row.Split([char]31)
+            if ($parts[0] -in 'InstallExecuteSequence:RemoveExistingProducts','InstallExecuteSequence:VerifySavecraftStartup') { continue }
+            if ($parts[0] -eq 'InstallExecuteSequence:RequireScopedRemoval') {
+                $parts[1] = $conversionGuard
+                $row = $parts -join [char]31
+            }
+        }
+        $row
+    }
+    $normal + '.' + (Get-Digest $converted)
+}
+
+function Get-Digest([string[]]$rows) {
     [Array]::Sort($rows, [StringComparer]::Ordinal)
     $bytes = [Text.Encoding]::UTF8.GetBytes(($rows -join "`n"))
     [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))
@@ -93,7 +116,13 @@ if ($Layout) {
 function Assert-Layout($db, $legacy) {
     $want = $env:SAVECRAFT_LAYOUT
     if ($source) { $want = Get-Layout $release $legacy $true }
-    if (!$want -or (Get-Layout $db $legacy $false) -cne $want) { throw 'unexpected package layout' }
+    if (!$want) { throw 'missing package layout' }
+    $expected = $want.Split('.')
+    $actual = Get-Layout $db $legacy $false
+    if ($actual -cne $expected[0] -and
+        ($legacy -or ($source -and $product -eq $target) -or $actual -cne $expected[1])) {
+        throw 'unexpected package layout'
+    }
 
     foreach ($id in 'DaemonExe','TrayExe') {
         $component = Read-Rows $db "SELECT ``ComponentId`` FROM ``Component`` WHERE ``Component``='$id'"
@@ -136,7 +165,7 @@ function New-Update($path, $next) {
         "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
         "DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='RemoveExistingProducts'",
         "DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='VerifySavecraftStartup'",
-        "UPDATE ``InstallExecuteSequence`` SET ``Condition``='NOT UPGRADINGPRODUCTCODE AND NOT (REINSTALLMODE = `"vpmus`" AND REINSTALL = `"Main`" AND NOT REMOVE)' WHERE ``Action``='RequireScopedRemoval'",
+        "UPDATE ``InstallExecuteSequence`` SET ``Condition``='$conversionGuard' WHERE ``Action``='RequireScopedRemoval'",
         "INSERT INTO ``LaunchCondition`` (``Condition``,``Description``) VALUES ('Installed','Run Savecraft Setup.')"
     )) {
         $view = $copy.OpenView($sql)

@@ -38,7 +38,19 @@ RC
     *) exit 1 ;;
 esac
 MSYS2_ARG_CONV_EXCL="*" llvm-rc /no-preprocess /N /fo "dist/$1.res" "dist/$1.rc"
-MSYS2_ARG_CONV_EXCL="*" llvm-cvtres /machine:x64 "/out:dist/$1.syso" "dist/$1.res"
+# The Windows LLVM distribution may omit llvm-cvtres. Use the x64
+# Microsoft SDK tool in that case. Both produce COFF for the Go linker.
+cvtres=llvm-cvtres
+if ! command -v "$cvtres" >/dev/null && [[ ${OS:-} == Windows_NT ]]; then
+    vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    tool=$("$vswhere" -latest -products '*' -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\cvtres.exe' | tr -d '\r' | sort -V | tail -1)
+    [[ -n "$tool" ]] || {
+        echo "No x64 resource converter found" >&2
+        exit 1
+    }
+    cvtres=$(cygpath -u "$tool")
+fi
+MSYS2_ARG_CONV_EXCL="*" "$cvtres" /machine:x64 "/out:dist/$1.syso" "dist/$1.res"
 
 if [[ $1 == version ]]; then
     daemon=cmd/savecraftd/version_windows_amd64.syso
