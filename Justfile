@@ -131,8 +131,9 @@ build-daemon os arch version="dev" server_url="https://api.savecraft.gg" install
     output="dist/{{app_name}}-daemon-{{os}}-{{arch}}"
     if [[ "{{os}}" == "windows" ]]; then
         ldflags="${ldflags} -H=windowsgui"
-        if [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; then
+        if [[ -n "${SAVECRAFT_MSI_LAYOUT:-}" ]] || { [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; }; then
             layout="${SAVECRAFT_MSI_LAYOUT:-$(bash install/windows/layout.sh)}"
+            [[ $layout =~ ^[a-zA-Z0-9+/]{43}=[.][a-zA-Z0-9+/]{43}=$ ]]
             ldflags+=" -X github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout=$layout"
         fi
         output="${output}.exe"
@@ -159,8 +160,9 @@ build-tray os arch app_name="savecraft" status_port="9182" frontend_url="https:/
         cgo=1
     elif [[ "{{os}}" == "windows" ]]; then
         ldflags="${ldflags} -H=windowsgui"
-        if [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; then
+        if [[ -n "${SAVECRAFT_MSI_LAYOUT:-}" ]] || { [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; }; then
             layout="${SAVECRAFT_MSI_LAYOUT:-$(bash install/windows/layout.sh)}"
+            [[ $layout =~ ^[a-zA-Z0-9+/]{43}=[.][a-zA-Z0-9+/]{43}=$ ]]
             ldflags+=" -X github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout=$layout"
         fi
         output="${output}.exe"

@@ -41,6 +41,13 @@ func TestInstall_CreatesRegistryValue(t *testing.T) {
 		t.Fatalf("install: %v", err)
 	}
 
+	if err := install(cfg, exePath, nil); err != nil {
+		t.Fatalf("retry of identical install: %v", err)
+	}
+	if err := install(cfg, `C:\Other\savecraftd.exe`, nil); err == nil {
+		t.Fatal("accepted a conflicting login command")
+	}
+
 	// Read back and verify.
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE)
 	if err != nil {

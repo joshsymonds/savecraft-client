@@ -59,7 +59,7 @@ if [[ $1 == version ]]; then
     trap 'rm -f "$daemon"' EXIT
     ln dist/version.syso "$tray"
     trap 'rm -f "$daemon" "$tray"' EXIT
-    if [[ ${OS:-} == Windows_NT ]]; then
+    if [[ ${OS:-} == Windows_NT && -z ${SAVECRAFT_MSI_LAYOUT:-} ]]; then
         SAVECRAFT_MSI_LAYOUT=$(bash install/windows/layout.sh)
         export SAVECRAFT_MSI_LAYOUT
     fi
