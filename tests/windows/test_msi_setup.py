@@ -601,7 +601,30 @@ def journey(server, env, folder, args):
                          product, daemon, preservation_check(product))
     finally:
         saved.replace(tray_image)
-    _run_msiexec("/fa", str(release / "savecraft.msi"), "confirmed-repair")
+    # The bootstrapper releases its temporary source after install. Keep
+    # forced replacement (a) and explicitly use the supplied media (v).
+    # Without v, MSI looks for the retired source and fails with 1706.
+    original_images = installed_hashes()
+    _run_msiexec("/fav", str(release / "savecraft.msi"), "confirmed-repair")
+    eventually(lambda: healthy("1.2.0") and linked())
+    assert check_installed_marker(True) == product and env.read_bytes() == credentials
+    assert installed_hashes() == original_images
+
+    # A player has only the signed setup executable. Verify a real repair
+    # with the tray missing and no loose MSI available at the last source.
+    stop_installed()
+    tray_image.rename(saved)
+    media = release / "savecraft.msi"
+    retired = media.rename(release / "retired-source.msi")
+    try:
+        run_setup("1.2.0")
+        assert installed_hashes() == original_images
+    finally:
+        retired.replace(media)
+        if not tray_image.exists():
+            saved.replace(tray_image)
+        else:
+            saved.unlink()
     eventually(lambda: healthy("1.2.0") and linked())
     assert check_installed_marker(True) == product and env.read_bytes() == credentials
 
