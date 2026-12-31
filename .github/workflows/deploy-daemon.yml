@@ -424,22 +424,6 @@ jobs:
           # Wait for all uploads, fail if any failed
           for pid in "${pids[@]}"; do wait "$pid" || exit 1; done
 
-      - name: Notify Discord (deploy)
-        if: success()
-        continue-on-error: true
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
-          VERSION: ${{ needs.environment.outputs.version }}
-          IS_PROD: ${{ needs.environment.outputs.is_production }}
-        run: |
-          env_label="staging"
-          if [ "$IS_PROD" = "true" ]; then env_label="production"; fi
-          jq -n \
-            --arg ver "$VERSION" \
-            --arg env "$env_label" \
-            '{embeds: [{title: ("Daemon v" + $ver + " deployed to " + $env), color: 3447003}]}' \
-            | curl -s -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" -d @-
-
   release:
     name: GitHub Release
     needs: [environment, build, build-windows, test]
@@ -493,17 +477,8 @@ jobs:
             dist/"${APP_NAME}".msi \
             dist/checksums-sha256.txt
 
-      - name: Notify Discord (release)
-        if: success()
+      - name: Announce player-facing changes
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
-          TAG: ${{ github.ref_name }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          body=$(gh release view "$TAG" --json body -q .body | head -c 1800)
-          jq -n \
-            --arg tag "$TAG" \
-            --arg body "$body" \
-            --arg url "https://github.com/joshsymonds/savecraft-client/releases/tag/$TAG" \
-            '{embeds: [{title: ("Daemon " + $tag + " released"), description: $body, url: $url, color: 5793266}]}' \
-            | curl -s -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" -d @-
+          DISCORD_RELEASE_ROLE_ID: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
+        run: bash scripts/announce-release.sh

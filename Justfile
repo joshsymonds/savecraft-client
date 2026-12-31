@@ -170,13 +170,13 @@ build-msi version="1.0.0" app_name="savecraft":
         install/windows/savecraft.wxs
 
 lint-sh:
-    shellcheck install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh
+    shellcheck install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh scripts/announce-release.sh scripts/announce-release.test.sh
 
 fmt-sh:
-    shfmt -w -i 4 -bn -ci install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh
+    shfmt -w -i 4 -bn -ci install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh scripts/announce-release.sh scripts/announce-release.test.sh
 
 fmt-sh-check:
-    shfmt -d -i 4 -bn -ci install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh
+    shfmt -d -i 4 -bn -ci install/install.sh install/test/run-test.sh scripts/check-public-boundary.sh scripts/check-public-boundary.test.sh scripts/build-plugin-aggregate.sh scripts/release-plugin.sh scripts/announce-release.sh scripts/announce-release.test.sh
 
 test-install-worker:
     cd install/worker && npm test
@@ -192,6 +192,7 @@ lint:
     just fmt-sh-check
 
 test:
+    bash scripts/announce-release.test.sh
     just test-go
     just test-install-worker
     just test-plugin-section-sizes

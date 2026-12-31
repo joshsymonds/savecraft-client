@@ -381,32 +381,6 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/signing_key.priv"
 
-      - name: Notify Discord (deploy)
-        if: success() && needs.deploy.result == 'success'
-        continue-on-error: true
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
-          ALL_PLUGINS: ${{ needs.test.outputs.plugins }}
-          TAG_GAME_ID: ${{ needs.environment.outputs.game_id }}
-          IS_PROD: ${{ needs.environment.outputs.is_production }}
-          VERSION: ${{ needs.environment.outputs.version }}
-        run: |
-          env_label="staging"
-          if [ "$IS_PROD" = "true" ]; then env_label="production"; fi
-          if [ -n "$TAG_GAME_ID" ]; then
-            deploy_plugins="$TAG_GAME_ID"
-          else
-            deploy_plugins="$ALL_PLUGINS"
-          fi
-          for game_id in $deploy_plugins; do
-            jq -n \
-              --arg gid "$game_id" \
-              --arg ver "$VERSION" \
-              --arg env "$env_label" \
-              '{embeds: [{title: ("Plugin " + $gid + " v" + $ver + " deployed to " + $env), color: 3447003}]}' \
-              | curl -s -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" -d @-
-          done
-
   release:
     name: Release plugin
     needs: [environment, aggregate]
@@ -452,16 +426,9 @@ jobs:
             "${notes_args[@]}"
           echo "created=true" >> "$GITHUB_OUTPUT"
 
-      - name: Notify Discord (release)
+      - name: Announce player-facing changes
         if: steps.release.outputs.created == 'true'
-        continue-on-error: true
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
-          TAG_GAME_ID: ${{ needs.environment.outputs.game_id }}
-          VERSION: ${{ needs.environment.outputs.version }}
-        run: |
-          jq -n \
-            --arg gid "$TAG_GAME_ID" \
-            --arg ver "$VERSION" \
-            '{embeds: [{title: ("Plugin " + $gid + " v" + $ver + " released"), description: ("The " + $gid + " plugin has been updated to v" + $ver + "."), color: 5793266}]}' \
-            | curl -s -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" -d @-
+          DISCORD_RELEASE_ROLE_ID: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
+        run: bash scripts/announce-release.sh

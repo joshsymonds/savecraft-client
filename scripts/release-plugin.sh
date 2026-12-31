@@ -132,7 +132,12 @@ main() {
     fi
 
     sha=$head
-    git tag "$tag"
+    if [[ -n ${PUBLIC_NOTES:-} ]]; then
+        bash scripts/announce-release.sh --preview "$PUBLIC_NOTES"
+        git tag -a "$tag" -m "$tag" -m "Public notes: $PUBLIC_NOTES"
+    else
+        git tag "$tag"
+    fi
     if ! git push origin "refs/tags/$tag"; then
         git tag -d "$tag" >/dev/null
         fail "push failed; local tag removed — retry"
