@@ -27,6 +27,8 @@ var inspectPackage string
 // Set by the Windows build from the current WiX definition.
 var msiLayout string
 
+const scopedRegistration = "scoped"
+
 // InspectMSI uses the signed setup's embedded package as the authority during
 // upgrade. Maintenance and removal compare against the same layout linked
 // into their binaries. Only setup may prepare a legacy conversion.
@@ -45,18 +47,72 @@ func InspectMSI(system, base, source string) (installer.Registration, error) {
 		"SAVECRAFT_FOLDER="+filepath.Join(base, "Savecraft"),
 	)
 	out, err := cmd.Output()
-	var state installer.Registration
-	if err != nil || json.Unmarshal(out, &state) != nil || !validRegistration(state) {
-		return state, errors.New("cannot validate Windows Installer registration")
+	var state struct {
+		installer.Registration `json:",inline"`
+		DaemonExe              string `json:"daemonExe"`
+		TrayExe                string `json:"trayExe"`
 	}
-	return state, nil
+	if err != nil || json.Unmarshal(out, &state) != nil || !validRegistration(state.Registration) {
+		return installer.Registration{}, errors.New("cannot validate Windows Installer registration")
+	}
+	if state.Kind == "current" || state.Kind == scopedRegistration {
+		dir := filepath.Join(base, "Savecraft")
+		if !componentAt(state.Product, state.DaemonExe, filepath.Join(dir, "savecraftd.exe")) ||
+			!componentAt(state.Product, state.TrayExe, filepath.Join(dir, "savecraft-tray.exe")) {
+			return installer.Registration{}, errors.New("cannot verify registered application paths")
+		}
+	}
+	return state.Registration, nil
+}
+
+// ComponentPath automation can omit the path of a missing key file.
+// Query the registered destination explicitly in the verified user context.
+// The layout check supplies both component GUIDs. CheckSetup separately
+// decides whether this operation tolerates a missing file.
+func componentAt(product, component, expected string) bool {
+	const userUnmanaged = 2
+	if _, err := windows.GUIDFromString(component); err != nil {
+		return false
+	}
+	query := windows.NewLazySystemDLL("msi.dll").NewProc("MsiGetComponentPathExW")
+	if query.Find() != nil {
+		return false
+	}
+	code, id := windows.StringToUTF16Ptr(product), windows.StringToUTF16Ptr(component)
+	var path [32768]uint16
+	size := uint32(len(path))
+	//nolint:errcheck,gosec // Synchronous MSI query returns INSTALLSTATE directly.
+	state, _, _ := query.Call(
+		uintptr(unsafe.Pointer(code)), uintptr(unsafe.Pointer(id)), 0, userUnmanaged,
+		uintptr(unsafe.Pointer(&path[0])), uintptr(unsafe.Pointer(&size)),
+	)
+	return size < uint32(len(path)) && validComponentPath(state, windows.UTF16ToString(path[:]), expected)
+}
+
+func validComponentPath(state uintptr, path, expected string) bool {
+	const (
+		broken = 0
+		absent = 2
+		local  = 3
+	)
+	if !strings.EqualFold(path, expected) {
+		return false
+	}
+	if state == local {
+		return true
+	}
+	if state != broken && state != absent {
+		return false
+	}
+	_, err := os.Lstat(expected)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func validRegistration(r installer.Registration) bool {
 	switch r.Kind {
 	case "absent":
 		return r.Product == ""
-	case "legacy", "scoped", "current":
+	case "legacy", scopedRegistration, "current":
 		_, err := windows.GUIDFromString(r.Product)
 		return err == nil
 	}

@@ -6,7 +6,13 @@ import "errors"
 // Registration describes the installed product after validation against
 // the incoming package. "current" requires both release identifiers.
 type Registration struct {
-	Kind, Product, Package, Next, Filename, Digest, Version string
+	Kind     string `json:"kind"`
+	Product  string `json:"product"`
+	Package  string `json:"package"`
+	Next     string `json:"next"`
+	Filename string `json:"filename"`
+	Digest   string `json:"digest"`
+	Version  string `json:"version"`
 }
 
 // Upgrade permits a single conversion followed by normal setup or repair.

@@ -116,7 +116,7 @@ if ($Layout) {
     exit 0
 }
 
-function Assert-Layout($db, $legacy) {
+function Assert-Layout($db, $legacy, $state) {
     $want = $env:SAVECRAFT_LAYOUT
     if ($source) { $want = Get-Layout $release $legacy $true }
     if (!$want) { throw 'missing package layout' }
@@ -129,6 +129,12 @@ function Assert-Layout($db, $legacy) {
 
     foreach ($id in 'DaemonExe','TrayExe') {
         $component = Read-Rows $db "SELECT ``ComponentId`` FROM ``Component`` WHERE ``Component``='$id'"
+        # For scoped installations the caller validates the registered
+        # path with MsiGetComponentPathExW, including a missing key file.
+        if (!$legacy) {
+            $state[$id] = Get-Code $component
+            continue
+        }
         $name = if ($id -eq 'DaemonExe') {'savecraftd.exe'} else {'savecraft-tray.exe'}
         $expected = [IO.Path]::Combine($env:SAVECRAFT_FOLDER, $name)
         if ($installer.ComponentPath($product, $component) -ne $expected) { throw 'redirected image' }
@@ -224,8 +230,8 @@ if ($legacy -and !$source) {
     @{Kind='legacy';Product=$product} | ConvertTo-Json -Compress
     exit 0
 }
-Assert-Layout $db $legacy
 $state = @{Product=$product; Package=$package; Kind='scoped';Version=$targetVersion}
+Assert-Layout $db $legacy $state
 if (!$source) {
     $state.Version = $version
     $state | ConvertTo-Json -Compress

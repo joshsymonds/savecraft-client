@@ -348,7 +348,9 @@ def journey(server, env, folder, args):
         if not interactive:
             command.append("/quiet")
         result = subprocess.run(command, check=False, timeout=360, capture_output=True)
-        startup, = set(folder.glob("startup*.log")) - before_logs
+        logs = set(folder.glob("startup*.log")) - before_logs
+        assert len(logs) == 1, ("setup log count", version, result.returncode, len(logs))
+        startup, = logs
         evidence = startup.read_text(errors="replace")
         print(version, result.returncode, evidence, flush=True)
         assert (result.returncode == 0) == (expected == "ready")
@@ -616,6 +618,11 @@ def journey(server, env, folder, args):
     tray_image.rename(saved)
     media = release / "savecraft.msi"
     retired = media.rename(release / "retired-source.msi")
+    path = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_uint(len(path))
+    state = ctypes.windll.msi.MsiGetComponentPathExW(
+        product, "{2EB70E85-74B7-5310-AA37-D41BBC84CB49}", None, 2, path, ctypes.byref(size))
+    print("Missing tray registration", state, "expected path", Path(path.value) == tray_image, flush=True)
     try:
         run_setup("1.2.0")
         assert installed_hashes() == original_images
