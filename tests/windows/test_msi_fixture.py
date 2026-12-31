@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from http.client import HTTPConnection
+from io import StringIO
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -46,6 +47,38 @@ class FixtureTests(unittest.TestCase):
 
     def test_upgrade_scope(self):
         setup.check_process_scope()
+
+    def test_marked_rejections_check_each_entry_before_continuing(self):
+        calls = []
+        checks = []
+
+        def run(command, **kwargs):
+            calls.append(command[:3])
+            if command[0] == "msiexec":
+                log = "Action ended: RequireScopedRemoval. Return value 3."
+                command[-1].write_bytes(log.encode("utf-16-le"))
+            if command[0] == "savecraftd.exe":
+                return subprocess.CompletedProcess(command, 1, "", "Local removal incomplete.")
+            return subprocess.CompletedProcess(command, 1603)
+
+        with patch.object(subprocess, "run", side_effect=run):
+            setup.check_rejections("new-setup.exe", "installed.msi", "{product}", "savecraftd.exe",
+                                   lambda: checks.append(len(calls)))
+        self.assertEqual(calls, [["new-setup.exe", "/qn"], ["msiexec", "/fa", "installed.msi"],
+                                 ["msiexec", "/x", "{product}"], ["savecraftd.exe", "uninstall"]])
+        self.assertEqual(checks, [1, 2, 3, 4])
+
+    def test_forced_repair_requires_guard_failure(self):
+        for code, log in ((0, "RequireScopedRemoval. Return value 3"),
+                          (1603, "InstallFiles. Return value 3"),
+                          (1603, "RequireScopedRemoval. Return value 1")):
+            def run(command, **kwargs):
+                command[-1].write_text(log)
+                return subprocess.CompletedProcess(command, code)
+
+            with (self.subTest(code=code, log=log), patch.object(subprocess, "run", side_effect=run),
+                  self.assertRaises(AssertionError)):
+                setup.blocked_msi("/fa", "installed.msi")
 
     def test_predecessor_requires_disposable_host_before_profile_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +184,24 @@ class FixtureTests(unittest.TestCase):
             self.assertFalse(msi.live_pair(rows))
         self.assertTrue(msi.live_pair([daemon, tray]))
 
+    def test_pair_samples_share_process_and_stop_when_ready(self):
+        daemon = dict(ExecutablePath=msi.DAEMON_PATH, CommandLine="savecraftd.exe run", Owned=True)
+        tray = dict(ExecutablePath=msi.TRAY_PATH, Owned=True)
+        pending = [[], [tray], [tray, daemon, dict(daemon, CommandLine="savecraftd.exe setup")]]
+        for ready in (False, True):
+            with self.subTest(ready=ready), patch.object(subprocess, "Popen") as start:
+                child = start.return_value.__enter__.return_value
+                samples = pending + ([[daemon, tray]] if ready else [])
+                child.stdout = StringIO("".join(json.dumps(rows) + "\n" for rows in samples))
+                child.poll.return_value = None
+                if ready:
+                    msi.wait_for_live_pair()
+                else:
+                    with self.assertRaisesRegex(AssertionError, "Incomplete process observation"):
+                        msi.wait_for_live_pair()
+                start.assert_called_once()
+                child.kill.assert_called_once()
+
     def test_removal_entry_owns_clean_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:
             profile = {"APPDATA": tmp, "LOCALAPPDATA": tmp, "GITHUB_ACTIONS": "true",
@@ -165,16 +216,21 @@ class FixtureTests(unittest.TestCase):
                 entry.assert_called_once_with([])
                 self.assertFalse(Path(tmp, "Savecraft", "env").exists())
 
-    def test_same_name_processes_do_not_count(self):
+    def test_same_name_processes_elsewhere_do_not_count(self):
         installed = dict(ExecutablePath=msi.DAEMON_PATH, Owned=True)
-        others = [dict(installed, Owned=False),
-                  dict(installed, ExecutablePath="other/savecraftd.exe")]
+        others = [dict(ExecutablePath="other/savecraftd.exe", Owned=owner) for owner in (False, True)]
         for rows, expected in [(others, []), (others + [installed], [installed])]:
             with patch.object(msi, "powershell", return_value=json.dumps(rows)):
                 self.assertEqual(msi.installed_processes(), expected)
-        with patch.object(msi, "powershell", return_value='[{"Owned":true,"ExecutablePath":null}]'):
-            with self.assertRaises(AssertionError):
-                msi.installed_processes()
+
+    def test_installed_process_requires_known_path_and_current_owner(self):
+        for owner in (False, True):
+            with self.assertRaisesRegex(AssertionError, "Cannot verify"):
+                msi.filter_installed([dict(ExecutablePath=None, Owned=owner)])
+        for path in (msi.DAEMON_PATH, msi.TRAY_PATH):
+            for suffix in ("", ".next.exe"):
+                with self.subTest(image=path+suffix), self.assertRaisesRegex(AssertionError, "different account"):
+                    msi.filter_installed([dict(ExecutablePath=path+suffix, Owned=False)])
 
     def test_login_requires_same_account_new_logon(self):
         before = ["user", "logon1", 1]
@@ -192,7 +248,6 @@ class FixtureTests(unittest.TestCase):
                 self.assertIn(os.path.basename(row["ExecutablePath"]), shell.call_args.args[0])
 
     def test_login_samples_share_process(self):
-        from io import StringIO
         for case in ("clean", "late tray", "early exit", "failure"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 marker = Path(tmp, "Savecraft-msi-login.json")

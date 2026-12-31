@@ -193,6 +193,15 @@ def check_installed_marker(expected):
     return product
 
 
+def check_foreign_tray(product, tray):
+    # Verify the changed component really owns the ordinary installed path.
+    component = "{41353B86-91F4-41A3-A237-CA36D2C1451F}"
+    path = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_uint(len(path))
+    state = ctypes.windll.msi.MsiGetComponentPathW(product, component, path, ctypes.byref(size))
+    assert state == 3 and Path(path.value) == tray, "Expected locally installed foreign tray component"
+
+
 def visible_code(pid, code, previous="", *, click=False):
     # Poll within one UIA client per transition. Re-resolve the tray window
     # each time so both in-place refresh and WebView recreation work.
@@ -279,6 +288,34 @@ def interrupt_after_conversion(setup):
             child.wait(timeout=10)
 
 
+def image_hash(path):
+    with path.open("rb") as image:
+        return hashlib.file_digest(image, "sha256").hexdigest().upper()
+
+
+def blocked_msi(flag, target):
+    # A generic MSI failure (for example, missing source media) proves nothing.
+    with tempfile.TemporaryDirectory() as temp:
+        trace = Path(temp, "blocked.log")
+        result = subprocess.run(["msiexec", flag, target, "/qn", "/norestart", "/l*v", trace],
+                                timeout=120)
+        assert result.returncode == 1603, (flag, result.returncode)
+        assert GUARD.encode() + b". Return value 3" in trace.read_bytes().replace(b"\0", b""), flag
+
+
+def check_rejections(setup, media, product, daemon, unchanged):
+    assert subprocess.run([setup, "/qn"], timeout=120).returncode == 1603
+    unchanged()
+    blocked_msi("/fa", media)
+    unchanged()
+    blocked_msi("/x", product)
+    unchanged()
+    result = subprocess.run([daemon, "uninstall"], capture_output=True, text=True,
+                            encoding="utf-8", timeout=90)
+    assert result.returncode != 0 and not result.stdout and "Local removal incomplete" in result.stderr
+    unchanged()
+
+
 def journey(server, env, folder, args):
     import winreg
 
@@ -286,37 +323,29 @@ def journey(server, env, folder, args):
     from test_msi_install import REGISTRY_KEY, _run_msiexec, test_cli_uninstall
 
     log = folder / "startup.log"
+    daemon = folder / "savecraftd.exe"
+    tray_image = folder / "savecraft-tray.exe"
+    release = Path("dist/1.2.0").resolve()
 
-    def install(flag, version, expected="ready", *, interactive=False, running=None):
+    def run_setup(version, expected="ready", *, interactive=False, running=None):
         before_logs = set(folder.glob("startup*.log"))
-        trace = Path("dist", f"setup-{version}-{flag[1:]}-{expected}.log")
-        trace.unlink(missing_ok=True)
-        if expected == "blocked":
-            command = ["msiexec", flag, str(Path("dist", version, "savecraft.msi").resolve()),
-                       "/qn", "/norestart", "/l*v", str(trace)]
-        else:
-            command = [Path("dist", version, "savecraft-setup.exe").resolve()]
-            if not interactive:
-                command.append("/quiet")
+        command = [Path("dist", version, "savecraft-setup.exe").resolve()]
+        if not interactive:
+            command.append("/quiet")
         result = subprocess.run(command, check=False, timeout=360, capture_output=True)
-        if expected == "blocked":
-            assert result.returncode == 1603
-            assert GUARD.encode() + b". Return value 3" in trace.read_bytes().replace(b"\0", b"")
-            return
         startup, = set(folder.glob("startup*.log")) - before_logs
         evidence = startup.read_text(errors="replace")
-        print(version, flag, result.returncode, evidence, flush=True)
+        print(version, result.returncode, evidence, flush=True)
         assert (result.returncode == 0) == (expected == "ready")
         assert "Setup launched" in evidence
         if expected == "ready":
             assert "Daemon and tray ready" in evidence
             eventually(lambda: healthy(running or version))
             if args.interactive and version == "1.1.0":
-                expected_hash = hashlib.sha256(newer.read_bytes()).hexdigest().upper()
+                expected_hash = image_hash(newer)
             else:
                 expected_hash = Path("dist", version, "tray.sha256").read_text().strip()
-            with (folder / "savecraft-tray.exe").open("rb") as image:
-                assert hashlib.file_digest(image, "sha256").hexdigest().upper() == expected_hash
+            assert image_hash(tray_image) == expected_hash
         else:
             assert expected in evidence and "run savecraftd.exe setup" in evidence
 
@@ -339,6 +368,34 @@ def journey(server, env, folder, args):
         for proc in installed():
             proc.terminate()
             proc.wait(timeout=10)
+
+    def login_commands():
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
+            tray_cmd = winreg.QueryValueEx(key, "Savecraft Tray")[0]
+            daemon_cmd = winreg.QueryValueEx(key, "Savecraft Daemon")[0]
+        assert tray_cmd.lower() == f'"{tray_image}"'.lower()
+        assert daemon_cmd.lower() == f'"{daemon}" run'.lower()
+        return tray_cmd, daemon_cmd
+
+    def installed_hashes():
+        return image_hash(daemon), image_hash(tray_image)
+
+    def preservation_check(product):
+        images = installed_hashes()
+        before = processes(daemon.name), processes(tray_image.name)
+        commands = login_commands()
+
+        def unchanged():
+            assert check_installed_marker(True) == product
+            assert env.read_bytes() == credentials
+            assert installed_hashes() == images
+            assert (processes(daemon.name), processes(tray_image.name)) == before
+            assert login_commands() == commands
+            assert not list(folder.parent.glob("Savecraft-remove-*.exe"))
+            assert not list(folder.parent.glob("Savecraft-removal-*.log"))
+            assert server.registrations == 1 and not server.unlink
+
+        return unchanged
 
     user = ctypes.windll.user32
     user.FindWindowW.restype = ctypes.c_void_p
@@ -366,14 +423,20 @@ def journey(server, env, folder, args):
     # Only seed a clean, ephemeral hosted machine before starting namesakes.
     assert not any(p.info["name"] and p.info["name"].lower() in ("savecraftd.exe", "savecraft-tray.exe")
                    for p in psutil.process_iter(["name"]))
-    seed = "foreign" if args.foreign else ("second" if args.interactive else "first")
-    predecessor = Path("dist", seed, "savecraft.msi").resolve()
-    _run_msiexec("/i", str(predecessor), "seed")
-    predecessor.unlink()  # Setup cannot depend on the original source media.
-    eventually(lambda: healthy("1.0.0"))
-    check_installed_marker(False)
+    seed = "second" if args.interactive else "first"
+    if args.foreign or args.marked_foreign:
+        seed = "marked-foreign" if args.marked_foreign else "foreign"
+    media = Path("dist", seed, "savecraft.msi").resolve()
+    _run_msiexec("/i", str(media), "seed")
+    if not args.marked_foreign:
+        media.unlink()  # Conversion cannot depend on the predecessor source media.
+    initial = "1.1.0" if args.marked_foreign else "1.0.0"
+    eventually(lambda: healthy(initial))
+    original = check_installed_marker(args.marked_foreign)
+    if args.foreign or args.marked_foreign:
+        check_foreign_tray(original, tray_image)
     eventually(lambda: server.connection is not None)
-    if not (args.interactive or args.interrupted or args.foreign):
+    if not (args.interactive or args.interrupted or args.foreign or args.marked_foreign):
         show_code("ABC-123")
         server.code(b"DEF-456")
         show_code("DEF-456", "ABC-123", click=True)
@@ -381,13 +444,21 @@ def journey(server, env, folder, args):
         server.code(b"GHI-789")
         show_code("GHI-789", "DEF-456")
     confirm()
-    assert healthy("1.0.0")
+    assert healthy(initial)
     credentials = env.read_bytes()
     assert UUID in credentials and TOKEN in credentials and b"FIXTURE_SETTING=preserve" in credentials
+    if args.marked_foreign:
+        # Keep valid signed images and live processes. A newer release can
+        # upgrade this version if the registered layout check is lost.
+        for path, name in ((daemon, "daemon"), (tray_image, "tray")):
+            assert image_hash(path) == Path("dist", initial, name + ".sha256").read_text().strip()
+        with unrelated_processes():
+            check_rejections(release / "savecraft-setup.exe", media, original, daemon,
+                             preservation_check(original))
+        return
     setup = Path("dist/1.1.0/savecraft-setup.exe").resolve()
     if args.foreign:
         before = list(installed())
-        original = check_installed_marker(False)
         with unrelated_processes():
             assert subprocess.run([setup, "/qn"], timeout=120).returncode != 0
             assert check_installed_marker(False) == original
@@ -395,9 +466,8 @@ def journey(server, env, folder, args):
         return
     # Interruption uses the untouched seed. The other two journeys each
     # have a different component ahead of the incoming MSI.
-    daemon = folder / "savecraftd.exe"
     newer = Path("dist", seed, "newer.exe")
-    preserved = folder / "savecraft-tray.exe" if args.interactive else daemon
+    preserved = tray_image if args.interactive else daemon
     prior_version, upgraded_version = "1.0.0", "1.1.0"
     if not args.interrupted:
         stop_installed()
@@ -405,12 +475,11 @@ def journey(server, env, folder, args):
             prior_version = upgraded_version = "1.1.5"
         shutil.copyfile(newer, preserved)
         subprocess.Popen([daemon, "run"])
-        subprocess.Popen([folder / "savecraft-tray.exe"])
+        subprocess.Popen([tray_image])
         eventually(lambda: healthy(prior_version) and linked())
     save = folder / "unrelated.save"
     save.write_bytes(b"synthetic save")
 
-    original = check_installed_marker(False)
     with unrelated_processes():
         if not (args.interrupted or args.interactive):
             # The unmarked package cannot be removed directly.
@@ -422,7 +491,7 @@ def journey(server, env, folder, args):
             assert not list(folder.parent.glob("Savecraft-remove-*.exe"))
             assert not list(folder.parent.glob("Savecraft-removal-*.log"))
             before = list(installed())
-            install("/i", "1.1.0", expected="blocked")
+            blocked_msi("/i", Path("dist/1.1.0/savecraft.msi").resolve())
             assert healthy(prior_version) and linked() and credentials == env.read_bytes()
             assert before == list(installed())
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY, 0,
@@ -439,14 +508,14 @@ def journey(server, env, folder, args):
             assert not log.exists()
             os.link(save, log)
         if args.interrupted:
-            stock = [hashlib.sha256((folder / n).read_bytes()).digest() for n in ("savecraftd.exe", "savecraft-tray.exe")]
+            stock = installed_hashes()
             interrupt_after_conversion(setup)
             assert check_installed_marker(True) == original
             assert env.read_bytes() == credentials
-            assert stock == [hashlib.sha256((folder / n).read_bytes()).digest() for n in ("savecraftd.exe", "savecraft-tray.exe")]
+            assert stock == installed_hashes()
         server.verify = 503
         server.linked = False
-        install("/i", "1.1.0", interactive=args.interactive, running=upgraded_version)
+        run_setup("1.1.0", interactive=args.interactive, running=upgraded_version)
         upgraded = check_installed_marker(True)
         assert upgraded != original
         if not args.interrupted:
@@ -458,7 +527,13 @@ def journey(server, env, folder, args):
         # A newer daemon may still be connected after a tray-only upgrade.
         eventually(linked, timeout=120)
         if not args.interrupted:
-            install("/repair", "1.1.0", running=upgraded_version)
+            # A forced repair must stop at the guard while either component
+            # is ahead. Setup can still repair the sibling from the same MSI.
+            unchanged = preservation_check(upgraded)
+            blocked_msi("/fa", Path("dist/1.1.0/savecraft.msi").resolve())
+            unchanged()
+            assert healthy(upgraded_version) and linked()
+            run_setup("1.1.0", running=upgraded_version)
             eventually(linked)
             assert check_installed_marker(True) == upgraded
             assert env.read_bytes() == credentials and preserved.read_bytes() == newer.read_bytes()
@@ -466,7 +541,7 @@ def journey(server, env, folder, args):
         old_tray, _ = installed()
         server.verify = 503
         server.linked = False
-        install("/i", "1.2.0")
+        run_setup("1.2.0")
         assert check_installed_marker(True) != upgraded
         assert pending()
         assert env.read_bytes() == credentials and server.registrations == 1
@@ -486,46 +561,33 @@ def journey(server, env, folder, args):
             test_cli_uninstall(shared_env=env)
         return
 
-    # Each supported entry point must reject the *same* mismatched
-    # installation before changing its registration, profile or images.
+    # Independently reject an invalid image on a correctly registered package.
     stop_installed()
     product = check_installed_marker(True)
-    tray_image = folder / "savecraft-tray.exe"
     saved = tray_image.rename(folder / "saved-tray.exe")
-    current = Path("dist/1.2.0").resolve()
     try:
         tray_image.write_bytes(b"unrelated replacement")
-        for command in ([current / "savecraft-setup.exe", "/qn"],
-                        ["msiexec", "/fa", current / "savecraft.msi", "/qn", "/norestart"],
-                        ["msiexec", "/x", product, "/qn", "/norestart"],
-                        [daemon, "uninstall"]):
-            assert subprocess.run(command, timeout=120).returncode != 0
-            assert check_installed_marker(True) == product and env.read_bytes() == credentials
-            assert tray_image.read_bytes() == b"unrelated replacement"
-            assert not list(folder.parent.glob("Savecraft-remove-*.exe"))
-            assert not processes("savecraftd.exe") and not processes("savecraft-tray.exe")
+        check_rejections(release / "savecraft-setup.exe", release / "savecraft.msi",
+                         product, daemon, preservation_check(product))
     finally:
         saved.replace(tray_image)
-    _run_msiexec("/fa", str(current / "savecraft.msi"), "confirmed-repair")
+    _run_msiexec("/fa", str(release / "savecraft.msi"), "confirmed-repair")
     eventually(lambda: healthy("1.2.0") and linked())
     assert check_installed_marker(True) == product and env.read_bytes() == credentials
 
     # Exercise the actual HKCU commands concurrently, including duplicate login.
     stop_installed()
     # A global legacy marker from a different installation must allow login.
-    with unrelated_legacy_mutex(), winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
+    with unrelated_legacy_mutex():
         for attempt in range(2):
-            for name, exe, suffix in (("Tray", "savecraft-tray.exe", ""),
-                                      ("Daemon", "savecraftd.exe", " run")):
-                cmd = winreg.QueryValueEx(key, "Savecraft " + name)[0]
-                assert cmd.lower() == f'"{folder / exe}"{suffix}'.lower()
+            for cmd in login_commands():
                 subprocess.Popen(cmd)
         eventually(lambda: healthy("1.2.0") and linked())
     assert server.registrations == 1 and not server.unlink
     generation = api("boot")[1]["registrationId"]
     assert generation
     server.verify = 401
-    install("/repair", "1.2.0", expected="setup failed")
+    run_setup("1.2.0", expected="setup failed")
     assert server.registrations == 2 and env.read_bytes() == credentials and not server.unlink
 
     # Retry the same repair with registration restored. Only a daemon using
@@ -533,7 +595,7 @@ def journey(server, env, folder, args):
     server.replace = True
     server.linked = False
     previous = server.connection
-    install("/repair", "1.2.0")
+    run_setup("1.2.0")
     eventually(lambda: server.connection is not previous)
     show_code("JKL-012")
     replacement = env.read_bytes()
@@ -546,13 +608,13 @@ def journey(server, env, folder, args):
 
     # Leave the tray alive. Its supervisor must start the replacement process
     # with the persisted registration, without another setup or login.
-    tray, daemon = installed()
+    tray, running_daemon = installed()
     previous = server.connection
-    daemon.terminate()
-    daemon.wait(timeout=10)
+    running_daemon.terminate()
+    running_daemon.wait(timeout=10)
     eventually(lambda: server.connection is not previous and healthy("1.2.0") and linked())
     survivor, restarted = installed()
-    assert survivor == tray and restarted != daemon and restarted.ppid() == tray.pid
+    assert survivor == tray and restarted != running_daemon and restarted.ppid() == tray.pid
     assert api("boot")[1]["registrationId"] == current and env.read_bytes() == replacement
     assert server.registrations == 3 and server.rejected == 2 and not server.unlink
 
@@ -575,6 +637,7 @@ def require_disposable(argv):
     modes.add_argument("--before-login", action="store_true",
                        help="arm test_msi_install.py --after-login after converted removal")
     modes.add_argument("--foreign", action="store_true")
+    modes.add_argument("--marked-foreign", action="store_true")
     modes.add_argument("--interactive", action="store_true")
     modes.add_argument("--interrupted", action="store_true")
     modes.add_argument("--legacy", action="store_true", help="run the marked removal journey")

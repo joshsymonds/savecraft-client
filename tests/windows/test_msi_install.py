@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import winreg
@@ -233,18 +233,37 @@ def installed_processes():
 def filter_installed(rows):
     installed = {os.path.normcase(path + suffix) for path in (DAEMON_PATH, TRAY_PATH)
                  for suffix in ("", ".next.exe")}
-    owned = [row for row in rows if row["Owned"]]
-    assert all(row["ExecutablePath"] for row in owned), "Cannot verify running image"
-    return [row for row in owned if os.path.normcase(row["ExecutablePath"]) in installed]
+    assert all(row["ExecutablePath"] for row in rows), "Cannot verify running image"
+    matches = [row for row in rows if os.path.normcase(row["ExecutablePath"]) in installed]
+    assert all(row["Owned"] for row in matches), "Installed image running under a different account"
+    return matches
+
+
+def process_samples(count, interval_ms, timeout):
+    # Keep one shell, with a fresh CIM query per sample and a deadline even
+    # if a query hangs. The readiness check can close the stream early.
+    script = (f"for ($i=0; $i -lt {count}; $i++) {{ "
+              f"if ($i) {{ Start-Sleep -Milliseconds {interval_ms} }}; " + PROCESS_QUERY + "}")
+    with subprocess.Popen(shell_command(script), stdout=subprocess.PIPE, encoding="utf-8-sig") as child:
+        timer = threading.Timer(timeout, child.kill)
+        timer.start()
+        try:
+            for _ in range(count):
+                sample = child.stdout.readline()
+                assert sample, "Incomplete process observation"
+                yield filter_installed(json.loads(sample))
+            assert child.wait() == 0, "Process query failed"
+        finally:
+            timer.cancel()
+            if child.poll() is None:
+                child.kill()
 
 
 def wait_for_live_pair():
-    deadline = time.monotonic() + 75
-    while time.monotonic() < deadline:
-        rows = installed_processes()
-        if live_pair(rows):
-            return
-        time.sleep(0.5)
+    with closing(process_samples(150, 500, timeout=75)) as samples:
+        for rows in samples:
+            if live_pair(rows):
+                return
     raise AssertionError(f"Expected installed daemon run and tray after setup, saw {[r['ExecutablePath'] for r in rows]}")
 
 
@@ -346,22 +365,10 @@ def check_removed(processes=None):
 
 
 def observe_login():
-    # Keep a single shell for the 30-second window. Each fresh CIM sample
-    # triggers the same file and registry checks, including the final one.
-    script = "for ($i=0; $i -le 15; $i++) { if ($i) { Start-Sleep -Seconds 2 }; " + PROCESS_QUERY + "}"
-    with subprocess.Popen(shell_command(script), stdout=subprocess.PIPE, encoding="utf-8-sig") as child:
-        timeout = threading.Timer(30 + 16 * 15, child.kill)
-        timeout.start()
-        try:
-            for _ in range(16):
-                sample = child.stdout.readline()
-                assert sample, "Incomplete login observation"
-                check_removed(filter_installed(json.loads(sample)))
-            assert child.wait() == 0, "Login process query failed"
-        finally:
-            timeout.cancel()
-            if child.poll() is None:
-                child.kill()
+    # Repeat the file and registry checks throughout the 30-second window.
+    with closing(process_samples(16, 2000, timeout=30 + 16 * 15)) as samples:
+        for rows in samples:
+            check_removed(rows)
 
 
 def main(argv=None):

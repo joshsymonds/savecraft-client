@@ -56,6 +56,12 @@ jobs:
       - name: Add WixToolset.Util.wixext
         run: wix extension add WixToolset.Util.wixext/5.0.2
 
+      - name: Compute the current layout for all fixture binaries
+        shell: bash
+        run: |
+          layout=$(bash install/windows/layout.sh)
+          echo "SAVECRAFT_MSI_LAYOUT=$layout" >> "$GITHUB_ENV"
+
       - name: Build loopback-only MSI fixtures
         run: |
           $origin = "http://127.0.0.1:39183"
@@ -72,6 +78,13 @@ jobs:
             $signed = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
             if ($signed.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "fixture signing failed" }
           }
+          function Write-ForeignInput($original, $outputFile) {
+            # Vary only the tray component identity in a disposable WiX source.
+            $xml = [IO.File]::ReadAllText($original)
+            $changed = $xml.Replace('<Component Id="TrayExe">', '<Component Id="TrayExe" Guid="41353B86-91F4-41A3-A237-CA36D2C1451F">')
+            if ($changed -ceq $xml) { throw "missing tray component" }
+            [IO.File]::WriteAllText($outputFile, $changed)
+          }
           # Historical package with two independent WiX-generated product IDs.
           just build-daemon windows amd64 1.0.0 $origin $origin savecraft 39182 $origin
           if ($LASTEXITCODE) { throw "daemon build failed" }
@@ -82,11 +95,8 @@ jobs:
           foreach ($seed in "first","second","foreign") {
             $inputFile = $source
             if ($seed -eq "foreign") {
-              # Same UpgradeCode and installed paths, different tray component.
               $inputFile = "dist/foreign.wxs"
-              $xml = [IO.File]::ReadAllText($source)
-              $xml.Replace('<Component Id="TrayExe">', '<Component Id="TrayExe" Guid="41353B86-91F4-41A3-A237-CA36D2C1451F">') |
-                Set-Content -Encoding utf8NoBOM $inputFile
+              Write-ForeignInput $source $inputFile
             }
             wix build -arch x64 -d Version=1.0.0 `
               -d DaemonPath=dist/savecraft-daemon-windows-amd64.exe `
@@ -129,12 +139,33 @@ jobs:
             Move-Item dist/savecraft.msi,dist/savecraft-setup.exe "dist/$version/"
             (Get-FileHash dist/savecraft-tray-windows-amd64.exe).Hash |
               Set-Content -Encoding ascii "dist/$version/tray.sha256"
+            if ($version -eq "1.1.0") {
+              # Reuse the signed payloads and guard linked to the unmodified layout.
+              Write-ForeignInput install/windows/savecraft.wxs dist/marked-foreign.wxs
+              wix build -arch x64 -d Version=$version `
+                -d DaemonPath=dist/savecraft-daemon-windows-amd64.exe `
+                -d TrayPath=dist/savecraft-tray-windows-amd64.exe `
+                -o dist/marked-foreign/savecraft.msi dist/marked-foreign.wxs
+              if ($LASTEXITCODE) { throw "marked fixture failed" }
+              (Get-FileHash dist/savecraft-daemon-windows-amd64.exe).Hash |
+                Set-Content -Encoding ascii "dist/$version/daemon.sha256"
+            }
           }
 
       - uses: actions/upload-artifact@v4
         with:
           name: marked-msi
           path: dist/1.1.0/
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marked-foreign
+          path: |
+            dist/marked-foreign/savecraft.msi
+            dist/1.1.0/*.sha256
+            dist/1.2.0/savecraft-setup.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -162,6 +193,8 @@ jobs:
             destination: dist/1.1.0
           - journey: foreign
             destination: dist/1.1.0
+          - journey: marked-foreign
+            destination: dist
           - journey: interrupted
             destination: dist/1.1.0
           - journey: install-uninstall
@@ -172,11 +205,11 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: marked-msi
+          name: ${{ matrix.journey == 'marked-foreign' && 'marked-foreign' || 'marked-msi' }}
           path: ${{ matrix.destination }}
 
       - uses: actions/download-artifact@v4
-        if: matrix.journey != 'install-uninstall'
+        if: matrix.journey != 'install-uninstall' && matrix.journey != 'marked-foreign'
         with:
           name: upgrade-msis
           path: dist
@@ -197,7 +230,7 @@ jobs:
         run: python tests/windows/test_msi_setup.py --disposable
 
       - name: Exercise automatic upgrade controls
-        if: matrix.journey == 'interactive' || matrix.journey == 'interrupted' || matrix.journey == 'foreign'
+        if: matrix.journey == 'interactive' || matrix.journey == 'interrupted' || matrix.journey == 'foreign' || matrix.journey == 'marked-foreign'
         run: python tests/windows/test_msi_setup.py --disposable --${{ matrix.journey }}
 
   test-go-windows:
