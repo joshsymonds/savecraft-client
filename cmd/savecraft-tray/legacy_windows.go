@@ -3,8 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -14,15 +12,34 @@ type legacyProbe struct {
 	target string
 	marker windows.Handle
 	user   *windows.SID
-	retire bool
 }
 
-func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
+func forEachProcess(visit func(uint32, string) error) error {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return fmt.Errorf("snapshot processes: %w", err)
 	}
 	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == 0 || entry.ProcessID == windows.GetCurrentProcessId() {
+			continue
+		}
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if err := visit(entry.ProcessID, name); err != nil {
+			return err
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return fmt.Errorf("enumerate processes: %w", err)
+	}
+	return nil
+}
+
+// Legacy discovery can veto startup or maintenance. Only the MSI guard
+// can authorize a shutdown, using the verified installed image handles.
+func scanLegacyTray(target string, marker windows.Handle, installed processSet) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return fmt.Errorf("identify current user: %w", err)
@@ -33,22 +50,16 @@ func scanLegacyTray(target string, marker windows.Handle, retire bool) error {
 	if err != nil {
 		return err
 	}
-	probe := legacyProbe{target, marker, user.User.Sid, retire}
-	var entry windows.ProcessEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if entry.ProcessID == 0 || entry.ProcessID == windows.GetCurrentProcessId() {
-			continue
+	probe := legacyProbe{target, marker, user.User.Sid}
+	return forEachProcess(func(pid uint32, name string) error {
+		if installed[pid] != 0 {
+			return nil
 		}
-		name := windows.UTF16ToString(entry.ExeFile[:])
-		if checkErr := probe.inspect(entry.ProcessID, name, trays[entry.ProcessID] != 0); checkErr != nil {
-			return fmt.Errorf("inspect legacy tray (PID %d): %w", entry.ProcessID, checkErr)
+		if err := probe.inspect(pid, name, trays[pid] != 0); err != nil {
+			return fmt.Errorf("inspect legacy tray (PID %d): %w", pid, err)
 		}
-	}
-	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return fmt.Errorf("enumerate processes: %w", err)
-	}
-	return nil
+		return nil
+	})
 }
 
 func (p legacyProbe) inspect(pid uint32, name string, hasWindow bool) error {
@@ -67,7 +78,7 @@ func (p legacyProbe) inspect(pid uint32, name string, hasWindow bool) error {
 		return fmt.Errorf("open process: %w", err)
 	}
 	defer windows.CloseHandle(process)
-	own, err := p.owns(process)
+	own, err := processOwnedBy(process, p.user)
 	if err != nil || !own {
 		return err
 	}
@@ -113,23 +124,12 @@ func (p legacyProbe) checkImage(pid uint32, process windows.Handle, image string
 	if err != nil || !held {
 		return err
 	}
-	if !p.retire || !strings.EqualFold(p.target, image) {
-		return errLegacyActive
-	}
-	installed, err := os.Stat(p.target)
-	if err != nil {
-		return fmt.Errorf("stat installed tray: %w", err)
-	}
-	running, err := os.Stat(image)
-	if err != nil || !os.SameFile(installed, running) {
-		return errors.New("cannot verify running tray file")
-	}
-	return closeLegacyTray(pid, holder)
+	return errLegacyActive
 }
 
 var errLegacyActive = errors.New("earlier Savecraft tray still active")
 
-func (p legacyProbe) owns(process windows.Handle) (bool, error) {
+func processOwnedBy(process windows.Handle, user *windows.SID) (bool, error) {
 	var token windows.Token
 	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
 		return false, fmt.Errorf("open process token: %w", err)
@@ -139,7 +139,7 @@ func (p legacyProbe) owns(process windows.Handle) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("identify process owner: %w", err)
 	}
-	return owner.User.Sid.Equals(p.user), nil
+	return owner.User.Sid.Equals(user), nil
 }
 
 func legacyWindows() (map[uint32]windows.HWND, error) {
@@ -164,20 +164,33 @@ func findLegacyWindow(hwnd windows.HWND, trays *map[uint32]windows.HWND) uintptr
 
 // Use fyne.io/systray's normal Quit message. Never fall back to killing
 // by name or PID, even for a hung or cross-session predecessor.
-func closeLegacyTray(pid uint32, holder windows.Handle) error {
-	trays, err := legacyWindows()
-	if err != nil {
-		return err
+func closeInstalledTray(pid uint32, holder windows.Handle) error {
+	// A concurrent login can still be creating the hidden tray window.
+	var hwnd windows.HWND
+	for range 50 {
+		trays, err := legacyWindows()
+		if err != nil {
+			return err
+		}
+		if hwnd = trays[pid]; hwnd != 0 {
+			break
+		}
+		state, err := windows.WaitForSingleObject(holder, 100)
+		if err != nil {
+			return fmt.Errorf("wait for tray window: %w", err)
+		}
+		if state == windows.WAIT_OBJECT_0 {
+			return nil
+		}
 	}
-	hwnd := trays[pid]
 	post := windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
-	var owner uint32
-	if _, err := windows.GetWindowThreadProcessId(hwnd, &owner); err != nil || owner != pid {
-		return errors.New("cannot locate earlier tray window")
-	}
 	state, err := windows.WaitForSingleObject(holder, 0)
 	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 		return errors.New("tray changed before shutdown")
+	}
+	var owner uint32
+	if _, err := windows.GetWindowThreadProcessId(hwnd, &owner); err != nil || owner != pid {
+		return errors.New("cannot locate installed tray window")
 	}
 	const wmClose = 0x0010
 	if ok, _, postErr := post.Call(uintptr(hwnd), wmClose, 0, 0); ok == 0 {

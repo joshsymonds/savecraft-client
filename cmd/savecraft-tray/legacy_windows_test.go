@@ -32,18 +32,11 @@ func TestLegacyTrayHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(holder)
-	if err := scanLegacyTray(exe, holder, false); err != nil {
+	if err := scanLegacyTray(exe, holder, nil); err != nil {
 		t.Fatal("probe counted its own handle")
 	}
 	// The named holder must be found even before it has a window.
-	installed := filepath.Join(t.TempDir(), filepath.Base(exe))
-	data, err := os.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(installed, data, 0700); err != nil {
-		t.Fatal(err)
-	}
+	installed := copyTestImage(t, t.TempDir(), filepath.Base(exe))
 	cmd := exec.CommandContext(t.Context(), installed, "-test.run=^TestLegacyTrayHolder$")
 	cmd.Env = append(os.Environ(), "SAVECRAFT_TEST_TRAY_MUTEX="+name)
 	if output, runErr := cmd.CombinedOutput(); runErr != nil {
@@ -58,10 +51,10 @@ func testLegacyTrayProbe(t *testing.T, exe, name string) {
 		t.Fatal(openErr)
 	}
 	defer windows.CloseHandle(marker)
-	if err := scanLegacyTray(exe, marker, false); !errors.Is(err, errLegacyActive) {
+	if err := scanLegacyTray(exe, marker, nil); !errors.Is(err, errLegacyActive) {
 		t.Fatalf("missed earlier tray holding the same mutex: %v", err)
 	}
-	if err := scanLegacyTray(exe, marker, true); !errors.Is(err, errLegacyActive) {
+	if err := scanLegacyTray(exe, marker, processSet{}); !errors.Is(err, errLegacyActive) {
 		t.Fatalf("outside holder should block retirement: %v", err)
 	}
 	other, createErr := windows.CreateMutex(nil, false, nil)
@@ -69,10 +62,10 @@ func testLegacyTrayProbe(t *testing.T, exe, name string) {
 		t.Fatal(createErr)
 	}
 	defer windows.CloseHandle(other)
-	if err := scanLegacyTray(exe, other, false); err != nil {
+	if err := scanLegacyTray(exe, other, nil); err != nil {
 		t.Fatal("same image holding a different mutex blocked startup")
 	}
-	err := checkLegacyMarker(exe, true, 0, windows.ERROR_ACCESS_DENIED)
+	err := checkLegacyMarker(exe, processSet{}, 0, windows.ERROR_ACCESS_DENIED)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("expected unverified local holder to block retirement: %v", err)
 	}
@@ -83,12 +76,12 @@ func TestLegacyMarkerAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, retire := range []bool{false, true} {
-		if err := checkLegacyMarker(exe, retire, 0, windows.ERROR_ACCESS_DENIED); err != nil {
-			t.Fatalf("inaccessible marker alone blocked operation (retire=%t): %v", retire, err)
+	for _, installed := range []processSet{nil, {}} {
+		if err := checkLegacyMarker(exe, installed, 0, windows.ERROR_ACCESS_DENIED); err != nil {
+			t.Fatalf("inaccessible marker alone blocked operation: %v", err)
 		}
 	}
-	err = checkLegacyMarker(exe, true, 0, windows.ERROR_INVALID_HANDLE)
+	err = checkLegacyMarker(exe, processSet{}, 0, windows.ERROR_INVALID_HANDLE)
 	if !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
 		t.Fatalf("unexpected marker error lost: %v", err)
 	}
@@ -120,7 +113,7 @@ func TestLegacyTrayCandidates(t *testing.T) {
 }
 
 func TestRetireLegacyTrayRequiresAbsoluteTarget(t *testing.T) {
-	if err := retireLegacyTray("savecraft-tray.exe"); err == nil {
+	if err := guardInstalled(".", nil); err == nil {
 		t.Fatal("accepted relative shutdown target")
 	}
 }
@@ -146,12 +139,10 @@ func TestRetireLegacyTrayWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(marker)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	dir := t.TempDir()
+	exe := copyTestImage(t, dir, installedTrayName)
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestRetireLegacyTrayWindow$")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), key+"="+name)
@@ -183,29 +174,47 @@ func TestRetireLegacyTrayWindow(t *testing.T) {
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	// A renamed supervisor is discoverable through its window. It must
-	// block both operations without receiving the shutdown request.
+	// A supervisor outside the approved installation must block both
+	// operations without receiving the shutdown request.
 	installed := filepath.Join(t.TempDir(), "savecraft-tray.exe")
-	for _, retire := range []bool{false, true} {
-		if err := scanLegacyTray(installed, marker, retire); !errors.Is(err, errLegacyActive) {
-			t.Fatalf("missed renamed holder (retire=%t): %v", retire, err)
+	for _, approved := range []processSet{nil, {}} {
+		if err := scanLegacyTray(installed, marker, approved); !errors.Is(err, errLegacyActive) {
+			t.Fatalf("missed outside holder: %v", err)
 		}
 	}
 	foreign, err := windows.CreateWellKnownSid(windows.WinNullSid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	probe := legacyProbe{target: exe, user: foreign, marker: marker, retire: true}
+	probe := legacyProbe{target: exe, user: foreign, marker: marker}
 	if err := probe.inspect(pid, filepath.Base(exe), true); err != nil {
 		t.Fatalf("foreign user blocked retirement: %v", err)
 	}
-	if err := scanLegacyTray(exe, marker, false); !errors.Is(err, errLegacyActive) {
-		t.Fatalf("expected read-only conflict: %v", err)
-	}
-	if err := scanLegacyTray(exe, marker, true); err != nil {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := scanLegacyTray(exe, marker, false); err != nil {
+	probe.user = user.User.Sid
+	if err := probe.inspect(pid, "renamed.exe", true); !errors.Is(err, errLegacyActive) {
+		t.Fatalf("missed renamed holder with tray window: %v", err)
+	}
+	blocked := errors.New("floor check failed")
+	if err := guardInstalled(dir, func() (string, error) { return exe, blocked }); !errors.Is(err, blocked) {
+		t.Fatalf("lost guard rejection: %v", err)
+	}
+	if err := guardInstalled(dir, func() (string, error) { return "", nil }); err != nil {
+		t.Fatalf("fresh install: %v", err)
+	}
+	if err := guardInstalled(dir, func() (string, error) { return installed, nil }); err == nil {
+		t.Fatal("accepted a different installation")
+	}
+	if err := scanLegacyTray(exe, marker, nil); !errors.Is(err, errLegacyActive) {
+		t.Fatalf("unapproved shutdown: %v", err)
+	}
+	if err := guardInstalled(dir, func() (string, error) { return exe, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := scanLegacyTray(exe, marker, nil); err != nil {
 		t.Fatalf("holder survived shutdown: %v", err)
 	}
 }

@@ -258,8 +258,18 @@ func runInstaller() bool {
 		if len(os.Args) < 3 {
 			os.Exit(1)
 		}
-		target, checkErr := svcmgr.GuardMSI(appName, os.Args[3:])
-		if checkErr != nil || (target != "" && retireLegacyTray(target) != nil) {
+		base, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+		if err == nil {
+			err = guardInstalled(filepath.Join(base, "Savecraft"), func() (string, error) {
+				return svcmgr.GuardMSI(appName, os.Args[3:])
+			})
+		}
+		if errors.Is(err, errShutdown) {
+			installerError("Savecraft maintenance blocked",
+				"Could not confirm that Savecraft stopped safely. Exit Savecraft or sign out of previous "+
+					"Windows sessions, then retry under the original Windows login.")
+		}
+		if err != nil {
 			installerError(
 				"Savecraft upgrade blocked",
 				"Upgrade stopped. The previous installer may close unrelated programs. Do not uninstall. "+
