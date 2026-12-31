@@ -18,12 +18,14 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
-// PluginLoader compiles and registers a WASM plugin for a given game.
+// PluginLoader verifies and compiles before invoking a non-nil commit.
+// Failure must leave the previous module active. After commit succeeds the
+// loader must publish the compiled module without another fallible step.
 type PluginLoader interface {
-	LoadPlugin(
+	LoadPluginWithCommit(
 		ctx context.Context,
 		gameID string,
-		wasmBytes, sigBytes []byte,
+		wasmBytes, sigBytes []byte, commit func() error,
 	) error
 }
 
@@ -134,11 +136,9 @@ func (m *Manager) Manifests(
 		return m.manifest, nil
 	}
 
-	manifest, err := m.registry.FetchManifest(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("fetch manifest: %w", err)
+	if err := m.refreshManifest(ctx); err != nil {
+		return nil, err
 	}
-	m.setManifest(ctx, manifest)
 	return m.manifest, nil
 }
 
@@ -148,12 +148,11 @@ func (m *Manager) EnsurePlugin(ctx context.Context, gameID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Check local directory override first (per-game subdirectory).
-	if m.localDir != "" {
-		wasmPath := filepath.Join(m.localDir, gameID, "parser.wasm")
-		if _, err := os.Stat(wasmPath); err == nil {
-			return m.loadFromLocal(ctx, gameID, wasmPath, nil)
-		}
+	if err := validateGameID(gameID); err != nil {
+		return fmt.Errorf("unknown plugin: %s: %w", gameID, err)
+	}
+	if path := m.localOverride(gameID); path != "" {
+		return m.loadFromLocal(ctx, gameID, path, nil)
 	}
 
 	info, lookup, err := m.resolveManifestEntry(ctx, gameID)
@@ -167,159 +166,128 @@ func (m *Manager) EnsurePlugin(ctx context.Context, gameID string) error {
 		return m.loadCachedManifestFallback(ctx, gameID)
 	}
 
-	// Check cache (exact version match).
-	if m.cache.HasVersion(gameID, info.Version) {
-		outcome, cacheErr := m.loadFromCache(ctx, gameID, info)
-		if handled, resultErr := m.handleCacheOutcome(ctx, gameID, outcome, cacheErr); handled {
-			return resultErr
+	cached, readErr := m.cache.read(gameID)
+	if readErr == nil && cached.Version == info.Version {
+		if verifyErr := m.verifyPlugin(gameID, cached.wasm, cached.Signature, info.SHA256); verifyErr == nil {
+			return m.loadPlugin(ctx, gameID, cached.wasm, cached.Signature, nil)
+		} else if evictErr := m.evictFailedCache(ctx, gameID, verifyErr); evictErr != nil {
+			return evictErr
 		}
-		// Cache unreadable — fall through to download.
+		cached = generation{}
 	}
 
-	// Version differs but the binary might be identical — check SHA256.
-	if cachedHash := m.cache.SHA256(gameID); cachedHash != "" && cachedHash == info.SHA256 {
-		if updateErr := m.cache.UpdateVersion(gameID, info.Version, info.SHA256); updateErr != nil {
-			m.logger.WarnContext(ctx, "failed to update cached version",
-				slog.String("game_id", gameID),
-				slog.String("error", updateErr.Error()),
-			)
-		} else {
-			m.logger.InfoContext(ctx, "plugin binary unchanged, skipping download",
-				slog.String("game_id", gameID),
-				slog.String("version", info.Version),
-			)
-			outcome, cacheErr := m.loadFromCache(ctx, gameID, info)
-			if handled, resultErr := m.handleCacheOutcome(ctx, gameID, outcome, cacheErr); handled {
-				return resultErr
-			}
-		}
+	_, err = m.install(ctx, gameID, info, cached)
+	// On restart the registry may still offer a broken upgrade. Only the
+	// readiness path may fall back, and only to a verified older generation.
+	// Never use this for a gated, rolled back, or same-version manifest.
+	if err != nil && ctx.Err() == nil && m.canRestore(gameID, cached, info) {
+		m.logger.WarnContext(ctx, "upgrade failed, loading previous verified plugin",
+			slog.String("game_id", gameID), slog.String("version", cached.Version), slog.Any("error", err))
+		return m.loadPlugin(ctx, gameID, cached.wasm, cached.Signature, nil)
 	}
-
-	if m.isRollback(gameID, info) {
-		m.logger.WarnContext(ctx, "refusing plugin: manifest version older than cached (anti-rollback)",
-			slog.String("game_id", gameID),
-			slog.String("manifest_version", info.Version),
-		)
-		return fmt.Errorf(
-			"refusing plugin %s: manifest version %q is older than the cached version (anti-rollback)",
-			gameID, info.Version,
-		)
-	}
-
-	return m.downloadAndLoad(ctx, gameID, info)
+	return err
 }
 
-// isRollback reports whether adopting info would downgrade an already-cached
-// plugin: the signed manifest (verified upstream — its Version is authentic)
-// offers a strictly OLDER version than what is cached. First install (no
-// cache), an equal/newer version, or an identical artifact (same sha256, just
-// re-tagged) are not rollbacks. Empty/garbage manifest versions compare as
-// not-newer, so they are treated as a rollback (fail closed). This is the
-// lightweight, proportionate plugin anti-rollback (epic R8 plugin half): it
-// defends the channel/replay adversary; a local-FS attacker who can rewrite
-// the cache is out of scope by decision (sandbox + signature verification
-// cap the blast radius).
-func (m *Manager) isRollback(gameID string, info PluginInfo) bool {
-	_, _, cachedVersion, readErr := m.cache.Read(gameID)
-	if readErr != nil {
-		return false // no cached anchor — first install
-	}
-	if cachedHash := m.cache.SHA256(gameID); cachedHash != "" && cachedHash == info.SHA256 {
-		return false // identical artifact, just re-tagged — not a downgrade
-	}
-	return version.IsNewer(cachedVersion, info.Version)
+func (m *Manager) canRestore(gameID string, cached generation, info PluginInfo) bool {
+	return cached.Version != "" && version.IsNewer(info.Version, cached.Version) &&
+		cached.SHA256 != info.SHA256 && m.verifyPlugin(gameID, cached.wasm, cached.Signature, cached.SHA256) == nil
 }
 
-// CheckForUpdates compares cached versions against the manifest
-// and re-downloads stale plugins. When localDir is set, local plugins
-// are checked for on-disk changes first; remote plugins are checked after.
-func (m *Manager) CheckForUpdates(
-	ctx context.Context,
-) ([]string, error) {
+func (m *Manager) localOverride(gameID string) string {
+	if m.localDir != "" {
+		path := filepath.Join(m.localDir, gameID, "parser.wasm")
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			return path
+		}
+	}
+	return ""
+}
+
+// Activation describes a changed parser. Local overrides have no registry version.
+type Activation struct {
+	GameID  string
+	Version string
+}
+
+// ActivateAvailable treats a notification only as a hint. Refresh the signed
+// manifest under the same lock as selection and activation. An empty version
+// means no binary changed, so callers must not invalidate saves or reset timers.
+func (m *Manager) ActivateAvailable(ctx context.Context, gameID, announced string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var updated []string
-	localGames := map[string]bool{}
-
-	// Check local directory plugins for changes.
-	if m.localDir != "" {
-		localUpdated := m.checkLocalPlugins(ctx)
-		for _, gameID := range localUpdated {
-			localGames[gameID] = true
-		}
-		updated = append(updated, localUpdated...)
+	if err := validateGameID(gameID); err != nil {
+		return "", err
 	}
-
-	// Check remote plugins (skip games handled locally).
-	if m.registry != nil {
-		remoteUpdated, err := m.checkRemotePlugins(ctx, localGames)
-		if err != nil {
-			return updated, err
-		}
-		updated = append(updated, remoteUpdated...)
+	if err := m.refreshManifest(ctx); err != nil {
+		return "", err
 	}
-
-	return updated, nil
+	if m.localOverride(gameID) != "" {
+		return "", nil
+	}
+	info, ok := m.manifest[gameID]
+	if !ok || announced == "" || info.Version != announced {
+		return "", fmt.Errorf("plugin %s version %q unavailable", gameID, announced)
+	}
+	cached, err := m.cache.read(gameID)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if err == nil && !version.IsNewer(info.Version, cached.Version) {
+		return "", nil
+	}
+	changed, err := m.install(ctx, gameID, info, cached)
+	if err != nil || !changed {
+		return "", err
+	}
+	return info.Version, nil
 }
 
-// checkRemotePlugins fetches the remote manifest and re-downloads stale plugins,
-// skipping any gameIDs in the skip set (already handled locally). Must be called with mu held.
-func (m *Manager) checkRemotePlugins(
-	ctx context.Context, skip map[string]bool,
-) ([]string, error) {
+func (m *Manager) refreshManifest(ctx context.Context) error {
+	if m.registry == nil {
+		return fmt.Errorf("plugin registry not configured")
+	}
 	manifest, err := m.registry.FetchManifest(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetch manifest: %w", err)
+		return fmt.Errorf("fetch manifest: %w", err)
 	}
-	m.setManifest(ctx, manifest)
+	m.rawManifest = manifest
+	m.manifest = m.filterMinDaemonVersion(ctx, manifest)
+	return nil
+}
 
-	var updated []string
+// CheckForUpdates checks local overrides first, then installed remote plugins.
+func (m *Manager) CheckForUpdates(ctx context.Context) ([]Activation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var updated []Activation
+	if m.localDir != "" {
+		updated = m.checkLocalPlugins(ctx)
+	}
+	if m.registry == nil {
+		return updated, nil
+	}
+	if err := m.refreshManifest(ctx); err != nil {
+		return updated, err
+	}
+
 	for gameID, info := range m.manifest {
-		if skip[gameID] {
+		if validateGameID(gameID) != nil || m.localOverride(gameID) != "" {
 			continue
 		}
-
-		if m.cache.HasVersion(gameID, info.Version) {
+		cached, err := m.cache.read(gameID)
+		if err != nil || cached.Version == info.Version {
+			continue // EnsurePlugin handles first install.
+		}
+		changed, err := m.install(ctx, gameID, info, cached)
+		if err != nil {
+			m.logger.ErrorContext(ctx, "plugin update failed",
+				slog.String("game_id", gameID), slog.Any("error", err))
 			continue
 		}
-
-		// Check if we have any version cached (stale version).
-		_, _, cachedVersion, readErr := m.cache.Read(gameID)
-		if readErr != nil {
-			// Not cached at all, skip -- EnsurePlugin handles first download.
-			continue
-		}
-
-		// Binary might be identical despite version change — check SHA256.
-		if cachedHash := m.cache.SHA256(gameID); cachedHash != "" && cachedHash == info.SHA256 {
-			if updateErr := m.cache.UpdateVersion(gameID, info.Version, info.SHA256); updateErr != nil {
-				m.logger.WarnContext(ctx, "failed to update cached version",
-					slog.String("game_id", gameID),
-					slog.String("error", updateErr.Error()),
-				)
-			} else {
-				m.logger.InfoContext(ctx, "plugin binary unchanged, skipping download",
-					slog.String("game_id", gameID),
-					slog.String("from", cachedVersion),
-					slog.String("to", info.Version),
-				)
-				continue
-			}
-		}
-
-		if m.isRollback(gameID, info) {
-			m.logger.WarnContext(ctx,
-				"skipping plugin update: manifest version older than cached (anti-rollback)",
-				slog.String("game_id", gameID),
-				slog.String("from", cachedVersion),
-				slog.String("manifest_version", info.Version),
-			)
-			continue
-		}
-
-		if m.updatePlugin(ctx, gameID, info, cachedVersion) {
-			updated = append(updated, gameID)
+		if changed {
+			updated = append(updated, Activation{GameID: gameID, Version: info.Version})
 		}
 	}
 	return updated, nil
@@ -327,7 +295,7 @@ func (m *Manager) checkRemotePlugins(
 
 // checkLocalPlugins scans localDir for plugin subdirectories and reloads
 // any whose WASM file has changed since last load. Must be called with mu held.
-func (m *Manager) checkLocalPlugins(ctx context.Context) []string {
+func (m *Manager) checkLocalPlugins(ctx context.Context) []Activation {
 	entries, err := os.ReadDir(m.localDir)
 	if err != nil {
 		m.logger.WarnContext(ctx, "failed to read local plugin dir",
@@ -337,7 +305,7 @@ func (m *Manager) checkLocalPlugins(ctx context.Context) []string {
 		return nil
 	}
 
-	var updated []string
+	var updated []Activation
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -364,42 +332,9 @@ func (m *Manager) checkLocalPlugins(ctx context.Context) []string {
 			)
 			continue
 		}
-		updated = append(updated, gameID)
+		updated = append(updated, Activation{GameID: gameID})
 	}
 	return updated
-}
-
-type cacheOutcome uint8
-
-const (
-	cacheMiss cacheOutcome = iota
-	cacheVerifyFailed
-	cacheLoaderFailed
-	cacheLoaded
-)
-
-// loadFromCache verifies cached bytes before passing them to the loader.
-func (m *Manager) loadFromCache(
-	ctx context.Context, gameID string, info PluginInfo,
-) (cacheOutcome, error) {
-	wasm, sig, _, readErr := m.cache.Read(gameID)
-	if readErr != nil {
-		// A cache-read failure is not propagated: it means "cache miss",
-		// and the caller falls through to a fresh (verified) download.
-		return cacheMiss, readErr
-	}
-	if verifyErr := m.verifyPlugin(gameID, wasm, sig, info.SHA256); verifyErr != nil {
-		return cacheVerifyFailed, verifyErr
-	}
-	m.logger.InfoContext(
-		ctx, "loading plugin from cache",
-		slog.String("game_id", gameID),
-		slog.String("version", info.Version),
-	)
-	if loadErr := m.loadPlugin(ctx, gameID, wasm, sig); loadErr != nil {
-		return cacheLoaderFailed, loadErr
-	}
-	return cacheLoaded, nil
 }
 
 type manifestLookup uint8
@@ -414,11 +349,9 @@ func (m *Manager) resolveManifestEntry(
 	ctx context.Context, gameID string,
 ) (PluginInfo, manifestLookup, error) {
 	if m.manifest == nil {
-		manifest, err := m.registry.FetchManifest(ctx)
-		if err != nil {
-			return PluginInfo{}, lookupAbsent, fmt.Errorf("fetch manifest: %w", err)
+		if err := m.refreshManifest(ctx); err != nil {
+			return PluginInfo{}, lookupAbsent, err
 		}
-		m.setManifest(ctx, manifest)
 	}
 
 	info, ok := m.manifest[gameID]
@@ -431,11 +364,9 @@ func (m *Manager) resolveManifestEntry(
 	m.logger.InfoContext(ctx, "plugin not in cached manifest, re-fetching",
 		slog.String("game_id", gameID),
 	)
-	manifest, err := m.registry.FetchManifest(ctx)
-	if err != nil {
-		return PluginInfo{}, lookupAbsent, fmt.Errorf("fetch manifest: %w", err)
+	if err := m.refreshManifest(ctx); err != nil {
+		return PluginInfo{}, lookupAbsent, err
 	}
-	m.setManifest(ctx, manifest)
 
 	info, ok = m.manifest[gameID]
 	if ok {
@@ -447,16 +378,8 @@ func (m *Manager) resolveManifestEntry(
 	return PluginInfo{}, lookupAbsent, nil
 }
 
-func (m *Manager) setManifest(ctx context.Context, manifest map[string]PluginInfo) {
-	m.rawManifest = manifest
-	m.manifest = m.filterMinDaemonVersion(ctx, manifest)
-}
-
 func (m *Manager) loadCachedManifestFallback(ctx context.Context, gameID string) error {
-	if err := validateGameID(gameID); err != nil {
-		return fmt.Errorf("unknown plugin: %s", gameID)
-	}
-	wasm, sig, cachedVersion, readErr := m.cache.Read(gameID)
+	cached, readErr := m.cache.read(gameID)
 	if readErr != nil {
 		if !errors.Is(readErr, fs.ErrNotExist) {
 			m.logger.WarnContext(ctx, "failed to read cached plugin missing from manifest",
@@ -464,14 +387,14 @@ func (m *Manager) loadCachedManifestFallback(ctx context.Context, gameID string)
 		}
 		return fmt.Errorf("unknown plugin: %s", gameID)
 	}
-	if verifyErr := m.verifyPlugin(gameID, wasm, sig, m.cache.SHA256(gameID)); verifyErr != nil {
+	if verifyErr := m.verifyPlugin(gameID, cached.wasm, cached.Signature, cached.SHA256); verifyErr != nil {
 		m.logger.WarnContext(ctx, "plugin missing from manifest; cached verification failed",
 			slog.String("game_id", gameID), slog.String("error", verifyErr.Error()))
 		return fmt.Errorf("unknown plugin: %s", gameID)
 	}
 	m.logger.WarnContext(ctx, "plugin missing from manifest; loading cached",
-		slog.String("game_id", gameID), slog.String("version", cachedVersion))
-	return m.loadPlugin(ctx, gameID, wasm, sig)
+		slog.String("game_id", gameID), slog.String("version", cached.Version))
+	return m.loadPlugin(ctx, gameID, cached.wasm, cached.Signature, nil)
 }
 
 func (m *Manager) evictFailedCache(ctx context.Context, gameID string, reason error) error {
@@ -480,62 +403,48 @@ func (m *Manager) evictFailedCache(ctx context.Context, gameID string, reason er
 	return m.cache.Evict(gameID)
 }
 
-func (m *Manager) handleCacheOutcome(
-	ctx context.Context, gameID string, outcome cacheOutcome, outcomeErr error,
+// install is shared by first installs, readiness, periodic and pushed
+// updates. A re-tag must pass the same verification and activation steps,
+// but does not require a download or a rescan.
+func (m *Manager) install(
+	ctx context.Context, gameID string, info PluginInfo, cached generation,
 ) (bool, error) {
-	switch outcome {
-	case cacheMiss:
-		return false, nil
-	case cacheVerifyFailed:
-		if err := m.evictFailedCache(ctx, gameID, outcomeErr); err != nil {
-			return true, err
-		}
-		return false, nil
-	case cacheLoaderFailed:
-		return true, outcomeErr
-	case cacheLoaded:
-		return true, nil
-	}
-	return true, fmt.Errorf("unknown cache outcome: %d", outcome)
-}
-
-func (m *Manager) downloadAndLoad(
-	ctx context.Context, gameID string, info PluginInfo,
-) error {
-	m.logger.InfoContext(
-		ctx, "downloading plugin",
-		slog.String("game_id", gameID),
-		slog.String("version", info.Version),
-	)
-
-	wasm, err := m.registry.Download(ctx, info.URL)
-	if err != nil {
-		return fmt.Errorf("download plugin %s: %w", gameID, err)
-	}
-
-	sig, err := m.registry.Download(ctx, info.URL+".sig")
-	if err != nil {
-		return fmt.Errorf("download plugin sig %s: %w", gameID, err)
-	}
-
-	if verifyErr := m.verifyPlugin(gameID, wasm, sig, info.SHA256); verifyErr != nil {
-		return verifyErr
-	}
-
-	if cacheErr := m.cache.Write(gameID, info.Version, wasm, sig); cacheErr != nil {
-		m.logger.WarnContext(
-			ctx, "failed to cache plugin",
-			slog.String("game_id", gameID),
-			slog.String("error", cacheErr.Error()),
+	// A matching sidecar is only a hint. Reuse requires verified bytes,
+	// including for flat caches that predate sha256.txt. A damaged copy
+	// can be repaired by a fresh verified download.
+	retag := cached.Version != "" && (cached.SHA256 == "" || cached.SHA256 == info.SHA256) &&
+		m.verifyPlugin(gameID, cached.wasm, cached.Signature, info.SHA256) == nil
+	if !retag && version.IsNewer(cached.Version, info.Version) {
+		return false, fmt.Errorf(
+			"refusing plugin %s: manifest version %q is older than the cached version (anti-rollback)",
+			gameID, info.Version,
 		)
 	}
 
-	m.logger.InfoContext(
-		ctx, "loading plugin",
-		slog.String("game_id", gameID),
-		slog.String("version", info.Version),
-	)
-	return m.loadPlugin(ctx, gameID, wasm, sig)
+	wasm, sig := cached.wasm, cached.Signature
+	if !retag {
+		var err error
+		wasm, err = m.registry.Download(ctx, info.URL)
+		if err != nil {
+			return false, fmt.Errorf("download plugin %s: %w", gameID, err)
+		}
+		sig, err = m.registry.Download(ctx, info.URL+".sig")
+		if err != nil {
+			return false, fmt.Errorf("download plugin sig %s: %w", gameID, err)
+		}
+		if verifyErr := m.verifyPlugin(gameID, wasm, sig, info.SHA256); verifyErr != nil {
+			return false, verifyErr
+		}
+	}
+	stage, err := m.cache.stage(gameID, generation{info.Version, info.SHA256, sig, wasm})
+	if err != nil {
+		return false, err
+	}
+	defer stage.discard()
+	if loadErr := m.loadPlugin(ctx, gameID, wasm, sig, stage.promote); loadErr != nil {
+		return false, loadErr
+	}
+	return !retag, nil
 }
 
 func (m *Manager) verifyPlugin(
@@ -560,74 +469,15 @@ func (m *Manager) verifyPlugin(
 	return nil
 }
 
-func (m *Manager) updatePlugin(
-	ctx context.Context,
-	gameID string,
-	info PluginInfo,
-	cachedVersion string,
-) bool {
-	m.logger.InfoContext(ctx, "updating plugin",
-		slog.String("game_id", gameID),
-		slog.String("from", cachedVersion),
-		slog.String("to", info.Version),
-	)
-
-	wasm, dlErr := m.registry.Download(ctx, info.URL)
-	if dlErr != nil {
-		m.logger.ErrorContext(
-			ctx, "failed to download update",
-			slog.String("game_id", gameID),
-			slog.String("error", dlErr.Error()),
-		)
-		return false
-	}
-
-	sig, dlErr := m.registry.Download(ctx, info.URL+".sig")
-	if dlErr != nil {
-		m.logger.ErrorContext(
-			ctx, "failed to download update sig",
-			slog.String("game_id", gameID),
-			slog.String("error", dlErr.Error()),
-		)
-		return false
-	}
-
-	if verifyErr := m.verifyPlugin(gameID, wasm, sig, info.SHA256); verifyErr != nil {
-		m.logger.ErrorContext(
-			ctx, "update verification failed",
-			slog.String("game_id", gameID),
-			slog.String("error", verifyErr.Error()),
-		)
-		return false
-	}
-
-	if writeErr := m.cache.Write(gameID, info.Version, wasm, sig); writeErr != nil {
-		m.logger.ErrorContext(
-			ctx, "failed to cache update",
-			slog.String("game_id", gameID),
-			slog.String("error", writeErr.Error()),
-		)
-		return false
-	}
-
-	if loadErr := m.loadPlugin(ctx, gameID, wasm, sig); loadErr != nil {
-		m.logger.ErrorContext(
-			ctx, "failed to load update",
-			slog.String("game_id", gameID),
-			slog.String("error", loadErr.Error()),
-		)
-		return false
-	}
-
-	return true
-}
-
 func (m *Manager) loadPlugin(
-	ctx context.Context, gameID string, wasm, sig []byte,
+	ctx context.Context, gameID string, wasm, sig []byte, commit func() error,
 ) error {
-	if err := m.loader.LoadPlugin(ctx, gameID, wasm, sig); err != nil {
+	if err := m.loader.LoadPluginWithCommit(ctx, gameID, wasm, sig, commit); err != nil {
 		return fmt.Errorf("load plugin %s: %w", gameID, err)
 	}
+	// A successful local load records its own hash below. A remote load
+	// must not suppress a later reappearance of the same local override.
+	delete(m.localHashes, gameID)
 	return nil
 }
 
@@ -673,7 +523,7 @@ func (m *Manager) loadFromLocal(
 		slog.String("game_id", gameID),
 		slog.String("path", wasmPath),
 	)
-	if loadErr := m.loadPlugin(ctx, gameID, wasm, sig); loadErr != nil {
+	if loadErr := m.loadPlugin(ctx, gameID, wasm, sig, nil); loadErr != nil {
 		return loadErr
 	}
 

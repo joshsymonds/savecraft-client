@@ -197,7 +197,8 @@ type FS interface {
 // PluginManager handles plugin download, verification, caching, and loading.
 type PluginManager interface {
 	EnsurePlugin(ctx context.Context, gameID string) error
-	CheckForUpdates(ctx context.Context) ([]string, error)
+	CheckForUpdates(ctx context.Context) ([]pluginmgr.Activation, error)
+	ActivateAvailable(ctx context.Context, gameID, announced string) (string, error)
 	Manifests(ctx context.Context) (map[string]pluginmgr.PluginInfo, error)
 }
 
@@ -533,7 +534,7 @@ func (d *Daemon) ApplyPendingUpdate(ctx context.Context) {
 }
 
 // UpdatePlugins triggers an immediate plugin update check and returns
-// the list of updated game IDs. It also resets the periodic update timer.
+// the list of updated game IDs. Only a changed parser resets the periodic timer.
 // Called by the local API endpoint handler.
 func (d *Daemon) UpdatePlugins(ctx context.Context) ([]string, error) {
 	if d.plugins == nil {
@@ -541,34 +542,38 @@ func (d *Daemon) UpdatePlugins(ctx context.Context) ([]string, error) {
 	}
 
 	updated, err := d.plugins.CheckForUpdates(ctx)
+	var gameIDs []string
+	for _, update := range updated {
+		d.pluginActivated(ctx, update)
+		gameIDs = append(gameIDs, update.GameID)
+	}
+	if len(updated) != 0 {
+		d.resetPluginTimer()
+	}
 	if err != nil {
-		return nil, fmt.Errorf("check for updates: %w", err)
+		return gameIDs, fmt.Errorf("check for updates: %w", err)
 	}
+	return gameIDs, nil
+}
 
-	for _, gameID := range updated {
-		d.sendMessage(ctx, &pb.Message{
-			Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
-				GameId:  gameID,
-				Version: "", // version is logged by pluginmgr; proto field is informational
-			}},
-		})
-
-		// Re-parse tracked saves with the updated plugin.
-		d.mu.RLock()
-		gameCfg, ok := d.cfg.Games[gameID]
-		d.mu.RUnlock()
-		if ok {
-			d.pluginChanged(ctx, gameID, gameCfg)
-		}
-	}
-
-	// Signal the event loop to reset the periodic timer (non-blocking).
+func (d *Daemon) resetPluginTimer() {
 	select {
 	case d.pluginUpdateResetCh <- struct{}{}:
 	default:
 	}
+}
 
-	return updated, nil
+func (d *Daemon) pluginActivated(ctx context.Context, update pluginmgr.Activation) {
+	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
+		GameId:  update.GameID,
+		Version: update.Version,
+	}}})
+	d.mu.RLock()
+	gameCfg, ok := d.cfg.Games[update.GameID]
+	d.mu.RUnlock()
+	if ok {
+		d.pluginChanged(ctx, update.GameID, gameCfg)
+	}
 }
 
 // gameName returns the display name for a game, falling back to the raw gameID.
@@ -855,33 +860,17 @@ func (d *Daemon) applyDaemonUpdate(ctx context.Context, result *CheckResult) {
 
 func (d *Daemon) checkPluginUpdates(ctx context.Context) {
 	updated, err := d.plugins.CheckForUpdates(ctx)
-	if err != nil {
-		d.sendMessage(
-			ctx,
-			&pb.Message{
-				Payload: &pb.Message_PluginUpdateCheckFailed{PluginUpdateCheckFailed: &pb.PluginUpdateCheckFailed{
-					Message: err.Error(),
-				}},
-			},
-		)
-		return
+	for _, update := range updated {
+		d.log.InfoContext(ctx, "plugin updated", slog.String("game_id", update.GameID),
+			slog.String("version", update.Version))
+		d.pluginActivated(ctx, update)
 	}
-	for _, gameID := range updated {
-		d.log.InfoContext(
-			ctx,
-			"plugin updated",
-			slog.String("game", d.gameName(ctx, gameID)),
-			slog.String("game_id", gameID),
-		)
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
-			GameId: gameID,
-		}}})
-		d.mu.RLock()
-		gameCfg, ok := d.cfg.Games[gameID]
-		d.mu.RUnlock()
-		if ok {
-			d.pluginChanged(ctx, gameID, gameCfg)
-		}
+	if err != nil {
+		d.sendMessage(ctx, &pb.Message{
+			Payload: &pb.Message_PluginUpdateCheckFailed{PluginUpdateCheckFailed: &pb.PluginUpdateCheckFailed{
+				Message: err.Error(),
+			}},
+		})
 	}
 }
 
@@ -897,19 +886,7 @@ func (d *Daemon) handlePluginReload(ctx context.Context, gameID string) {
 		return
 	}
 
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
-		GameId: gameID,
-	}}})
-
-	// Re-parse tracked saves for this game.
-	d.mu.RLock()
-	gameCfg, ok := d.cfg.Games[gameID]
-	d.mu.RUnlock()
-	if !ok {
-		return
-	}
-
-	d.pluginChanged(ctx, gameID, gameCfg)
+	d.pluginActivated(ctx, pluginmgr.Activation{GameID: gameID})
 }
 
 // pluginChanged invalidates all state derived from a changed plugin, then
@@ -2199,7 +2176,8 @@ func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvaila
 		slog.String("version", msg.Version),
 	)
 
-	if err := d.plugins.EnsurePlugin(ctx, msg.GameId); err != nil {
+	activated, err := d.plugins.ActivateAvailable(ctx, msg.GameId, msg.Version)
+	if err != nil {
 		d.log.ErrorContext(ctx, "failed to download plugin",
 			slog.String("game_id", msg.GameId),
 			slog.String("error", err.Error()),
@@ -2213,24 +2191,11 @@ func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvaila
 		return
 	}
 
-	d.sendMessage(ctx, &pb.Message{
-		Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
-			GameId:  msg.GameId,
-			Version: msg.Version,
-		}},
-	})
-	d.mu.RLock()
-	gameCfg, ok := d.cfg.Games[msg.GameId]
-	d.mu.RUnlock()
-	if ok {
-		d.pluginChanged(ctx, msg.GameId, gameCfg)
+	if activated == "" {
+		return
 	}
-
-	// Reset the periodic update timer.
-	select {
-	case d.pluginUpdateResetCh <- struct{}{}:
-	default:
-	}
+	d.pluginActivated(ctx, pluginmgr.Activation{GameID: msg.GameId, Version: activated})
+	d.resetPluginTimer()
 }
 
 func (d *Daemon) handleSourceLinked(ctx context.Context) {

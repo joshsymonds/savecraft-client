@@ -178,12 +178,15 @@ func TestCache_UpdateVersion(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	newHash := "deadbeef"
+	if err := cache.UpdateVersion("d2r", "2.0.0", "deadbeef"); err == nil || !cache.HasVersion("d2r", "1.0.0") {
+		t.Fatal("invalid retag changed the cache or succeeded")
+	}
+	newHash := fmt.Sprintf("%x", sha256.Sum256(wasm))
 	if err := cache.UpdateVersion("d2r", "2.0.0", newHash); err != nil {
 		t.Fatalf("UpdateVersion: %v", err)
 	}
 
-	// version.txt updated
+	// The version advances.
 	if !cache.HasVersion("d2r", "2.0.0") {
 		t.Error("version should be 2.0.0 after UpdateVersion")
 	}
@@ -191,12 +194,12 @@ func TestCache_UpdateVersion(t *testing.T) {
 		t.Error("version should no longer be 1.0.0")
 	}
 
-	// sha256.txt updated
+	// The digest still describes the original binary.
 	if got := cache.SHA256("d2r"); got != newHash {
 		t.Errorf("SHA256 = %q, want %q", got, newHash)
 	}
 
-	// wasm and sig unchanged
+	// The WASM and signature remain unchanged.
 	gotWasm, gotSig, _, err := cache.Read("d2r")
 	if err != nil {
 		t.Fatalf("Read: %v", err)
@@ -242,5 +245,77 @@ func TestDefaultCacheDir_XDGDataHome_Staging(t *testing.T) {
 	want := "/tmp/xdg-test/savecraft-staging/plugins"
 	if got != want {
 		t.Errorf("DefaultCacheDir = %q, want %q", got, want)
+	}
+}
+
+func writeFlatCache(t *testing.T, dir, gameID, version string, wasm, sig []byte) {
+	t.Helper()
+	path := filepath.Join(dir, gameID)
+	if err := os.MkdirAll(path, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"parser.wasm": wasm, "parser.wasm.sig": sig,
+		"version.txt": []byte(version + "\n"), "sha256.txt": fmt.Appendf(nil, "%x\n", sha256.Sum256(wasm)),
+	} {
+		if err := os.WriteFile(filepath.Join(path, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCache_InterruptedPromotion(t *testing.T) {
+	for _, layout := range []string{"first install", "legacy", "current"} {
+		t.Run(layout, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := NewCache(dir)
+			old, sig := []byte("old"), []byte("old signature")
+			switch layout {
+			case "legacy":
+				writeFlatCache(t, dir, "game", "1", old, sig)
+			case "current":
+				if err := cache.Write("game", "1", old, sig); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkPrevious := func() {
+				t.Helper()
+				g, err := NewCache(dir).read("game")
+				if layout == "first install" {
+					if err == nil {
+						t.Fatal("unpublished install visible after restart")
+					}
+					return
+				}
+				if err != nil || g.Version != "1" || string(g.wasm) != "old" ||
+					string(g.Signature) != "old signature" || g.SHA256 != fmt.Sprintf("%x", sha256.Sum256(old)) {
+					t.Fatalf("previous generation changed: %+v, %v", g, err)
+				}
+			}
+			next := generation{Version: "2", wasm: []byte("new"), Signature: []byte("new signature"),
+				SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("new")))}
+			stage, err := cache.stage("game", next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPrevious()
+			if err := os.Truncate(stage.path, 5); err != nil {
+				t.Fatal(err)
+			}
+			checkPrevious()
+			stage.discard()
+			if err := stage.promote(); err == nil {
+				t.Fatal("promoting missing stage succeeded")
+			}
+			checkPrevious()
+			if err := cache.Write("game", "2", next.wasm, next.Signature); err != nil {
+				t.Fatal(err)
+			}
+			g, err := NewCache(dir).read("game")
+			if err != nil || g.Version != "2" || g.SHA256 != next.SHA256 ||
+				string(g.wasm) != "new" || string(g.Signature) != "new signature" {
+				t.Fatalf("replacement: %+v, %v", g, err)
+			}
+		})
 	}
 }

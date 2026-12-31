@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,8 +97,10 @@ func WithParseTimeout(d time.Duration) Option {
 // It satisfies the daemon.Runner interface.
 type WazeroRunner struct {
 	runtime        wazero.Runtime
-	modules        map[string]wazero.CompiledModule
-	mu             sync.RWMutex
+	modules        map[string]*pluginModule
+	mu             sync.Mutex
+	busy           sync.WaitGroup
+	closed         bool
 	counter        atomic.Uint64
 	verifier       func(wasmBytes, sigBytes []byte) error
 	maxMemoryPages uint32
@@ -108,7 +111,7 @@ type WazeroRunner struct {
 // WASI snapshot preview1 support.
 func NewWazeroRunner(ctx context.Context, opts ...Option) (*WazeroRunner, error) {
 	wr := &WazeroRunner{
-		modules:        make(map[string]wazero.CompiledModule),
+		modules:        make(map[string]*pluginModule),
 		maxMemoryPages: defaultMaxMemoryPages,
 		parseTimeout:   defaultParseTimeout,
 	}
@@ -138,9 +141,41 @@ func NewWazeroRunner(ctx context.Context, opts ...Option) (*WazeroRunner, error)
 	return wr, nil
 }
 
-// LoadPlugin compiles a WASM binary and registers it for the given game ID.
-// When a verifier is configured, sigBytes must contain a valid Ed25519 signature.
+// The map and each in-flight Run own one reference. A swap must not
+// close a compiled module between lookup and instantiation.
+type pluginModule struct {
+	compiled wazero.CompiledModule
+	refs     atomic.Int64
+}
+
+func (m *pluginModule) release(ctx context.Context) {
+	if m.refs.Add(-1) == 0 {
+		if err := m.compiled.Close(context.WithoutCancel(ctx)); err != nil {
+			slog.Default().WarnContext(ctx, "failed to close compiled plugin", slog.Any("error", err))
+		}
+	}
+}
+
+// LoadPlugin compiles and immediately registers a WASM binary.
 func (wr *WazeroRunner) LoadPlugin(ctx context.Context, gameID string, wasmBytes, sigBytes []byte) error {
+	return wr.LoadPluginWithCommit(ctx, gameID, wasmBytes, sigBytes, nil)
+}
+
+// LoadPluginWithCommit verifies and compiles while the old parser remains
+// available. Under the lookup lock, commit publishes the staged cache. Once
+// it succeeds only a non-failing pointer swap remains.
+func (wr *WazeroRunner) LoadPluginWithCommit(
+	ctx context.Context, gameID string, wasmBytes, sigBytes []byte, commit func() error,
+) error {
+	wr.mu.Lock()
+	if wr.closed {
+		wr.mu.Unlock()
+		return errors.New("runner closed")
+	}
+	wr.busy.Add(1)
+	wr.mu.Unlock()
+	defer wr.busy.Done()
+
 	if wr.verifier != nil {
 		if err := wr.verifier(wasmBytes, sigBytes); err != nil {
 			return fmt.Errorf("verify plugin %s: %w", gameID, err)
@@ -150,9 +185,28 @@ func (wr *WazeroRunner) LoadPlugin(ctx context.Context, gameID string, wasmBytes
 	if err != nil {
 		return fmt.Errorf("compile plugin %s: %w", gameID, err)
 	}
+	next := &pluginModule{compiled: compiled}
+	next.refs.Store(1)
+
 	wr.mu.Lock()
-	wr.modules[gameID] = compiled
-	wr.mu.Unlock()
+	defer wr.mu.Unlock()
+	switch {
+	case wr.closed:
+		err = errors.New("runner closed")
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case commit != nil:
+		err = commit()
+	}
+	if err != nil {
+		next.release(ctx)
+		return fmt.Errorf("activate plugin %s: %w", gameID, err)
+	}
+	old := wr.modules[gameID]
+	wr.modules[gameID] = next
+	if old != nil {
+		old.release(ctx)
+	}
 	return nil
 }
 
@@ -165,12 +219,17 @@ func (wr *WazeroRunner) Run(
 	saveBytes []byte,
 	onStatus func(string),
 ) (*daemon.GameState, error) {
-	wr.mu.RLock()
-	compiled, ok := wr.modules[gameID]
-	wr.mu.RUnlock()
-	if !ok {
+	wr.mu.Lock()
+	module := wr.modules[gameID]
+	if wr.closed || module == nil {
+		wr.mu.Unlock()
 		return nil, fmt.Errorf("no plugin loaded for game %s", gameID)
 	}
+	wr.busy.Add(1)
+	module.refs.Add(1)
+	wr.mu.Unlock()
+	defer wr.busy.Done()
+	defer module.release(ctx)
 
 	stdoutR, stdoutW := io.Pipe()
 	var stderr bytes.Buffer
@@ -199,7 +258,7 @@ func (wr *WazeroRunner) Run(
 	runCtx, cancel := context.WithTimeout(ctx, wr.parseTimeout)
 	defer cancel()
 
-	mod, instantiateErr := wr.runtime.InstantiateModule(runCtx, compiled, config)
+	mod, instantiateErr := wr.runtime.InstantiateModule(runCtx, module.compiled, config)
 	if err := stdoutW.Close(); err != nil {
 		return nil, fmt.Errorf("close stdout pipe: %w", err)
 	}
@@ -361,7 +420,18 @@ func (s *pluginLineSplitter) consumeLineTooLong() bool {
 
 // Close shuts down the wazero runtime.
 func (wr *WazeroRunner) Close(ctx context.Context) error {
-	if err := wr.runtime.Close(ctx); err != nil {
+	wr.mu.Lock()
+	wr.closed = true
+	wr.mu.Unlock()
+	wr.busy.Wait()
+
+	wr.mu.Lock()
+	defer wr.mu.Unlock()
+	for _, m := range wr.modules {
+		m.release(ctx)
+	}
+	clear(wr.modules)
+	if err := wr.runtime.Close(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("close wazero runtime: %w", err)
 	}
 	return nil

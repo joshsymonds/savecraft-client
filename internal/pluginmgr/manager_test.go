@@ -50,8 +50,8 @@ type fakeLoader struct {
 	mu          sync.Mutex
 }
 
-func (l *fakeLoader) LoadPlugin(
-	_ context.Context, gameID string, wasm, _ []byte,
+func (l *fakeLoader) LoadPluginWithCommit(
+	_ context.Context, gameID string, wasm, _ []byte, commit func() error,
 ) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -64,6 +64,9 @@ func (l *fakeLoader) LoadPlugin(
 		if err, ok := l.loadErr[gameID]; ok {
 			return err
 		}
+	}
+	if commit != nil {
+		return commit()
 	}
 	return nil
 }
@@ -512,15 +515,20 @@ func TestEnsurePlugin_LoaderError(t *testing.T) {
 	loader := &fakeLoader{
 		loadErr: map[string]error{"d2r": fmt.Errorf("compilation failed")},
 	}
-	mgr := NewManager(
-		reg, NewCache(t.TempDir()), loader, pub, testLogger(),
-	)
-	err := mgr.EnsurePlugin(context.Background(), "d2r")
-	if err == nil {
-		t.Fatal("expected error when loader fails")
+	dir := t.TempDir()
+	cache := NewCache(dir)
+	mgr := NewManager(reg, cache, loader, pub, testLogger())
+	err := mgr.EnsurePlugin(t.Context(), "d2r")
+	if err == nil || !strings.Contains(err.Error(), "compilation failed") {
+		t.Fatalf("error = %v, want compilation failure", err)
 	}
-	if !strings.Contains(err.Error(), "compilation failed") {
-		t.Errorf("error = %v, want to contain 'compilation failed'", err)
+	entries, readErr := os.ReadDir(filepath.Join(dir, "d2r"))
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("failed first install left files: %v, %v", entries, readErr)
+	}
+	loader.loadErr = nil
+	if err := mgr.EnsurePlugin(t.Context(), "d2r"); err != nil || !cache.HasVersion("d2r", "1.0.0") {
+		t.Fatalf("retry failed: %v", err)
 	}
 }
 
@@ -1011,7 +1019,7 @@ func TestCheckForUpdates_StaleVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckForUpdates: %v", err)
 	}
-	if len(updated) != 1 || updated[0] != "d2r" {
+	if len(updated) != 1 || updated[0].GameID != "d2r" {
 		t.Errorf("updated = %v, want [d2r]", updated)
 	}
 	if !cache.HasVersion("d2r", "2.0.0") {
@@ -1220,7 +1228,7 @@ func TestCheckForUpdates_SHA256MismatchDownloads(t *testing.T) {
 	}
 
 	// Should be in updated list.
-	if len(updated) != 1 || updated[0] != "d2r" {
+	if len(updated) != 1 || updated[0].GameID != "d2r" {
 		t.Errorf("updated = %v, want [d2r]", updated)
 	}
 
@@ -1254,7 +1262,7 @@ func TestCheckForUpdates_LocalPluginChanged(t *testing.T) {
 		t.Fatalf("CheckForUpdates: %v", err)
 	}
 
-	if len(updated) != 1 || updated[0] != "d2r" {
+	if len(updated) != 1 || updated[0].GameID != "d2r" {
 		t.Errorf("updated = %v, want [d2r]", updated)
 	}
 
@@ -1375,7 +1383,7 @@ func TestCheckForUpdates_LocalAndRemoteMixed(t *testing.T) {
 
 	got := map[string]bool{}
 	for _, g := range updated {
-		got[g] = true
+		got[g.GameID] = true
 	}
 	if !got["d2r"] {
 		t.Error("d2r should be in updated list (local changed)")
@@ -1561,9 +1569,7 @@ func TestEnsurePlugin_MissingFromManifest_CorruptCache_Fails(t *testing.T) {
 			sig, _ := signAndHash(t, priv, wasm)
 			dir := t.TempDir()
 			cache := NewCache(dir)
-			if err := cache.Write("d2r", "1.0.0", wasm, sig); err != nil {
-				t.Fatal(err)
-			}
+			writeFlatCache(t, dir, "d2r", "1.0.0", wasm, sig)
 			tc.corrupt(t, dir)
 			loader := &fakeLoader{}
 			mgr := NewManager(&fakeRegistry{manifest: map[string]PluginInfo{}}, cache, loader, pub, testLogger())
@@ -1984,8 +1990,8 @@ func TestCheckForUpdates_MinDaemonVersionGuard_ExcludesGatedPlugin(t *testing.T)
 	if err != nil {
 		t.Fatalf("CheckForUpdates: %v", err)
 	}
-	for _, gameID := range updated {
-		if gameID == "palworld" {
+	for _, update := range updated {
+		if update.GameID == "palworld" {
 			t.Error("palworld should not appear in CheckForUpdates: gated by min_daemon_version")
 		}
 	}
@@ -2019,5 +2025,131 @@ func TestEnsurePlugin_MinDaemonVersionGuard_FailsSafeForGatedPlugin(t *testing.T
 	}
 	if err := mgr.EnsurePlugin(context.Background(), "d2r"); err != nil {
 		t.Errorf("EnsurePlugin(d2r) should be unaffected by the palworld guard: %v", err)
+	}
+}
+
+func TestRetagRequiresVerifiedSuccessfulLoad(t *testing.T) {
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("unchanged")
+	sig, hash := signAndHash(t, priv, wasm)
+	dir := t.TempDir()
+	cache := NewCache(dir)
+	reg := &countingRegistry{fakeRegistry: fakeRegistry{manifest: map[string]PluginInfo{
+		"game": {Version: "2", SHA256: hash, URL: pluginURL},
+	}}}
+	loader := &fakeLoader{loadErr: map[string]error{"game": fmt.Errorf("transient failure")}}
+	mgr := NewManager(reg, cache, loader, pub, testLogger())
+	check := func(wantVersion string, loads int) {
+		t.Helper()
+		changed, err := mgr.CheckForUpdates(t.Context())
+		if err != nil || len(changed) != 0 || !cache.HasVersion("game", wantVersion) ||
+			reg.downloadCount != 0 || len(loader.loaded) != loads {
+			t.Fatalf(
+				"updates=%v err=%v downloads=%d loads=%v want version %s",
+				changed,
+				err,
+				reg.downloadCount,
+				loader.loaded,
+				wantVersion,
+			)
+		}
+	}
+	writeFlatCache(t, dir, "game", "1", wasm, []byte("invalid signature"))
+	changed, err := mgr.CheckForUpdates(t.Context())
+	if err != nil || len(changed) != 0 || len(loader.loaded) != 0 || !cache.HasVersion("game", "1") ||
+		reg.downloadCount != 1 {
+		t.Fatal("invalid signature must force a fresh download and preserve the old version on failure")
+	}
+	reg.downloadCount = 0
+	writeFlatCache(t, dir, "game", "1", wasm, sig)
+	check("1", 1)
+	loader.loadErr = nil
+	check("2", 2)
+	check("2", 2)
+}
+
+func TestRemoteUpdatesRespectUnchangedAndFailedOverrides(t *testing.T) {
+	pub, priv := generateTestKeys(t)
+	remote := []byte("remote")
+	sig, hash := signAndHash(t, priv, remote)
+	reg := &countingRegistry{fakeRegistry: fakeRegistry{
+		manifest: map[string]PluginInfo{"game": {Version: "2", SHA256: hash, URL: pluginURL}},
+		files:    map[string][]byte{pluginURL: remote, pluginURL + ".sig": sig},
+	}}
+	cache := NewCache(t.TempDir())
+	if err := cache.Write("game", "1", []byte("old"), signing.Sign(priv, []byte("old"))); err != nil {
+		t.Fatal(err)
+	}
+	loader := &fakeLoader{}
+	mgr := NewManager(reg, cache, loader, pub, testLogger())
+	local := t.TempDir()
+	mgr.SetLocalDir(local)
+	gameDir := filepath.Join(local, "game")
+	writeSignedLocal(t, gameDir, priv, []byte("local"))
+	if err := mgr.EnsurePlugin(t.Context(), "game"); err != nil {
+		t.Fatal(err)
+	}
+	for _, broken := range []bool{false, true} {
+		if broken {
+			if err := os.WriteFile(
+				filepath.Join(gameDir, "parser.wasm"),
+				[]byte("unsigned change"),
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if changed, err := mgr.CheckForUpdates(t.Context()); err != nil || len(changed) != 0 {
+			t.Fatalf("periodic check: %v, %v", changed, err)
+		}
+		if activated, err := mgr.ActivateAvailable(t.Context(), "game", "2"); err != nil || activated != "" {
+			t.Fatalf("notification: %q, %v", activated, err)
+		}
+	}
+	if len(loader.loaded) != 1 || reg.downloadCount != 0 || !cache.HasVersion("game", "1") {
+		t.Fatal("remote update superseded local override")
+	}
+}
+
+func TestEnsurePlugin_StagingFailureDoesNotLoad(t *testing.T) {
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("new")
+	sig, hash := signAndHash(t, priv, wasm)
+	reg := &fakeRegistry{
+		manifest: map[string]PluginInfo{"game": {Version: "1", SHA256: hash, URL: pluginURL}},
+		files:    map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig},
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "game"), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader := &fakeLoader{}
+	mgr := NewManager(reg, NewCache(dir), loader, pub, testLogger())
+	if err := mgr.EnsurePlugin(t.Context(), "game"); err == nil || len(loader.loaded) != 0 {
+		t.Fatalf("staging failure: err=%v, loads=%v", err, loader.loaded)
+	}
+}
+
+func TestEnsurePlugin_RejectsCorruptGenerationOnFallback(t *testing.T) {
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("signed")
+	sig, hash := signAndHash(t, priv, wasm)
+	for _, corrupt := range []generation{
+		{Version: "1", SHA256: "wrong", Signature: sig, wasm: wasm},
+		{Version: "1", SHA256: hash, Signature: []byte("wrong"), wasm: wasm},
+	} {
+		cache := NewCache(t.TempDir())
+		stage, err := cache.stage("game", corrupt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stage.promote(); err != nil {
+			t.Fatal(err)
+		}
+		loader := &fakeLoader{}
+		mgr := NewManager(&fakeRegistry{manifest: map[string]PluginInfo{}}, cache, loader, pub, testLogger())
+		if err := mgr.EnsurePlugin(t.Context(), "game"); err == nil || len(loader.loaded) != 0 {
+			t.Fatalf("invalid cached generation accepted: %+v", corrupt)
+		}
 	}
 }
