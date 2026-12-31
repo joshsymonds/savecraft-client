@@ -604,6 +604,7 @@ func TestRemovalMetadata(t *testing.T) {
 }
 
 func TestRemovalMountedConfig(t *testing.T) {
+	const denied = "bind mount unavailable in user namespace"
 	if os.Getenv("SAVECRAFT_TEST_MOUNT_NAMESPACE") == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -621,6 +622,9 @@ func TestRemovalMountedConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mount fixture: %v\n%s", err, out)
 		}
+		if strings.Contains(string(out), denied) {
+			t.Skip(denied)
+		}
 		return
 	}
 	cfg, p := removalFixture(t)
@@ -629,6 +633,10 @@ func TestRemovalMountedConfig(t *testing.T) {
 	const content = "SAVECRAFT_SERVER_URL=https://127.0.0.1:1\n"
 	writeFixture(t, env, content)
 	if err := unix.Mount(other, p.ConfigDir, "", unix.MS_BIND, ""); err != nil {
+		// A runner may allow CLONE_NEWUSER but deny the bind mount itself.
+		if errors.Is(err, os.ErrPermission) {
+			t.Skip(denied)
+		}
 		t.Fatal(err)
 	}
 	defer unix.Unmount(p.ConfigDir, 0)

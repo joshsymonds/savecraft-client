@@ -15,8 +15,13 @@ function Read-Rows($db, $sql) {
     # Windows PowerShell emits COM void returns into the output pipeline.
     [void]$view.Execute()
     while ($row = $view.Fetch()) {
-        $values = for ($i=1; $i -le $row.FieldCount; $i++) { $row.StringData($i) }
-        $values -join [char]31
+        # Nullable MSI fields still occupy a column. Keep their positions
+        # independent of how Windows PowerShell enumerates a null COM result.
+        $values = [string[]]::new($row.FieldCount)
+        for ($i=1; $i -le $values.Length; $i++) {
+            $values[$i-1] = [string]$row.StringData($i)
+        }
+        [string]::Join([string][char]31, $values)
     }
     [void]$view.Close()
 }
@@ -53,7 +58,10 @@ function Get-Layout($db, $legacy, $reference) {
         $sql = "SELECT ``$fields`` FROM ``$table``"
         foreach ($row in (Read-Rows $db $sql)) {
             $parts = $row.Split([char]31)
-            if ($parts.Length -ne $tables[$table].Split(',').Length -or $row.Contains("`n")) { throw 'invalid row' }
+            $columns = $tables[$table].Split(',').Length
+            if ($parts.Length -ne $columns -or $row.Contains("`n")) {
+                throw "invalid $table row ($($parts.Length) fields, expected $columns)"
+            }
             if ($legacy -and $reference -and
                 ($parts[0] -in 'ScopedRemovalMarker','SavecraftScopedRemovalV1','RefreshTray','RefreshDaemon' -or
                 ($table -eq 'FeatureComponents' -and $parts[1] -in 'RefreshTray','RefreshDaemon'))) { continue }
