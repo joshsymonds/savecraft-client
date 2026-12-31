@@ -142,9 +142,14 @@ func (GameStatusEnum) EnumDescriptor() ([]byte, []int) {
 type PushSaveError int32
 
 const (
-	PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED  PushSaveError = 0
-	PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED PushSaveError = 1
-	PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED PushSaveError = 2
+	PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED       PushSaveError = 0
+	PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED      PushSaveError = 1
+	PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED      PushSaveError = 2
+	PushSaveError_PUSH_SAVE_ERROR_INVALID_INPUT     PushSaveError = 3
+	PushSaveError_PUSH_SAVE_ERROR_TOO_MANY_SECTIONS PushSaveError = 4
+	PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE         PushSaveError = 5
+	// Persistence was not confirmed. Retry the current snapshot with backoff.
+	PushSaveError_PUSH_SAVE_ERROR_RETRYABLE PushSaveError = 6
 )
 
 // Enum value maps for PushSaveError.
@@ -153,11 +158,19 @@ var (
 		0: "PUSH_SAVE_ERROR_UNSPECIFIED",
 		1: "PUSH_SAVE_ERROR_GAME_REMOVED",
 		2: "PUSH_SAVE_ERROR_SAVE_REMOVED",
+		3: "PUSH_SAVE_ERROR_INVALID_INPUT",
+		4: "PUSH_SAVE_ERROR_TOO_MANY_SECTIONS",
+		5: "PUSH_SAVE_ERROR_TOO_LARGE",
+		6: "PUSH_SAVE_ERROR_RETRYABLE",
 	}
 	PushSaveError_value = map[string]int32{
-		"PUSH_SAVE_ERROR_UNSPECIFIED":  0,
-		"PUSH_SAVE_ERROR_GAME_REMOVED": 1,
-		"PUSH_SAVE_ERROR_SAVE_REMOVED": 2,
+		"PUSH_SAVE_ERROR_UNSPECIFIED":       0,
+		"PUSH_SAVE_ERROR_GAME_REMOVED":      1,
+		"PUSH_SAVE_ERROR_SAVE_REMOVED":      2,
+		"PUSH_SAVE_ERROR_INVALID_INPUT":     3,
+		"PUSH_SAVE_ERROR_TOO_MANY_SECTIONS": 4,
+		"PUSH_SAVE_ERROR_TOO_LARGE":         5,
+		"PUSH_SAVE_ERROR_RETRYABLE":         6,
 	}
 )
 
@@ -3502,15 +3515,21 @@ type PushSave struct {
 	GameId   string                 `protobuf:"bytes,5,opt,name=game_id,json=gameId,proto3" json:"game_id,omitempty"`
 	// Complete list of section names the plugin currently produces.
 	// Sections stored in D1 whose names are not in this list are deleted
-	// (the plugin stopped emitting them). When empty, no deletion occurs
-	// — this preserves backwards compatibility with older daemons.
+	// (the plugin stopped emitting them). An empty list preserves existing
+	// sections unless section_names_complete explicitly declares it complete.
 	AllSectionNames []string `protobuf:"bytes,6,rep,name=all_section_names,json=allSectionNames,proto3" json:"all_section_names,omitempty"`
 	// Base name of the save file (or directory unit) this push came from — the
 	// same value ParseFailed.file_name reports — so the server can clear a
 	// stored parse failure once the file parses again. Empty from older daemons.
-	FileName      string `protobuf:"bytes,7,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	FileName string `protobuf:"bytes,7,opt,name=file_name,json=fileName,proto3" json:"file_name,omitempty"`
+	// Opaque per-attempt identifier echoed on success and rejection. Absent on
+	// legacy clients. A retry has a new ID even when the save has not changed.
+	PushId *string `protobuf:"bytes,8,opt,name=push_id,json=pushId,proto3,oneof" json:"push_id,omitempty"`
+	// True when all_section_names is authoritative, including an empty set.
+	// A nonempty list remains authoritative for compatibility with older sources.
+	SectionNamesComplete *bool `protobuf:"varint,9,opt,name=section_names_complete,json=sectionNamesComplete,proto3,oneof" json:"section_names_complete,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *PushSave) Reset() {
@@ -3592,6 +3611,20 @@ func (x *PushSave) GetFileName() string {
 	return ""
 }
 
+func (x *PushSave) GetPushId() string {
+	if x != nil && x.PushId != nil {
+		return *x.PushId
+	}
+	return ""
+}
+
+func (x *PushSave) GetSectionNamesComplete() bool {
+	if x != nil && x.SectionNamesComplete != nil {
+		return *x.SectionNamesComplete
+	}
+	return false
+}
+
 // Server response to PushSave with the resolved save UUID.
 // If error is set, the push was rejected and save_uuid/snapshot_timestamp are empty.
 type PushSaveResult struct {
@@ -3600,8 +3633,11 @@ type PushSaveResult struct {
 	SnapshotTimestamp *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=snapshot_timestamp,json=snapshotTimestamp,proto3" json:"snapshot_timestamp,omitempty"`
 	Error             PushSaveError          `protobuf:"varint,3,opt,name=error,proto3,enum=savecraft.v1.PushSaveError" json:"error,omitempty"`
 	GameId            string                 `protobuf:"bytes,4,opt,name=game_id,json=gameId,proto3" json:"game_id,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Copied from the request. Legacy servers omit this field. Only a positive
+	// response with a resolved save UUID confirms that storage accepted a push.
+	PushId        *string `protobuf:"bytes,5,opt,name=push_id,json=pushId,proto3,oneof" json:"push_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PushSaveResult) Reset() {
@@ -3658,6 +3694,13 @@ func (x *PushSaveResult) GetError() PushSaveError {
 func (x *PushSaveResult) GetGameId() string {
 	if x != nil {
 		return x.GameId
+	}
+	return ""
+}
+
+func (x *PushSaveResult) GetPushId() string {
+	if x != nil && x.PushId != nil {
+		return *x.PushId
 	}
 	return ""
 }
@@ -4190,7 +4233,7 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\vGameSection\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12+\n" +
-	"\x04data\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04data\"\xae\x02\n" +
+	"\x04data\x18\x03 \x01(\v2\x17.google.protobuf.StructR\x04data\"\xae\x03\n" +
 	"\bPushSave\x126\n" +
 	"\bidentity\x18\x01 \x01(\v2\x1a.savecraft.v1.SaveIdentityR\bidentity\x12\x18\n" +
 	"\asummary\x18\x02 \x01(\tR\asummary\x125\n" +
@@ -4198,12 +4241,20 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\tparsed_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bparsedAt\x12\x17\n" +
 	"\agame_id\x18\x05 \x01(\tR\x06gameId\x12*\n" +
 	"\x11all_section_names\x18\x06 \x03(\tR\x0fallSectionNames\x12\x1b\n" +
-	"\tfile_name\x18\a \x01(\tR\bfileName\"\xc4\x01\n" +
+	"\tfile_name\x18\a \x01(\tR\bfileName\x12\x1c\n" +
+	"\apush_id\x18\b \x01(\tH\x00R\x06pushId\x88\x01\x01\x129\n" +
+	"\x16section_names_complete\x18\t \x01(\bH\x01R\x14sectionNamesComplete\x88\x01\x01B\n" +
+	"\n" +
+	"\b_push_idB\x19\n" +
+	"\x17_section_names_complete\"\xee\x01\n" +
 	"\x0ePushSaveResult\x12\x1b\n" +
 	"\tsave_uuid\x18\x01 \x01(\tR\bsaveUuid\x12I\n" +
 	"\x12snapshot_timestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x11snapshotTimestamp\x121\n" +
 	"\x05error\x18\x03 \x01(\x0e2\x1b.savecraft.v1.PushSaveErrorR\x05error\x12\x17\n" +
-	"\agame_id\x18\x04 \x01(\tR\x06gameId\"\x11\n" +
+	"\agame_id\x18\x04 \x01(\tR\x06gameId\x12\x1c\n" +
+	"\apush_id\x18\x05 \x01(\tH\x00R\x06pushId\x88\x01\x01B\n" +
+	"\n" +
+	"\b_push_id\"\x11\n" +
 	"\x0fRefreshLinkCode\"o\n" +
 	"\x15RefreshLinkCodeResult\x12\x1b\n" +
 	"\tlink_code\x18\x01 \x01(\tR\blinkCode\x129\n" +
@@ -4229,11 +4280,15 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\x19GAME_STATUS_ENUM_WATCHING\x10\x02\x12\x1a\n" +
 	"\x16GAME_STATUS_ENUM_ERROR\x10\x03\x12\x1e\n" +
 	"\x1aGAME_STATUS_ENUM_NOT_FOUND\x10\x04\x12\x1f\n" +
-	"\x1bGAME_STATUS_ENUM_ACTIVATING\x10\x05*t\n" +
+	"\x1bGAME_STATUS_ENUM_ACTIVATING\x10\x05*\xfc\x01\n" +
 	"\rPushSaveError\x12\x1f\n" +
 	"\x1bPUSH_SAVE_ERROR_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cPUSH_SAVE_ERROR_GAME_REMOVED\x10\x01\x12 \n" +
-	"\x1cPUSH_SAVE_ERROR_SAVE_REMOVED\x10\x02B8Z6github.com/joshsymonds/savecraft-client/internal/protob\x06proto3"
+	"\x1cPUSH_SAVE_ERROR_SAVE_REMOVED\x10\x02\x12!\n" +
+	"\x1dPUSH_SAVE_ERROR_INVALID_INPUT\x10\x03\x12%\n" +
+	"!PUSH_SAVE_ERROR_TOO_MANY_SECTIONS\x10\x04\x12\x1d\n" +
+	"\x19PUSH_SAVE_ERROR_TOO_LARGE\x10\x05\x12\x1d\n" +
+	"\x19PUSH_SAVE_ERROR_RETRYABLE\x10\x06B8Z6github.com/joshsymonds/savecraft-client/internal/protob\x06proto3"
 
 var (
 	file_savecraft_v1_protocol_proto_rawDescOnce sync.Once
@@ -4435,6 +4490,8 @@ func file_savecraft_v1_protocol_proto_init() {
 		(*Message_UnlinkSource)(nil),
 		(*Message_DeregisterSource)(nil),
 	}
+	file_savecraft_v1_protocol_proto_msgTypes[42].OneofWrappers = []any{}
+	file_savecraft_v1_protocol_proto_msgTypes[43].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
