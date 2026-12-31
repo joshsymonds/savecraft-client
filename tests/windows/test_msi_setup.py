@@ -233,9 +233,11 @@ def visible_code(pid, code, previous="", *, click=False):
             if ($windows.Count -ne 1) { continue }
             $root = $windows[0]
             if (!(VisibleNamed $root $expected)) { continue }
+            if (!(VisibleNamed $root "Link this computer")) { continue }
+            if (!(VisibleNamed $root "Skip for now")) { continue }
             if ($previous -and (VisibleNamed $root $previous)) { continue }
             if (!$click) { exit 0 }
-            # WebView2 may expose the CSS-transformed uppercase text.
+            # Exercise the same accessible action players use.
             $button = [Windows.Automation.PropertyCondition]::new(
                 [Windows.Automation.AutomationElement]::ControlTypeProperty,
                 [Windows.Automation.ControlType]::Button)

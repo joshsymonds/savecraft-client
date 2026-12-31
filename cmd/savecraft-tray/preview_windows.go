@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"html"
 	"runtime"
 	"sync"
 
@@ -15,11 +14,21 @@ import (
 // Use the same WebView2 runtime and close path as the pairing dialog.
 // Text stays in memory. Closing the window never implies consent.
 func previewDiagnostics(ctx context.Context, text string) (bool, error) {
+	page, err := renderPage("diagnostics", text)
+	if err != nil {
+		return false, err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
-		AutoFocus:     true,
-		WindowOptions: webview2.WindowOptions{Title: "Savecraft diagnostics", Width: 780, Height: 560, Center: true},
+		AutoFocus: true,
+		WindowOptions: webview2.WindowOptions{
+			Title:  "Savecraft diagnostics",
+			IconId: 1,
+			Width:  780,
+			Height: 560,
+			Center: true,
+		},
 	})
 	if w == nil {
 		return false, fmt.Errorf("WebView2 unavailable")
@@ -39,13 +48,7 @@ func previewDiagnostics(ctx context.Context, text string) (bool, error) {
 		w.Run()
 		return false, fmt.Errorf("bind preview: %w", err)
 	}
-	w.SetHtml(`<!doctype html><meta charset="utf-8"><style>
- body{font:16px system-ui;display:flex;flex-direction:column;height:100vh;box-sizing:border-box;margin:0;padding:20px}
- pre{overflow:auto;background:#f2f4f7;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;flex:1;font-size:13px}
- button{font:inherit;padding:6px 16px;margin-right:8px}</style>
- <strong>Review sanitized diagnostics before sharing</strong>
- <pre>` + html.EscapeString(text) + `</pre>
- <div><button autofocus onclick="finish(false)">Cancel</button><button onclick="finish(true)">Copy to clipboard</button></div>`)
+	w.SetHtml(page)
 	stop := context.AfterFunc(ctx, func() { finish(false) })
 	w.Run()
 	stop()

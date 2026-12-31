@@ -205,6 +205,10 @@ for SCENARIO in linked delayed pending disconnected registered old error install
     status=0
     bash "$installer" >"$root/log" 2>&1 || status=$?
     cat "$root/log"
+    if grep -q $'\033' "$root/log"; then
+        echo "Installer printed terminal escapes to a file" >&2
+        exit 1
+    fi
     cmp "$envfile" "$root/original"
     [[ $(stat -c %a "$envfile") == 600 && $(stat -c %a "${envfile%/*}") == 700 ]]
     [[ ! -e "$HOME/unexpected" && $(stat -c %a "$legacy") == 600 ]]

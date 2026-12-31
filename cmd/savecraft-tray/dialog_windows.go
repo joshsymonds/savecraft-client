@@ -34,6 +34,7 @@ func showPairingDialog(link *localapi.LinkResponse, paired <-chan struct{}) (boo
 		AutoFocus: true,
 		WindowOptions: webview2.WindowOptions{
 			Title:   "Savecraft",
+			IconId:  1,
 			Width:   420,
 			Height:  480,
 			Center:  true,

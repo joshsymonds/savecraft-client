@@ -7,6 +7,7 @@ case $1 in
     version)
         [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         cat >dist/version.rc <<RC
+1 ICON "cmd/savecraft-tray/assets/icon.ico"
 1 VERSIONINFO
 FILEVERSION ${2//./,},0
 PRODUCTVERSION ${2//./,},0
@@ -31,6 +32,7 @@ RC
     setup)
         [[ $2 == savecraft || $2 == savecraft-staging ]]
         cat >dist/setup.rc <<RC
+1 ICON "cmd/savecraft-tray/assets/icon.ico"
 1 24 "install/windows/setup.manifest"
 1 RCDATA "dist/$2.msi"
 RC

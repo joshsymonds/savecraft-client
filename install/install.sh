@@ -48,11 +48,32 @@ trap cleanup EXIT
 # Helpers
 # ---------------------------------------------------------------------------
 
-info() { printf '  \033[1;34m->\033[0m %s\n' "$*"; }
-ok() { printf '  \033[1;32m->\033[0m %s\n' "$*"; }
-warn() { printf '  \033[1;33m->\033[0m %s\n' "$*" >&2; }
+# Use the desktop palette on true-color terminals. Redirected output and
+# terminals with their own contrast preferences keep plain, labeled text.
+label() {
+    local color=$1 text=$2
+    if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb && ${COLORTERM:-} =~ ^(truecolor|24bit)$ ]]; then
+        printf '  \033[1;38;2;%sm%s\033[0m' "$color" "$text"
+    else
+        printf '  %s' "$text"
+    fi
+}
+
+info() {
+    label '200;198;223' '›'
+    printf ' %s\n' "$*"
+}
+ok() {
+    label '155;238;222' 'OK'
+    printf '  %s\n' "$*"
+}
+warn() {
+    label '255;218;145' 'Notice' >&2
+    printf '  %s\n' "$*" >&2
+}
 die() {
-    printf '  \033[1;31merror:\033[0m %s\n' "$*" >&2
+    label '255;155;145' 'error:' >&2
+    printf ' %s\n' "$*" >&2
     exit 1
 }
 
@@ -324,7 +345,7 @@ wait_for_link() {
             code=$(field linkCode "$response")
             expires_at=$(field expiresAt "$response")
             if [[ -n $code && $link_url == http*://*/link/"$code" ]] && ! is_token_expired "$expires_at"; then
-                ok "Device registered. Link it to your account:"
+                ok "Device registered. Open this private link in your browser to connect your account."
                 printf '    %s\n' "$link_url"
                 return
             fi
@@ -333,7 +354,7 @@ wait_for_link() {
         pending=true
     done
     [[ $pending == true ]] || return 1
-    warn "Daemon ready. Account confirmation pending. Check the tray or $base_url/link."
+    warn "Account confirmation pending. Check $base_url/link for the current link."
 }
 
 # ---------------------------------------------------------------------------
@@ -442,8 +463,8 @@ main() {
     done
 
     echo ""
-    echo "  Savecraft Daemon Installer v${INSTALLER_VERSION}"
-    echo "  ======================================"
+    label '255;218;145' 'Savecraft'
+    printf '  Desktop setup  ·  v%s\n' "$INSTALLER_VERSION"
     echo ""
 
     # Detect platform
@@ -598,8 +619,8 @@ main() {
 
     # Summary
     echo ""
-    echo "  Installation Summary"
-    echo "  --------------------"
+    label '255;218;145' 'Installation files'
+    echo ""
     echo "  Daemon:   ${BIN_DIR}/${BINARY_NAME}"
     echo "  Config:   ${CONFIG_DIR}/env"
     echo "  Cache:    ${CACHE_DIR}/"

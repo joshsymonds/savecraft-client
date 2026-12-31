@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -19,27 +18,41 @@ func TestRenderDialogHTMLContainsCode(t *testing.T) {
 	}
 }
 
-func TestRenderDialogHTMLContainsEmbeddedFonts(t *testing.T) {
-	html, err := renderDialogHTML("ABC-123")
-	if err != nil {
-		t.Fatalf("renderDialogHTML: %v", err)
-	}
-
-	// Fonts must be base64-encoded data URIs, not external URLs.
-	for _, font := range [][]byte{fontPressStart2P, fontRajdhani600, fontRajdhani700} {
-		if !strings.Contains(html, "data:font/woff2;base64,"+base64.StdEncoding.EncodeToString(font)) {
-			t.Error("missing or corrupted embedded font")
+func TestDialogAssets(t *testing.T) {
+	for _, name := range []string{"pair", "diagnostics"} {
+		page, err := renderPage(name, "ABC-123")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) > 1<<20 || strings.Contains(page, "{{") || strings.Contains(page, "https:") {
+			t.Fatalf("%s must be self-contained, fully rendered and fit in WebView2 (%d bytes)", name, len(page))
+		}
+		if strings.Count(page, "data:font/woff2;base64,") != 2 ||
+			!strings.Contains(page, "data:image/svg+xml;base64,") {
+			t.Fatalf("%s is missing its offline brand assets", name)
+		}
+		animated := strings.Contains(page, "data:video/webm;base64,")
+		if animated != (name == "pair") {
+			t.Fatalf("unexpected animation in %s", name)
+		}
+		if animated &&
+			(!strings.Contains(page, "prefers-reduced-motion") || !strings.Contains(page, "poster=\"data:image/webp;base64,")) {
+			t.Fatal("missing reduced motion fallback")
 		}
 	}
+}
 
-	// Must not reference Google Fonts or any external URL.
-	if strings.Contains(html, "fonts.googleapis.com") {
-		t.Error("rendered HTML must not reference external font URLs")
+func TestReportRemainsLiteral(t *testing.T) {
+	page, err := renderPage("diagnostics", "</pre>{{file:unknown}}<button>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page, "&lt;/pre&gt;{{file:unknown}}&lt;button&gt;") {
+		t.Fatal("report must remain escaped text")
 	}
 }
 
 func TestRenderDialogHTMLEscapesSpecialChars(t *testing.T) {
-	// html/template should escape this, but verify.
 	html, err := renderDialogHTML(`<script>alert("xss")</script>`)
 	if err != nil {
 		t.Fatalf("renderDialogHTML: %v", err)
