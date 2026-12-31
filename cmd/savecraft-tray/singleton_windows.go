@@ -27,8 +27,8 @@ func checkLegacyTray() error {
 }
 
 func inspectLegacyTray(target string, installed processSet) error {
-	// Object comparison requires no rights on the global mutex.
-	marker, err := windows.OpenMutex(0, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
+	// OpenMutex rejects a zero access mask. Request only wait access.
+	marker, err := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
 	if err == nil {
 		defer windows.CloseHandle(marker)
 	}

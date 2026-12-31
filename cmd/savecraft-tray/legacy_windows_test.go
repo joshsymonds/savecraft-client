@@ -46,7 +46,7 @@ func TestLegacyTrayHolder(t *testing.T) {
 
 func testLegacyTrayProbe(t *testing.T, exe, name string) {
 	t.Helper()
-	marker, openErr := windows.OpenMutex(0, false, windows.StringToUTF16Ptr(name))
+	marker, openErr := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(name))
 	if openErr != nil {
 		t.Fatal(openErr)
 	}
