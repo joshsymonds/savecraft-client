@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -83,35 +85,35 @@ func TestMonitorEmptyThenFirstSave(t *testing.T) {
 	}
 }
 func TestMonitorGlobGrowth(t *testing.T) {
-	cfg, files, ws := palworldConfig(), palworldFS(), newFakeWSClient()
+	f := newSyncFixture("palworld")
+	d, files, ws := f.d, f.fs, f.ws
 	w := &failingWatcher{newFakeWatcher(), map[string]bool{}}
-	d := New(
-		cfg,
-		files,
-		w,
-		&fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}},
-		ws,
-		palworldPluginManager(),
-		nil,
-		testLogger(),
-	)
-	d.allowedSaveRoots = []string{"/saves"}
-	scan := func(quiet bool) { d.scanGame(t.Context(), "palworld", cfg.Games["palworld"], quiet) }
-	scan(false)
-	const parent = "/saves/palworld/SaveGames/76561198000000001"
-	const added = parent + "/SAVEID2"
+	d.watcher = w
+	clear(d.watchedDirs)
+	d.scanGame(t.Context(), f.game, d.cfg.Games[f.game], false)
+	if g := d.Status().Games[f.game]; g.SaveCount != 1 || g.WatchError != "" {
+		t.Fatalf("initial watch: %+v", g)
+	}
+
+	parent := filepath.Dir(f.path)
+	added := filepath.Join(parent, "SAVEID2")
 	files.dirs[parent] = append(files.dirs[parent], "SAVEID2")
 	files.dirs[added] = []string{"Level.sav"}
-	files.files[added+"/Level.sav"] = []byte("world2")
+	files.files[filepath.Join(added, "Level.sav")] = []byte("world2")
 	w.fail[added] = true
-	scan(true)
-	if d.Status().Games["palworld"].SaveCount != 1 || countEventType(ws, "configResult") == 0 {
-		t.Error("partial registration not reported")
+	d.reconcile(t.Context())
+	g, result := d.Status().Games[f.game], configResultGame(t, ws, f.game)
+	if !g.Watching || g.SaveCount != 1 || !strings.Contains(g.WatchError, "partial") ||
+		result.Success || result.Error != g.WatchError {
+		t.Fatalf("partial coverage: status %+v, result %v", g, result)
 	}
+
+	ws.sent = nil
 	delete(w.fail, added)
-	scan(true)
-	if d.Status().Games["palworld"].SaveCount != 2 {
-		t.Error("new glob match not registered on recovery")
+	d.reconcile(t.Context())
+	g, result = d.Status().Games[f.game], configResultGame(t, ws, f.game)
+	if !g.Watching || g.SaveCount != 2 || g.WatchError != "" || !result.Success || result.Error != "" {
+		t.Fatalf("recovered coverage: status %+v, result %v", g, result)
 	}
 }
 

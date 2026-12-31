@@ -806,7 +806,7 @@ func TestPushBoundaryPayloads(t *testing.T) {
 					t.Fatalf("payload bytes %d, want %d, err %v", len(payload), tc.size, err)
 				}
 			}
-			ackPush(t, f.d, f.ws, 0)
+			f.d.handleCommand(t.Context(), ackBytes(t, push))
 			if len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.key()] == nil {
 				t.Fatal("ACK missing")
 			}
