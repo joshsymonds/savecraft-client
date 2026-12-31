@@ -12,12 +12,13 @@ $source = $env:SAVECRAFT_PACKAGE
 
 function Read-Rows($db, $sql) {
     $view = $db.OpenView($sql)
-    $view.Execute()
+    # Windows PowerShell emits COM void returns into the output pipeline.
+    [void]$view.Execute()
     while ($row = $view.Fetch()) {
         $values = for ($i=1; $i -le $row.FieldCount; $i++) { $row.StringData($i) }
         $values -join [char]31
     }
-    $view.Close()
+    [void]$view.Close()
 }
 
 function Get-Value($db, $name) {
@@ -123,13 +124,13 @@ function New-Update($path, $next) {
         "INSERT INTO ``LaunchCondition`` (``Condition``,``Description``) VALUES ('Installed','Run Savecraft Setup.')"
     )) {
         $view = $copy.OpenView($sql)
-        $view.Execute()
-        $view.Close()
+        [void]$view.Execute()
+        [void]$view.Close()
     }
     $summary = $copy.SummaryInformation(1)
     $summary.Property(9) = $next
-    $summary.Persist()
-    $copy.Commit()
+    [void]$summary.Persist()
+    [void]$copy.Commit()
 }
 
 if ($source) {

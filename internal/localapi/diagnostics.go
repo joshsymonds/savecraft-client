@@ -28,7 +28,7 @@ func diagnosticEvent(message string) (event, component, recovery string) {
 	switch message {
 	case "starting daemon", "daemon starting", "daemon shutting down", "loaded config from cache",
 		"failed to save config cache", "failed to get hostname", "config update received", "close runner",
-		"restart failed", "daemon startup failed":
+		"restart failed", daemonStartupFailed:
 		return message, "daemon", "Check configuration and restart the daemon."
 	case "credential storage failed":
 		return message, "configuration", "Check config folder permissions and disk space."

@@ -16,6 +16,10 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/localapi"
 )
 
+const titleConnected = "Connected"
+
+const titleConfirmAccount = "Waiting for account confirmation"
+
 const pollInterval = 3 * time.Second
 
 // toastFunc is the function used to show toast notifications.
@@ -402,16 +406,16 @@ func stateTitle(resp bootStatus, hasLink bool) string {
 		if hasLink {
 			title = "Ready to link — click Link Account"
 		}
-		if resp.DeliveryStatus != "" && resp.DeliveryStatus != "Connected" {
+		if resp.DeliveryStatus != "" && resp.DeliveryStatus != titleConnected {
 			return resp.DeliveryStatus + " — " + title
 		}
 		return title
 	case localapi.StateRunning:
 		if !resp.confirmed() {
-			if resp.DeliveryStatus != "" && resp.DeliveryStatus != "Connected" {
+			if resp.DeliveryStatus != "" && resp.DeliveryStatus != titleConnected {
 				return resp.DeliveryStatus + " — waiting for account confirmation"
 			}
-			return "Waiting for account confirmation"
+			return titleConfirmAccount
 		}
 		if resp.DeliveryStatus != "" {
 			return resp.DeliveryStatus

@@ -240,6 +240,21 @@ func TestComponentDaemonReadiness(t *testing.T) {
 	}
 }
 
+func installedImageInfo(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	// os.Stat on Windows looks up the file ID lazily by pathname.
+	// Capture it from a handle while the original is still installed.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := f.Stat()
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatalf("inspect original: %v / %v", err, closeErr)
+	}
+	return original
+}
+
 func TestComponentTrayStartup(t *testing.T) {
 	for _, tc := range []struct {
 		mode    string
@@ -263,12 +278,9 @@ func TestComponentTrayStartup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			original, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			original := installedImageInfo(t, path)
 			stopped := false
-			err = restartTray(t.Context(), path, func(name string, pid int) (bool, error) {
+			err := restartTray(t.Context(), path, func(name string, pid int) (bool, error) {
 				stopped = true
 				if name != path || pid <= 0 {
 					t.Error("incorrect process selection")
@@ -322,15 +334,27 @@ func TestComponentRunningImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer child.Abort()
-	source := filepath.Join(t.TempDir(), "candidate")
-	if err = os.WriteFile(source, []byte("replacement"), 0o700); err != nil {
+	// Exercise the same retention and publication as a live daemon.
+	// The predecessor stays mapped until the new child has acknowledged.
+	if _, err = stageCopy(target, target); err != nil {
 		t.Fatal(err)
 	}
-	if err = replaceBinary(source, target); err != nil {
+	candidate := installedImageInfo(t, target+stageSuffix)
+	next, err := handoff.Start(exec.Command(target + stageSuffix))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "replacement" {
-		t.Fatalf("publication failed: %s %v", data, readErr)
+	if err = commitImage(next, target, publish); err != nil {
+		t.Fatal(err)
+	}
+	if err = next.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(candidate, installedImageInfo(t, target)) {
+		t.Fatal("ready image did not replace running predecessor")
+	}
+	if _, err = os.Stat(target + stageSuffix); !os.IsNotExist(err) {
+		t.Fatalf("stage still present: %v", err)
 	}
 }
 

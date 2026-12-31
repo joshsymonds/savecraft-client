@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const daemonStartupFailed = "daemon startup failed"
+
 const (
 	repairPath         = "/repair"
 	usePostError       = "use POST"
@@ -170,7 +172,7 @@ func (s *Server) SetError(msg string) {
 	case "configuration failed", registrationFailed, "credential storage failed":
 		s.errMsg = msg
 	default:
-		s.errMsg = "daemon startup failed"
+		s.errMsg = daemonStartupFailed
 	}
 }
 

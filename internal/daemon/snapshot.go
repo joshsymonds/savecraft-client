@@ -13,6 +13,8 @@ import (
 var errTooManySections = errors.New("more than 256 sections")
 var errDataTooLarge = errors.New("section data exceeds 1 MiB")
 
+const canonicalMagic = "magic"
+
 const (
 	maxSnapshotSections = 256
 	maxSnapshotData     = 1 << 20
@@ -21,7 +23,7 @@ const (
 func canonicalGame(game string) string {
 	switch game {
 	case "mtg", "mtga":
-		return "magic"
+		return canonicalMagic
 	}
 	return game
 }
