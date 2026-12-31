@@ -140,6 +140,7 @@ function Assert-LegacyActions($db) {
     $expected = @(
         "1|$util|WixCloseApplications"
         "3073|$util|WixCloseApplicationsDeferred"
+        "65|$util|WixCheckRebootRequired"
     )
     $commands = @{
         CreateLaunchTask='/create /tn "Savecraft_Launch" /tr "\"[INSTALLFOLDER]savecraftd.exe\" setup" /sc once /st 00:00 /f'

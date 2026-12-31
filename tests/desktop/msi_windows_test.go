@@ -90,19 +90,42 @@ func TestMSILifecycle(t *testing.T) {
 	install := func(action, version string) {
 		t.Helper()
 		if version != "" {
-			run(t, exec.CommandContext(t.Context(), "just", "build-tray", "windows", "amd64", "savecraft", port, f.URL, version))
+			run(
+				t,
+				exec.CommandContext(
+					t.Context(),
+					"just",
+					"build-tray",
+					"windows",
+					"amd64",
+					"savecraft",
+					port,
+					f.URL,
+					version,
+				),
+			)
 			f.buildDaemon(t, version, "dist/savecraft-daemon-windows-amd64.exe")
 			run(t, exec.CommandContext(t.Context(), "just", "build-msi", version))
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 		defer cancel()
 		log := filepath.Join(t.TempDir(), "install.log")
-		if err := exec.CommandContext(ctx, "msiexec.exe", action, msi, "/qn", "/norestart", "/l*v", log).Run(); err != nil {
-			data, _ := os.ReadFile(log)
-			for line := range strings.SplitSeq(string(data), "\n") {
-				if strings.HasPrefix(line, "Action ended") && strings.Contains(line, "Return value 3") {
+		if err := exec.CommandContext(ctx, "msiexec.exe", action, msi, "/qn", "/norestart", "/l*v!", log).
+			Run(); err != nil {
+			// Log installer action results only. Verbose property dumps
+			// can include the disposable profile and environment.
+			data, readErr := os.ReadFile(log)
+			t.Logf("installer log bytes=%d error=%v", len(data), readErr)
+			for line := range strings.SplitSeq(strings.ReplaceAll(string(data), "\x00", ""), "\n") {
+				if strings.Contains(line, "Return value 3") || strings.Contains(line, "returned actual error code") ||
+					strings.HasPrefix(line, "Action ended") || strings.Contains(line, "MainEngineThread is returning") {
 					t.Log(strings.TrimSpace(line))
 				}
+			}
+			logs, _ := filepath.Glob(filepath.Join(filepath.Dir(f.bin), "startup*.log"))
+			for _, path := range logs {
+				body, readErr := os.ReadFile(path)
+				t.Logf("%s: %s (%v)", filepath.Base(path), body, readErr)
 			}
 			t.Fatalf("MSI %s %s: %v", action, version, err)
 		}
@@ -114,8 +137,19 @@ func TestMSILifecycle(t *testing.T) {
 	layout, err := exec.CommandContext(t.Context(), "bash", "install/windows/layout.sh").Output()
 	check(t, err)
 	base := os.Getenv("LOCALAPPDATA")
-	inspect := exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-File", "internal/svcmgr/package.ps1")
-	inspect.Env = append(os.Environ(), "SAVECRAFT_LAYOUT="+strings.TrimSpace(string(layout)), "SAVECRAFT_FOLDER="+filepath.Dir(f.bin))
+	inspect := exec.CommandContext(
+		t.Context(),
+		"powershell.exe",
+		"-NoProfile",
+		"-NonInteractive",
+		"-File",
+		"internal/svcmgr/package.ps1",
+	)
+	inspect.Env = append(
+		os.Environ(),
+		"SAVECRAFT_LAYOUT="+strings.TrimSpace(string(layout)),
+		"SAVECRAFT_FOLDER="+filepath.Dir(f.bin),
+	)
 	out, err := inspect.CombinedOutput()
 	if err != nil {
 		t.Fatalf("installed MSI inspection: %v: %s", err, out)

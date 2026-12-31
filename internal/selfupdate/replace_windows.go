@@ -47,9 +47,14 @@ func removeRollback(path string) error {
 		return err
 	}
 	defer closeUpdateHandle(handle)
-	var flags [4]byte
-	binary.LittleEndian.PutUint32(flags[:], windows.FILE_DISPOSITION_DELETE|windows.FILE_DISPOSITION_POSIX_SEMANTICS)
-	err = windows.SetFileInformationByHandle(handle, windows.FileDispositionInfoEx, &flags[0], uint32(len(flags)))
+	// FILE_DISPOSITION_INFO_EX is a DWORD. A byte array can land at
+	// an unaligned stack address and Windows rejects the buffer.
+	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS)
+	err = windows.SetFileInformationByHandle(
+		handle, windows.FileDispositionInfoEx,
+		(*byte)(unsafe.Pointer(&flags)), // #nosec G103 -- pointer to the aligned DWORD for this call.
+		uint32(unsafe.Sizeof(flags)),
+	)
 	if err != nil {
 		return fmt.Errorf("unlink rollback image: %w", err)
 	}

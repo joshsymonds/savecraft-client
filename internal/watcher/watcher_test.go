@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 )
@@ -84,22 +87,40 @@ func TestFileModify_EmitsEvent(t *testing.T) {
 }
 
 func TestDebounce_CoalescesRapidWrites(t *testing.T) {
-	w, dir := newTestWatcher(t)
-	path := filepath.Join(dir, "save.d2s")
-
-	// Write 10 times in rapid succession — should produce only 1 event.
-	for i := range 10 {
-		os.WriteFile(path, []byte{byte(i)}, 0o644)
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	ev := waitForEvent(t, w.Events())
-	if ev.Path != path {
-		t.Errorf("path = %q, want %q", ev.Path, path)
-	}
-
-	// No second event should arrive.
-	expectNoEvent(t, w.Events())
+	// The real filesystem cases above check native event delivery. Drive
+	// the same handler with virtual time so a loaded host cannot turn one
+	// burst into two legitimate debounce windows.
+	synctest.Test(t, func(t *testing.T) {
+		w := &FSWatcher{
+			events:   make(chan daemon.FileEvent, 10),
+			timers:   make(map[string]*time.Timer),
+			pending:  make(map[string]daemon.FileOp),
+			debounce: testDebounce,
+		}
+		const path = "save.d2s"
+		for range 10 {
+			w.handleFSEvent(fsnotify.Event{Name: path, Op: fsnotify.Write})
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(testDebounce - 6*time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-w.Events():
+			t.Fatal("event delivered before the last write settled")
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case ev := <-w.Events():
+			if ev.Path != path || ev.Op != daemon.FileModify {
+				t.Fatalf("unexpected event: %+v", ev)
+			}
+		default:
+			t.Fatal("missing event at the end of the debounce window")
+		}
+		expectNoEvent(t, w.Events())
+	})
 }
 
 func TestRepeatedWrite_LeavesDeliveryDedupToDaemon(t *testing.T) {

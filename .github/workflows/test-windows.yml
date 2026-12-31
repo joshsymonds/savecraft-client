@@ -283,6 +283,7 @@ jobs:
 
   test-recache:
     needs: build-msi
+    if: ${{ !cancelled() && needs.build-msi.result == 'success' }}
     name: MSI recache ${{ matrix.mode }}
     runs-on: windows-latest
     strategy:
