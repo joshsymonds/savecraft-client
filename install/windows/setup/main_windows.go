@@ -2,11 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,8 +46,8 @@ func main() {
 }
 
 type bootstrapper struct {
-	system, base, source, temp string
-	silent, completed          bool
+	system, base, source string
+	silent, completed    bool
 }
 
 func setup(silent bool) error {
@@ -75,41 +72,10 @@ func setup(silent bool) error {
 	if err != nil {
 		return err
 	}
-	temp, err := os.MkdirTemp(base, "SavecraftSetup-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp)
-	source := filepath.Join(temp, app+".msi")
-	defer os.Remove(source)
-	if err = os.WriteFile(source, data, 0600); err != nil {
-		return err
-	}
-	pin, err := pinPackage(source, sha256.Sum256(data))
-	if err != nil {
-		return err
-	}
-	defer pin.Close()
-	setup := bootstrapper{system: system, base: base, source: source, temp: temp, silent: silent}
-	return installer.Upgrade(setup.read, setup.run)
-}
-
-func pinPackage(path string, want [sha256.Size]byte) (*os.File, error) {
-	name, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return nil, err
-	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(handle), path)
-	hash := sha256.New()
-	if _, err = io.Copy(hash, f); err != nil || [sha256.Size]byte(hash.Sum(nil)) != want {
-		f.Close()
-		return nil, errors.New("setup package changed")
-	}
-	return f, nil
+	return withStaging(base, app, data, func(source string) error {
+		setup := bootstrapper{system: system, base: base, source: source, silent: silent}
+		return installer.Upgrade(setup.read, setup.run)
+	})
 }
 
 func (s *bootstrapper) read() (installer.Registration, error) {
@@ -127,27 +93,14 @@ func (s *bootstrapper) read() (installer.Registration, error) {
 
 func (s *bootstrapper) run(action string, r installer.Registration) error {
 	if action == "convert" {
-		if !filepath.IsLocal(r.Filename) || filepath.Base(r.Filename) != r.Filename || !strings.EqualFold(filepath.Ext(r.Filename), ".msi") {
-			return errors.New("invalid installer filename")
-		}
-		digest, err := hex.DecodeString(r.Digest)
-		if err != nil || len(digest) != sha256.Size {
-			return errors.New("missing package digest")
-		}
-		path := filepath.Join(s.temp, "update", r.Filename)
-		defer os.Remove(filepath.Dir(path))
-		defer os.Remove(path)
-		pin, err := pinPackage(path, [sha256.Size]byte(digest))
-		if err != nil {
+		return withUpdate(s.source, r, func(path string) error {
+			_, err := svcmgr.CheckSetup(s.base, app, r.Product, action, r.Version, func() error {
+				// REINSTALL only selects previously installed features.
+				return s.install(path, "/qn", "REINSTALL=Main", "REINSTALLMODE=vpmus",
+					"ADDLOCAL=SavecraftScopedRemovalV1,RefreshDaemon,RefreshTray", "MSIRESTARTMANAGERCONTROL=Disable")
+			})
 			return err
-		}
-		defer pin.Close()
-		_, err = svcmgr.CheckSetup(s.base, app, r.Product, action, r.Version, func() error {
-			// REINSTALL only selects previously installed features.
-			return s.install(path, "/qn", "REINSTALL=Main", "REINSTALLMODE=vpmus",
-				"ADDLOCAL=SavecraftScopedRemovalV1,RefreshDaemon,RefreshTray", "MSIRESTARTMANAGERCONTROL=Disable")
 		})
-		return err
 	}
 	floors, err := svcmgr.CheckSetup(s.base, app, r.Product, action, r.Version, nil)
 	if err != nil {
