@@ -3,7 +3,6 @@ package osfs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"path/filepath"
@@ -13,7 +12,7 @@ import (
 // Checking the pathname before open alone leaves a parent replacement race.
 func (*OSFS) ReadSave(ctx context.Context, path string, dst []byte, allowed func(string) bool) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("read canceled: %w", err)
+		return &operationError{"read canceled", err}
 	}
 	if err := saveFile(path); err != nil {
 		return err
@@ -25,7 +24,7 @@ func (*OSFS) ReadSave(ctx context.Context, path string, dst []byte, allowed func
 	defer reader.Close()
 	actual, err := openedPath(reader)
 	if err != nil {
-		return fmt.Errorf("resolve opened save: %w", err)
+		return &operationError{"resolve opened save", err}
 	}
 	if !allowed(actual) {
 		return fs.ErrPermission
@@ -38,7 +37,7 @@ func readExact(ctx context.Context, read func([]byte) (int, error), dst []byte) 
 	const chunk = 1 << 20
 	for len(dst) > 0 {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("read canceled: %w", err)
+			return &operationError{"read canceled", err}
 		}
 		n, err := read(dst[:min(len(dst), chunk)])
 		dst = dst[n:]
@@ -46,14 +45,14 @@ func readExact(ctx context.Context, read func([]byte) (int, error), dst []byte) 
 			if errors.Is(err, io.EOF) && len(dst) == 0 {
 				return nil
 			}
-			return fmt.Errorf("save read: %w", err)
+			return &operationError{"save read", err}
 		}
 		if n == 0 {
 			return io.ErrNoProgress
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("read canceled: %w", err)
+		return &operationError{"read canceled", err}
 	}
 	var extra [1]byte
 	n, err := read(extra[:])
@@ -61,7 +60,7 @@ func readExact(ctx context.Context, read func([]byte) (int, error), dst []byte) 
 		return errors.New("save grew during read")
 	}
 	if !errors.Is(err, io.EOF) {
-		return fmt.Errorf("save end: %w", err)
+		return &operationError{"save end", err}
 	}
 	return nil
 }

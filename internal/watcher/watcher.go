@@ -133,7 +133,7 @@ func (w *FSWatcher) Add(path string) error {
 	w.registration.Lock()
 	defer w.registration.Unlock()
 	if err := w.addWatch(path); err != nil {
-		return fmt.Errorf("watch %s: %w", path, err)
+		return &watchError{err}
 	}
 	w.mu.Lock()
 	// Record the native watch for rollback without installing an owner filter.
@@ -159,7 +159,7 @@ func (w *FSWatcher) AddDirectoryUnit(root string, excludeDirs []string) error {
 	w.mu.Unlock()
 	dirs, err := collectDirectoryUnitDirs(root, excludeDirs, include)
 	if err != nil {
-		return fmt.Errorf("walk directory unit %s: %w", root, err)
+		return err
 	}
 
 	if addErr := w.addDirectories(dirs); addErr != nil {
@@ -286,7 +286,7 @@ func (w *FSWatcher) Remove(path string) error {
 	var firstErr error
 	for _, dir := range dirs {
 		if err := w.inner.Remove(dir); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("unwatch %s: %w", dir, err)
+			firstErr = &watchError{err}
 		}
 	}
 	return firstErr
@@ -372,7 +372,7 @@ func (w *FSWatcher) handleFSEvent(ev fsnotify.Event) {
 func (w *FSWatcher) Errors() <-chan error { return w.errors }
 func (w *FSWatcher) report(err error) {
 	select {
-	case w.errors <- err:
+	case w.errors <- &watchError{err}:
 	default:
 	}
 }

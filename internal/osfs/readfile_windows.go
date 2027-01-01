@@ -78,7 +78,7 @@ type sharedReader struct {
 func openShared(path string) (*sharedReader, error) {
 	pathp, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, &operationError{"open member", &os.PathError{Op: "open", Path: path, Err: err}}
 	}
 	h, err := windows.CreateFile(
 		pathp,
@@ -90,7 +90,7 @@ func openShared(path string) (*sharedReader, error) {
 		0,
 	)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, &operationError{"open member", &os.PathError{Op: "open", Path: path, Err: err}}
 	}
 	r := &sharedReader{handle: h}
 	r.requestOplock()
@@ -219,7 +219,7 @@ func ReadFileShared(path string) ([]byte, error) {
 			return data, nil
 		}
 		if readErr != nil {
-			return nil, &os.PathError{Op: "read", Path: path, Err: readErr}
+			return nil, &operationError{"read save", &os.PathError{Op: "read", Path: path, Err: readErr}}
 		}
 	}
 }

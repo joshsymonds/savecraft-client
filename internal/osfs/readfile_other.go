@@ -17,7 +17,7 @@ import (
 func ReadFileShared(path string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("readfile %s: %w", path, err)
+		return nil, &operationError{"read save", err}
 	}
 	return data, nil
 }
@@ -25,7 +25,7 @@ func ReadFileShared(path string) ([]byte, error) {
 func openShared(path string) (*os.File, error) {
 	file, err := os.Open(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("open member: %w", err)
+		return nil, &operationError{"open member", err}
 	}
 	return file, nil
 }
@@ -33,7 +33,7 @@ func openShared(path string) (*os.File, error) {
 func readChunk(_ context.Context, f *os.File, data []byte) (int, error) {
 	n, err := f.Read(data)
 	if err != nil {
-		return n, fmt.Errorf("read chunk: %w", err)
+		return n, &operationError{"read chunk", err}
 	}
 	return n, nil
 }
@@ -41,7 +41,7 @@ func readChunk(_ context.Context, f *os.File, data []byte) (int, error) {
 func openedPath(file *os.File) (string, error) {
 	info, err := file.Stat()
 	if err != nil {
-		return "", fmt.Errorf("inspect handle: %w", err)
+		return "", &operationError{"inspect handle", err}
 	}
 	if !info.Mode().IsRegular() {
 		return "", fs.ErrPermission
@@ -49,13 +49,13 @@ func openedPath(file *os.File) (string, error) {
 	if runtime.GOOS == "linux" {
 		name, linkErr := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
 		if linkErr != nil {
-			return "", fmt.Errorf("read descriptor path: %w", linkErr)
+			return "", &operationError{"read descriptor path", linkErr}
 		}
 		return name, nil
 	}
 	resolved, err := filepath.EvalSymlinks(file.Name())
 	if err != nil {
-		return "", fmt.Errorf("inspect handle: %w", err)
+		return "", &operationError{"inspect handle", err}
 	}
 	current, err := os.Stat(resolved)
 	if err != nil || !os.SameFile(current, info) {

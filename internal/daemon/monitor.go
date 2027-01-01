@@ -350,6 +350,12 @@ func (d *Daemon) commitInventory(batch *scanBatch) {
 	}
 }
 
+// A live scan can start before this walk but observe the save afterwards.
+// Until a read succeeds, only the scan start is available.
+func (batch *scanBatch) predates(scan *saveScan) bool {
+	return batch.sequence < max(scan.order, scan.observed)
+}
+
 // Only a complete inventory proves absence. Parked failures have no retry
 // that could discover a missed removal. Keep work that is still live or was
 // observed after this inventory began. Caller holds d.mu.
@@ -358,10 +364,10 @@ func (d *Daemon) pruneAbsent(batch *scanBatch) {
 		if _, present := batch.state.stamps[key.path]; present || key.game != batch.id || d.scans[key] != nil {
 			return false
 		}
-		if p := d.pending[key]; p != nil && (p.id != "" || !p.due.IsZero() || p.scan.order > batch.sequence) {
+		if p := d.pending[key]; p != nil && (p.id != "" || !p.due.IsZero() || batch.predates(p.scan)) {
 			return false
 		}
-		if save, ok := d.ownedSave[key]; ok && d.owners[save].order > batch.sequence {
+		if save, ok := d.ownedSave[key]; ok && batch.predates(d.owners[save]) {
 			return false
 		}
 		return true

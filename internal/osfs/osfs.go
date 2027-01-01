@@ -2,7 +2,6 @@
 package osfs
 
 import (
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,22 +17,25 @@ func New() *OSFS { return &OSFS{} }
 func (*OSFS) Stat(path string) (fs.FileInfo, error) {
 	info, err := os.Stat(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", path, err)
+		return nil, &operationError{"stat save", err}
 	}
 	return info, nil
 }
 
 // Preserve the filesystem cause without formatting a private save path.
-type readDirError struct{ cause error }
+type operationError struct {
+	operation string
+	cause     error
+}
 
-func (e *readDirError) Error() string { return "read directory" }
-func (e *readDirError) Unwrap() error { return e.cause }
+func (e *operationError) Error() string { return e.operation }
+func (e *operationError) Unwrap() error { return e.cause }
 
 // ReadDir returns directory entries for the given path.
 func (*OSFS) ReadDir(path string) ([]fs.DirEntry, error) {
 	entries, err := os.ReadDir(filepath.Clean(path))
 	if err != nil {
-		return nil, &readDirError{err}
+		return nil, &operationError{"read directory", err}
 	}
 	return entries, nil
 }
@@ -52,7 +54,7 @@ func (*OSFS) ReadFile(path string) ([]byte, error) {
 func (*OSFS) EvalSymlinks(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
 	if err != nil {
-		return "", fmt.Errorf("eval symlinks %s: %w", path, err)
+		return "", &operationError{"resolve save path", err}
 	}
 	return resolved, nil
 }
@@ -62,7 +64,7 @@ func (*OSFS) EvalSymlinks(path string) (string, error) {
 func saveFile(path string) error {
 	info, err := os.Lstat(filepath.Clean(path))
 	if err != nil {
-		return fmt.Errorf("inspect save: %w", err)
+		return &operationError{"inspect save", err}
 	}
 	if !info.Mode().IsRegular() {
 		return fs.ErrNotExist
