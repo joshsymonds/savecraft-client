@@ -150,6 +150,9 @@ const (
 	PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE         PushSaveError = 5
 	// Persistence was not confirmed. Retry the current snapshot with backoff.
 	PushSaveError_PUSH_SAVE_ERROR_RETRYABLE PushSaveError = 6
+	// The cloud holds a different snapshot at the same or a later timestamp.
+	// Keep this input failed until a new edit. Never advance its timestamp.
+	PushSaveError_PUSH_SAVE_ERROR_CONFLICT PushSaveError = 7
 )
 
 // Enum value maps for PushSaveError.
@@ -162,6 +165,7 @@ var (
 		4: "PUSH_SAVE_ERROR_TOO_MANY_SECTIONS",
 		5: "PUSH_SAVE_ERROR_TOO_LARGE",
 		6: "PUSH_SAVE_ERROR_RETRYABLE",
+		7: "PUSH_SAVE_ERROR_CONFLICT",
 	}
 	PushSaveError_value = map[string]int32{
 		"PUSH_SAVE_ERROR_UNSPECIFIED":       0,
@@ -171,6 +175,7 @@ var (
 		"PUSH_SAVE_ERROR_TOO_MANY_SECTIONS": 4,
 		"PUSH_SAVE_ERROR_TOO_LARGE":         5,
 		"PUSH_SAVE_ERROR_RETRYABLE":         6,
+		"PUSH_SAVE_ERROR_CONFLICT":          7,
 	}
 )
 
@@ -5082,7 +5087,7 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\x19GAME_STATUS_ENUM_WATCHING\x10\x02\x12\x1a\n" +
 	"\x16GAME_STATUS_ENUM_ERROR\x10\x03\x12\x1e\n" +
 	"\x1aGAME_STATUS_ENUM_NOT_FOUND\x10\x04\x12\x1f\n" +
-	"\x1bGAME_STATUS_ENUM_ACTIVATING\x10\x05*\xfc\x01\n" +
+	"\x1bGAME_STATUS_ENUM_ACTIVATING\x10\x05*\x9a\x02\n" +
 	"\rPushSaveError\x12\x1f\n" +
 	"\x1bPUSH_SAVE_ERROR_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cPUSH_SAVE_ERROR_GAME_REMOVED\x10\x01\x12 \n" +
@@ -5090,7 +5095,8 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\x1dPUSH_SAVE_ERROR_INVALID_INPUT\x10\x03\x12%\n" +
 	"!PUSH_SAVE_ERROR_TOO_MANY_SECTIONS\x10\x04\x12\x1d\n" +
 	"\x19PUSH_SAVE_ERROR_TOO_LARGE\x10\x05\x12\x1d\n" +
-	"\x19PUSH_SAVE_ERROR_RETRYABLE\x10\x06*Q\n" +
+	"\x19PUSH_SAVE_ERROR_RETRYABLE\x10\x06\x12\x1c\n" +
+	"\x18PUSH_SAVE_ERROR_CONFLICT\x10\a*Q\n" +
 	"\bHealthOS\x12\x19\n" +
 	"\x15HEALTH_OS_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fHEALTH_OS_LINUX\x10\x01\x12\x15\n" +

@@ -142,6 +142,8 @@ func rejectionDiagnostic(reason string) (category, advice string) {
 		return reason, "Check the number of sections produced by the plugin."
 	case "PUSH_SAVE_ERROR_INVALID_INPUT":
 		return reason, "Check for plugin updates and retry the save."
+	case "PUSH_SAVE_ERROR_CONFLICT":
+		return reason, "Cloud copy kept. Check your progress before saving again."
 	case "PUSH_SAVE_ERROR_SAVE_REMOVED":
 		return reason, "Restore the removed save on the dashboard to resume uploads."
 	default:

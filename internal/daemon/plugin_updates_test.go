@@ -342,8 +342,10 @@ func TestPluginLocalOverrideReplay(t *testing.T) {
 		t.Fatal("retired receipt settled the replay")
 	}
 
-	// Different signed bytes must retire the replay and produce a fresh snapshot.
+	// A parser producing different output must retire the replay and advance
+	// the snapshot even when the local save bytes have not changed.
 	publish("2")
+	f.runner.results[f.game].Summary = "updated summary"
 	writeOverride()
 	f.d.announceOnline(ctx)
 	next := f.push(t, 2)

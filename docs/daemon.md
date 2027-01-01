@@ -36,6 +36,8 @@ The daemon uses fsnotify to watch save file directories.
 
 Queued saves, active reads, parses and writes awaiting a receipt appear as pending. A failed write or missing receipt leaves work outstanding. After a 30-second receipt timeout, the daemon retries with exponential backoff. After five retries, the tray shows a failure. A rescan or reconnect starts another retry window for transient failures. A permanent rejection stays parked for that input. The daemon parks a removed save until a server configuration makes it eligible again. A retry of the same uncertain input keeps its original snapshot time and uses a new attempt ID. A real edit advances the snapshot time. The daemon rereads the latest eligible save on retry or restart. It never spools raw save bytes.
 
+When a complete snapshot differs from a cloud copy with an equal or later timestamp, the receiver can return `PUSH_SAVE_ERROR_CONFLICT`. The daemon shows a failed upload, keeps the original timestamp and waits for an edit. Reconnecting does not resubmit that rejected input. A restart can recheck the snapshot. Check your progress on both devices before saving again.
+
 Upgrade the receiver first. Older senders can omit `section_names_complete` and an empty list then preserves stored sections. The new sender sets it even when the list is empty. A receiver that omits `push_id` cannot confirm an upload. On rollback, the tray exposes unresolved work until a compatible receiver returns and the daemon reconciles. See `proto/savecraft/v1/testdata/delivery.json` for hex-encoded uncompressed `Message` frames. The correlated success echoes the clear request's ID and timestamp.
 
 ## Save Directory Discovery

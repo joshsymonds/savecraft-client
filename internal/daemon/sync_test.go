@@ -296,6 +296,7 @@ func TestWriteFailureAndBoundedRetries(t *testing.T) {
 
 func TestPermanentRejections(t *testing.T) {
 	for _, reason := range []pb.PushSaveError{
+		pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT,
 		pb.PushSaveError_PUSH_SAVE_ERROR_INVALID_INPUT, pb.PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE,
 		pb.PushSaveError_PUSH_SAVE_ERROR_TOO_MANY_SECTIONS, pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED,
 	} {
@@ -314,6 +315,12 @@ func TestPermanentRejections(t *testing.T) {
 				f.event(t)
 				if countEventType(f.ws, "pushSave") != 1 || len(f.d.lastPushedSectionHashes) != 0 {
 					t.Fatal("rejection acknowledged or retried")
+				}
+				if reason == pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT {
+					const want = "Upload failed — save conflict, check cloud progress before saving again"
+					if title := f.d.DeliveryTitle(); title != want {
+						t.Fatalf("conflict status: %q", title)
+					}
 				}
 				f.edit("B")
 				f.event(t)
@@ -385,11 +392,11 @@ func TestColdRecoveryAndInvalidation(t *testing.T) {
 					t.Fatal("missing fresh complete push")
 				}
 				switch action {
-				case "reload", "remove":
+				case "remove":
 					if p.ParsedAt.AsTime().UnixMilli() <= stale.ParsedAt.AsTime().UnixMilli() {
 						t.Fatal("invalidation reused the retired revision")
 					}
-				case "reconnect", "rescan":
+				case "reload", "reconnect", "rescan":
 					if !proto.Equal(p.ParsedAt, stale.ParsedAt) {
 						t.Fatal("replay advanced an uncertain revision")
 					}

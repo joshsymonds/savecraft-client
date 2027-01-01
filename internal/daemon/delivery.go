@@ -92,6 +92,9 @@ func (d *Daemon) resetSession() {
 	clear(d.lastSnapshot)
 	if d.sessionLinked {
 		clear(d.revisions)
+	} else {
+		// Keep unclaimed disk records for the first identified account only.
+		maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return r.sessionOnly })
 	}
 	d.retiredMillis = 0
 	clear(d.ownedSave)
@@ -130,8 +133,8 @@ func (d *Daemon) invalidateGame(game string) {
 }
 
 // Publishing a parser retires live scans and their owners even on a cache
-// hit. Leave unclaimed disk revisions for the first scan to match against
-// the account, input and parsed snapshot. Caller holds d.mu.
+// hit. Recheck outstanding revisions just as on a cold start. Only a matching
+// account, input and parsed snapshot can reuse the timestamp. Caller holds d.mu.
 func (d *Daemon) invalidateParser(game string) {
 	d.pluginGenerations[game]++
 	if q := d.work; q != nil {
@@ -142,7 +145,17 @@ func (d *Daemon) invalidateParser(game string) {
 	if d.convertedFor != nil && d.convertedFor.gameID == game {
 		d.convertedFor, d.convertedSections = nil, nil
 	}
+	// A reload must not make a rejected or unconfirmed snapshot look
+	// newer. Leave these slots eligible for pruning by the next inventory.
+	outstanding := make(map[string]cachedRevision)
+	for slot, record := range d.revisions {
+		if record.Game == game {
+			record.live = false
+			outstanding[slot] = record
+		}
+	}
 	d.forgetMatching(func(key gamePath) bool { return key.game == game })
+	maps.Copy(d.revisions, outstanding)
 }
 
 // Restore sends a full ConfigUpdate, possibly identical to the last one.

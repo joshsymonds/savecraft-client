@@ -27,3 +27,14 @@ func TestDiagnosticsUnknownRejection(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnosticsUploadConflict(t *testing.T) {
+	var journal bytes.Buffer
+	ring := NewDaemonRingBuffer(1, slog.NewTextHandler(&journal, nil), "1.2.3")
+	const conflict = "PUSH_SAVE_ERROR_CONFLICT"
+	slog.New(ring).Warn(SaveRejected, "error_type", conflict)
+	got := FormatDiagnostics(ring.Entries())
+	if !strings.Contains(got, conflict) || !strings.Contains(got, "Cloud copy kept") {
+		t.Fatalf("missing conflict or advice: %s", got)
+	}
+}
