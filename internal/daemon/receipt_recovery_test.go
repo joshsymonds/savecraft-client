@@ -255,3 +255,39 @@ func TestRevisionCacheProfileIsolation(t *testing.T) {
 		t.Fatal("another profile inherited revisions")
 	}
 }
+
+func TestConflictSurvivesParserActivationAndRestart(t *testing.T) {
+	bothUnits(t, func(t *testing.T, f *syncFixture) {
+		t.Helper()
+		cfg := f.d.cfg
+		cfg.ConfigDir, cfg.SourceUUID = t.TempDir(), "device-one"
+		start := func() {
+			f.d = New(cfg, f.fs, newFakeWatcher(), f.runner, f.ws, f.d.plugins, nil, testLogger())
+			f.d.now = func() time.Time { return f.now }
+			f.d.handleSourceLinked(t.Context(), "same")
+			f.configureSaves(t)
+			f.d.scanGame(t.Context(), f.game, cfg.Games[f.game], true)
+		}
+		start()
+		initial := f.push(t, 0)
+		f.reject(t, initial, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
+		for i, action := range []func(){
+			func() { f.d.handlePluginReload(t.Context(), f.game) },
+			start,
+		} {
+			f.now = f.now.Add(time.Minute)
+			action()
+			replay := f.push(t, i+1)
+			if !proto.Equal(initial.ParsedAt, replay.ParsedAt) || replay.GetPushId() == initial.GetPushId() {
+				t.Errorf("step %d advanced unchanged conflict from %v to %v or reused ID", i, initial.ParsedAt, replay.ParsedAt)
+			}
+			f.reject(t, replay, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
+		}
+		f.edit("C")
+		f.event(t)
+		if edit := f.persist(t, 3, true); !edit.ParsedAt.AsTime().After(initial.ParsedAt.AsTime()) {
+			t.Fatal("a new edit kept the conflicting timestamp")
+		}
+		f.checkSettled(t, "C")
+	})
+}
