@@ -47,92 +47,109 @@ downloads. Never point that check at an unpromoted candidate.
 | production | `X.Y.Z` from `daemon-vX.Y.Z` | `https://install.savecraft.gg` | `savecraft-install` | `savecraft` |
 | staging | `0.0.0-dev.RUN.7hex` | `https://staging-install.savecraft.gg` | `savecraft-install-staging` | `savecraft-staging` |
 
-Before use, protect main and the daemon tag namespace, prevent tag edits,
-and drain old publication jobs. For each channel configure GitHub environments
-with the following access.
+Drain any older publication jobs before using these workflows. Only
+`joshsymonds`, the repository owner, operates promotion. No new environments,
+reviewers, repository settings or credentials are needed. Keep the existing
+Windows signing environment. Signing steps read the Ed25519 key in memory.
+Only the storage steps receive the existing Actions secrets
+`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. Production publication
+uses the job's built-in GitHub token. The Cloudflare token is shared, so
+review changes to both scripts and workflows as privileged code.
 
-* Restrict `daemon-candidate-<channel>` to production daemon tags or staging
-  main respectively. Provide `DAEMON_CANDIDATE_ACCESS_KEY_ID` and
-  `DAEMON_CANDIDATE_SECRET_ACCESS_KEY` for that bucket. Keep the existing
-  signing secrets and Windows signing gate.
-* Restrict `daemon-promotion-<channel>` to main. Require a release reviewer,
-  prevent self-review and disable bypass. Set the environment variable
-  `DAEMON_PROMOTERS` to comma-separated authorized GitHub logins. Both the
-  dispatcher and anyone rerunning must be on this list. Keep
-  `DAEMON_PROMOTION_ACCESS_KEY_ID` and `DAEMON_PROMOTION_SECRET_ACCESS_KEY`
-  in this protected environment only.
-* Both jobs use `CLOUDFLARE_ACCOUNT_ID` and separate R2 S3 credentials with
-  object read/write access to the selected bucket. The runner needs AWS CLI
-  v2 with conditional PutObject support. The candidate script only creates
-  missing objects under its version prefix. Promotion alone updates aliases
-  and the channel selector. Bucket credentials can have wider rights, so review
-  changes to the workflows and scripts and restrict access accordingly.
+CI installs the lockfile in `install/worker`. The release script uses its
+Wrangler `getPlatformProxy` with remote bindings enabled, persistence off and
+a temporary config containing only the selected remote R2 binding. It
+disposes the session and removes the config. Ordinary Worker development
+stays local. No Worker deployment is part of a daemon release. Before any
+write, R2 must already contain a signed manifest matching the channel and
+the bytes served over public HTTPS. Before cutover this is the stable legacy
+pair. Afterward it is the selector's immutable pair so interrupted legacy
+copies can be repaired. An empty local fallback, missing Wrangler, rejected
+preview session, unavailable origin or mismatched bytes means **hold**.
+Never substitute an unconditional upload or put credentials on a workstation.
 
 ### Candidate and private approval
 
-1. Compare changes and tests with the last **shipped** desktop version.
-   Follow [the release notes convention](../AGENTS.md) on the annotated
-   production tag and preview any marked note. Leave maintenance quiet.
-2. Wait for all build and test gates and the candidate job. Keep its summary
-   SHA256. Under `/daemon/v{version}/` the last file written is `candidate.json`.
-   Verify its raw detached Ed25519 `.sig` with the pinned release key and hash
-   the literal JSON bytes. It binds `version`, source commit `revision`, and
-   the lowercase SHA256 hashes `manifestSha256`, `setupSha256` and
-   `checksumsSha256` of `manifest.json`, `setup.json` and `checksums-sha256.txt`.
-   The signed manifest keeps the platform and tray maps, versioned URLs and
-   detached signatures. Setup metadata contains `version` and `sha256` of
-   the Authenticode-signed setup executable. Retain all versioned files for
-   installed versions, maintenance and repairs.
-3. Use the private rollout controls to test that exact candidate. Only send
-   authenticated update offers for a completed, verified version. Keep the
-   daemon URL, signature URL and hash from its manifest for older clients.
-   New clients fetch the signed versioned manifest at their own install origin.
-   Stop on a freeze, missing evidence or unresolved health issues.
-4. Immediately before dispatch **and again at environment review**, check
-   the current private decision. Require approval for both Windows and Linux
-   at 100%, no hold, and matching channel, version, candidate digest and
-   evidence. Record the decision revision privately. The public workflow
-   relies on operator attestation and protected review. It cannot query
-   private state. Reject stale requests and cancel queued runs after a freeze.
-   Repeat these checks on every retry.
+1. For an authorized candidate, compare with the last shipped desktop release
+   and follow [the tag notes convention](../AGENTS.md). A production daemon
+   tag or an eligible staging main push runs **Deploy Daemon**. Wait for the
+   test, build, signing and candidate gates. Neither workflow announces
+   desktop releases or creates a GitHub prerelease.
+2. Record the successful summary's exact channel, version, full source commit
+   and SHA256 of the literal signed `candidate.json` bytes. Under
+   `/daemon/v{version}/` the detached Ed25519 `candidate.json.sig` reserves
+   the inventory first. The receipt is written last. CI checks all files
+   through unauthenticated HTTPS at that channel's origin, without redirects,
+   including reused objects. A failed job is insufficient even if the receipt
+   exists.
+3. Check the receipt signature with the pinned release key. Its `version`,
+   `revision`, `manifestSha256`, `setupSha256` and `checksumsSha256` bind
+   the exact commit and bytes of `manifest.json`, `setup.json` and
+   `checksums-sha256.txt`. The manifest binds channel-specific versioned
+   platform and tray URLs, hashes and signature URLs. Versioned setup
+   metadata contains `version` and `sha256` of the Authenticode-signed
+   setup executable. Keep all versioned files for existing installations.
+4. Test only that verified candidate through the private fleet controls.
+   Use authenticated update offers and keep the manifest's daemon URL,
+   signature URL and hash for older clients. New clients verify the signed
+   versioned manifest at their configured install origin. Ordinary downloads
+   remain stable throughout testing.
+5. Immediately before **each** dispatch, check the current private fleet
+   decision. Require prior approval for **both Windows and Linux at 100%**,
+   no pause or unresolved health issue, and an exact match for channel,
+   version, full source revision and receipt SHA256. Record the private
+   decision revision, check time and a new public-safe opaque reference
+   privately. The public workflow relies on the owner's attestation and
+   cannot query private state. Cancel queued runs on a freeze.
 
 ### Promote and recover
 
-Run **Promote Daemon** on main with `environment`, bare `version`,
-`candidate_sha256` (64 lowercase hex digits), `evidence` and `confirm` set
-to `PROMOTE`. Evidence is a public-safe opaque approval reference of 6–96
-ASCII letters, digits, dots, underscores or hyphens starting with a letter
-or digit. Inputs and summaries are public. Keep private reports, identities,
-URLs and credentials out of them.
+In Actions choose **Promote Daemon**, **Run workflow**, branch **main**.
+Use the following inputs. All are public. Never include private evidence,
+reports, identities, URLs or credentials.
 
-The job downloads the candidate from R2 and checks the install origin serves
-the same bytes. It verifies the signed receipt, production tag commit,
-manifest, complete platform set, origins, signatures, checksums and installer.
-It never rebuilds or signs. Promotions serialize per bucket and compare
-numeric production versions or staging run numbers. A single conditional
-write of `channels/daemon.json` switches the Worker, including curl key
-injection, unversioned binaries, signatures, manifest and setup. Separate
-requests spanning the switch may need a retry if a signature check fails.
-Legacy Workers use the compatibility copies, updated after the switch.
-The job checks all stable downloads before publishing the verified GitHub
-draft. Only a newly published production release runs the existing marked
-notes script.
+| Input | Value |
+|---|---|
+| `environment` | Approved channel, `production` or `staging` |
+| `version` | Exact bare candidate version from the summary |
+| `revision` | Candidate source commit, 40 lowercase hex digits, also the peeled daemon tag commit for production |
+| `candidate_sha256` | The approved channel and revision's receipt digest, 64 lowercase hex digits |
+| `evidence` | Unix seconds of the fresh private check, a hyphen, then the new opaque ID (6–80 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit) |
+| `confirm` | Type `PROMOTE` to attest the above checks still hold |
 
-* For an interrupted candidate, rerun the failed candidate job with the
-  original build artifacts. Equal files are reused. A different build,
-  including a new Windows timestamp, needs a higher version.
-* If promotion fails after the selector write, treat the version as live.
-  Recheck approval and retry the same digest to finish copies, downloads
-  and any draft. Previously published retries stay quiet, including after
-  ambiguous notification failures. Do not send a second ping.
-* On a precondition failure, read the current release again. Never force
-  an overwrite, remove a version or move stable backwards. After promotion,
-  a freeze can stop further offers but ordinary downloads already serve the
-  promoted release. Fix with a higher signed version.
-* For local verification run `node --test scripts/daemon-assets.test.mjs`
-  with the project Go toolchain, then `just test-install-worker` with the
-  worker dependencies installed. These use temporary keys, mocked services
-  and local Worker storage.
+Both actor and triggering actor must be `joshsymonds`. The check expires
+after 15 minutes, including queue time. Each bucket consumes the ID once
+with a conditional creation under `channels/approvals/` keyed by its SHA256.
+Use a **new dispatch with a fresh private check and ID** for every retry.
+GitHub's Re-run action is blocked. Changing just the timestamp cannot reuse
+a consumed ID.
+
+Promotion compares R2 with public HTTPS again and validates every signature,
+hash, platform, origin and the approved source revision. It never rebuilds
+or signs. Runs serialize per bucket. Numeric versions or staging run numbers
+must move forward. Each write uses create-if-absent or the observed ETag.
+A single conditional write of `channels/daemon.json` selects the version
+for selector-aware Workers, including curl key injection and all aliases.
+Separate requests spanning the switch may need a retry after a signature
+mismatch. Older Workers serve compatibility copies, updated after the
+selector. Production alone publishes a normal GitHub release after checking
+stable downloads and verifying the draft assets byte for byte.
+
+* Resume an interrupted candidate job with the original build artifacts.
+  Identical objects are reused. A different build, including a new Windows
+  timestamp, requires a higher version.
+* After a selector write treat the version as live. With fresh approval
+  dispatch the same revision and digest to repair missing compatibility
+  copies or finish a draft. Published retries only verify GitHub assets.
+* On a failed precondition, recheck the current release. Never force an
+  overwrite, remove a version or move stable backwards. A freeze after
+  promotion can stop further offers. Fix public downloads with a higher
+  signed version.
+* For local checks use Node 22 and the project Go toolchain. Run
+  `npm ci --ignore-scripts --no-audit --no-fund --prefix install/worker`,
+  `node --test scripts/daemon-assets.test.mjs` and `just test-install-worker`.
+  Tests use synthetic keys, mocked HTTPS and GitHub, and ephemeral local R2.
+  No release credentials are needed.
 
 ### Windows x64
 
@@ -167,14 +184,25 @@ stages the conversion and removal check. Sign out, sign back in as the
 same user and run `python tests/windows/test_msi_install.py --after-login`.
 Hosted single-session jobs only replay the login commands.
 
-If a channel still serves the old MSI, explicitly promote the first approved
-setup before switching the distribution Worker. Verify the signed
-`daemon/<app>-setup.exe` compatibility copy in each environment first.
-Rerun the installer deployment if its readiness check timed out. The Windows
-browser route and previous MSI links redirect to this object. Verify the
-download against the release checksum. Keep the verified setup object available
-through any rollout pause. Publish fixes with a higher version. Serving
-a historical MSI can stop unrelated processes.
+### First cutover from MSI-only production
+
+1. Leave the existing Worker and MSI route in place. Drain installer jobs
+   and hold the production installer tag. The old Worker already serves
+   versioned files, so test the candidate without changing stable or
+   shipping an interim release.
+2. Complete private fleet approval and the explicit daemon promotion above.
+   Promotion copies the stable setup executable before writing
+   `daemon/setup.json` and checks both downloads. The old Worker continues
+   to route Windows browsers to the MSI until the Worker cutover.
+3. After promotion succeeds, verify stable `/daemon/setup.json` names the
+   approved version and setup hash. Require HTTP 200 and that hash for both
+   `/daemon/<app>-setup.exe` and `/daemon/v{version}/<app>-setup.exe`.
+   Only then proceed with a separately authorized installer release. Keep
+   its stable readiness check intact. For staging, rerun a timed-out
+   installer job only after the equivalent staging promotion.
+4. Verify the Windows browser route and previous MSI links redirect to the
+   stable setup and its bytes match the checksum. Keep setup available
+   through pauses. Serving a historical MSI can stop unrelated processes.
 
 ## Plugin artifacts
 

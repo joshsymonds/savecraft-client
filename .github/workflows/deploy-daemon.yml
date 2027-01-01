@@ -49,7 +49,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write  # Required for Azure OIDC federated auth
 
 env:
   GOEXPERIMENT: jsonv2
@@ -70,6 +69,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install pinned Wrangler
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: install/worker
 
       - name: Test daemon release with local fixtures
         run: node --test scripts/daemon-assets.test.mjs
@@ -174,6 +177,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -201,17 +206,7 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          echo "$SIGNING_KEY" | base64 -d > /tmp/signing_key.priv
-          for f in dist/"${APP_NAME}"-daemon-*; do
-            [ -f "$f" ] || continue
-            [[ "$f" == *.sig ]] && continue
-            go run ./cmd/savecraft-sign/ "$f" /tmp/signing_key.priv
-          done
-
-      - name: Clean up signing key
-        if: always()
-        run: rm -f /tmp/signing_key.priv
+        run: node scripts/daemon-release.mjs sign dist/"${APP_NAME}"-daemon-*
 
       - uses: actions/upload-artifact@v4
         with:
@@ -232,8 +227,13 @@ jobs:
     needs: [environment]
     runs-on: windows-latest
     environment: signing
+    permissions:
+      contents: read
+      id-token: write  # Azure signing only
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
@@ -314,18 +314,7 @@ jobs:
           SIGNING_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
         shell: bash
-        run: |
-          echo "$SIGNING_KEY" | base64 -d > /tmp/signing_key.priv
-          for f in dist/"${APP_NAME}"-daemon-windows-* dist/"${APP_NAME}"-tray-windows-*; do
-            [ -f "$f" ] || continue
-            [[ "$f" == *.sig ]] && continue
-            go run ./cmd/savecraft-sign/ "$f" /tmp/signing_key.priv
-          done
-
-      - name: Clean up signing key
-        if: always()
-        shell: bash
-        run: rm -f /tmp/signing_key.priv
+        run: node scripts/daemon-release.mjs sign dist/"${APP_NAME}"-daemon-windows-* dist/"${APP_NAME}"-tray-windows-*
 
       - uses: actions/upload-artifact@v4
         with:
@@ -337,7 +326,6 @@ jobs:
 
   candidate:
     name: Sign and store immutable candidate
-    environment: daemon-candidate-${{ needs.environment.outputs.environment }}
     needs: [environment, build, build-windows, test, windows-tests]
     runs-on: ubuntu-latest
     env:
@@ -345,6 +333,8 @@ jobs:
       VERSION: ${{ needs.environment.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -364,23 +354,17 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install pinned Wrangler
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: install/worker
+
       - name: Generate checksums and sign manifest and candidate receipt
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          SIGNING_KEY_PATH=$(mktemp)
-          export SIGNING_KEY_PATH
-          trap 'rm -f "$SIGNING_KEY_PATH"' EXIT
-          echo "$SIGNING_KEY" | base64 -d > "$SIGNING_KEY_PATH"
-          unset SIGNING_KEY
-          node scripts/daemon-release.mjs prepare
+        run: node scripts/daemon-release.mjs prepare
 
-      - name: Verify and create versioned objects only
+      - name: Verify, reserve and check public versioned objects
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.DAEMON_CANDIDATE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DAEMON_CANDIDATE_SECRET_ACCESS_KEY }}
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_MAX_ATTEMPTS: "4"
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: node scripts/daemon-release.mjs candidate
