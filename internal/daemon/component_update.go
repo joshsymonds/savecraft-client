@@ -77,7 +77,7 @@ func (d *Daemon) StorePendingUpdate(result *CheckResult) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pendingUpdate = result
-	d.checked(result, nil)
+	d.checked(result, result.checkFailure())
 }
 
 func (d *Daemon) componentFailure(ctx context.Context, version, message string, err error) {
@@ -120,8 +120,10 @@ func (d *Daemon) checkSelfUpdate(ctx context.Context) {
 	}
 }
 
+// Failed checks are recorded here. Callers publish successful observations
+// only after deciding whether to accept the selection.
 func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResult, error) {
-	d.checking()
+	d.checking(target)
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	var result *CheckResult
 	var err error
@@ -131,9 +133,9 @@ func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResul
 		result, err = d.updater.CheckVersion(ctx, d.cfg.Version, platform, target)
 	}
 	if ctx.Err() != nil {
+		d.health.discardCheck(nil)
 		return nil, fmt.Errorf("check release: %w", ctx.Err())
 	}
-	d.checked(result, err)
 	if failure, ok := errors.AsType[*TrayCheckError](err); ok {
 		if d.cfg.TrayBinaryPath == "" {
 			return result, nil
@@ -141,6 +143,7 @@ func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResul
 		d.mu.Lock()
 		if d.olderOffer(failure.Version) {
 			d.mu.Unlock()
+			d.health.discardCheck(err)
 			return nil, ErrUpToDate
 		}
 		d.stopApplyTimer()
@@ -149,11 +152,13 @@ func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResul
 		d.mu.Unlock()
 		d.componentFailure(ctx, failure.Version, "tray check failed. "+d.componentAdvice(ctx, trayComponent, err), err)
 		if result == nil || result.Daemon == nil {
+			d.checked(nil, failure)
 			return nil, failure
 		}
 		return &CheckResult{Daemon: result.Daemon, trayFailure: failure, retryTarget: target}, nil
 	}
 	if err != nil && !errors.Is(err, ErrUpToDate) {
+		d.checked(nil, err)
 		if target == "" {
 			target = d.cfg.Version
 		}
@@ -176,14 +181,17 @@ func (d *Daemon) reconcileComponents(ctx context.Context, target string) {
 	// A stable miss or an older release cannot retire a checked candidate.
 	if d.olderOffer(result.version()) && (target == "" || d.olderOffer(target)) {
 		d.mu.Unlock()
+		d.health.discardCheck(result.checkFailure())
 		return
 	}
 	// A newer notice arrived during verification. If unsupported,
 	// reverify this fallback before applying it.
 	if d.update.preferNewer(target) {
 		d.mu.Unlock()
+		d.health.discardCheck(result.checkFailure())
 		return
 	}
+	d.checked(result, result.checkFailure())
 	d.stopApplyTimer()
 	d.pendingUpdate = result
 	if result.version() == "" {
@@ -320,6 +328,7 @@ func (d *Daemon) applyPending(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		d.checked(result, result.checkFailure())
 		if result.version() == "" {
 			d.mu.Lock()
 			d.clearUpdate()

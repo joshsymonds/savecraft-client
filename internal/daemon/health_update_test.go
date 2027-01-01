@@ -228,3 +228,79 @@ func TestHealthTrayRestoreAndCheckRetry(t *testing.T) {
 		t.Fatal(tray, report)
 	}
 }
+
+func TestHealthOwnTrayPreservesDaemonInstall(t *testing.T) {
+	for name, checkErr := range map[string]error{"installed": nil, "current": ErrUpToDate, "failed": ErrUpdateSignature} {
+		t.Run(name, func(t *testing.T) {
+			u := &targetedUpdater{check: func(target string) (*CheckResult, error) {
+				if checkErr != nil {
+					return nil, checkErr
+				}
+				return &CheckResult{Tray: &UpdateInfo{Version: target}}, nil
+			}}
+			d := targetDaemon(u)
+			d.cfg.TrayBinaryPath = "tray"
+			d.ObserveInstallation()
+			d.checkOwnTray(t.Context(), true)
+			d.waitForUpdates()
+			d.announceOnline(t.Context())
+			report := d.healthReport(time.Now())
+			if got := report.DaemonUpdate; got.GetStage() != pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_RECONNECTED ||
+				got.GetTargetVersion() != d.cfg.Version {
+				t.Fatalf("lost confirmed handoff during tray repair: %v", got)
+			}
+			tray := d.health.tray.current.report(false)
+			switch {
+			case checkErr == nil:
+				if tray.GetStage() != pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_INSTALLED {
+					t.Fatal(tray)
+				}
+			case errors.Is(checkErr, ErrUpToDate):
+				if tray.GetStage() != pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_IDLE {
+					t.Fatal(tray)
+				}
+			default:
+				assertOutcome(t, report, pb.HealthCategory_HEALTH_CATEGORY_UPDATE_VERIFY, 0, 1)
+				if tray.GetStage() != pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED ||
+					tray.GetTargetVersion() != d.cfg.Version ||
+					tray.GetFailureCategory() != pb.HealthCategory_HEALTH_CATEGORY_UPDATE_VERIFY {
+					t.Fatal(tray)
+				}
+			}
+		})
+	}
+}
+
+func TestHealthIgnoredPollPreservesCandidateRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const candidate = "2.8.0"
+		var stable string
+		u := &targetedUpdater{check: func(target string) (*CheckResult, error) {
+			if target == "" {
+				target = stable
+			}
+			if target == "" {
+				return nil, ErrUpToDate
+			}
+			return &CheckResult{Daemon: &UpdateInfo{Version: target}}, nil
+		}}
+		d := targetDaemon(u)
+		u.applyErr = ErrUpdateStorage
+		d.startCheck(t.Context(), &pb.SourceUpdateAvailable{Version: candidate})
+		d.waitForUpdates()
+		for _, stable = range []string{"2.6.0", ""} {
+			d.checkSelfUpdate(t.Context())
+			report := d.healthReport(time.Now())
+			if got := report.DaemonUpdate; d.PendingVersion() != candidate || got.GetTargetVersion() != candidate ||
+				got.GetStage() != pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED {
+				t.Errorf("stable %q displaced pending failure: %v", stable, got)
+			}
+			time.Sleep(healthInterval)
+		}
+		u.applyErr = nil
+		if _, err := d.ApplyPendingUpdate(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		assertOutcome(t, d.healthReport(time.Now()), pb.HealthCategory_HEALTH_CATEGORY_UPDATE_INSTALL, 1, 1)
+	})
+}

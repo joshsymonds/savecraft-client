@@ -30,8 +30,16 @@ func (u updateObservation) report(staging bool) *pb.HealthUpdate {
 
 type componentHealth struct {
 	current    updateObservation
+	checking   updateObservation // temporary until selection accepts a result
 	retryCheck pb.HealthCategory
 	retry      updateObservation // preserve the last failed attempt through rechecks
+}
+
+func (c *componentHealth) observation() updateObservation {
+	if c.checking.stage != 0 {
+		return c.checking
+	}
+	return c.current
 }
 
 func updateCategory(err error, fallback pb.HealthCategory) pb.HealthCategory {
@@ -54,12 +62,21 @@ func (health *ProcessHealth) observe(
 	stage pb.HealthUpdateStage,
 	failure pb.HealthCategory,
 ) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	health.observeLocked(component, target, stage, failure)
+}
+
+func (health *ProcessHealth) observeLocked(
+	component *componentHealth,
+	target string,
+	stage pb.HealthUpdateStage,
+	failure pb.HealthCategory,
+) {
 	if !version.Public(target) && version.StagingRun(target) == 0 {
 		target = ""
 	}
-	health.mu.Lock()
-	defer health.mu.Unlock()
-	previous := component.current.stage
+	previous := component.observation().stage
 	component.current = updateObservation{target, stage, failure}
 	if previous == pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_ROLLED_BACK && failure != 0 {
 		// A confirmed restore is the latest stage. The failed attempt still counts.
@@ -73,11 +90,6 @@ func (health *ProcessHealth) observe(
 		} else {
 			component.retry = component.current
 		}
-	case stage == pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_CHECKING:
-		if component.retryCheck != 0 {
-			increment(&health.totals.outcomes[component.retryCheck].retries)
-			component.retryCheck = 0
-		}
 	case stage == pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_INSTALLING:
 		if component.retry.failure != 0 && target != "" && target == component.retry.target {
 			increment(&health.totals.outcomes[component.retry.failure].retries)
@@ -88,26 +100,72 @@ func (health *ProcessHealth) observe(
 	}
 }
 
-func (d *Daemon) checking() {
+func (d *Daemon) checking(target string) {
 	health := d.health
-	health.observe(&health.daemon, "", pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_CHECKING, 0)
-	if d.cfg.TrayBinaryPath != "" {
-		health.observe(&health.tray, "", pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_CHECKING, 0)
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	check := updateObservation{target: target, stage: pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_CHECKING}
+	// A check of the running release can only repair the tray. The
+	// authenticated announcement may arrive while this check is in flight.
+	if target == "" || target != d.cfg.Version || d.cfg.TrayBinaryPath == "" {
+		health.daemon.checking = check
 	}
+	if d.cfg.TrayBinaryPath != "" {
+		health.tray.checking = check
+	}
+	// Both paths fetch a manifest, including a retry after a shared failure.
+	for _, component := range []*componentHealth{&health.daemon, &health.tray} {
+		if component.retryCheck != 0 {
+			increment(&health.totals.outcomes[component.retryCheck].retries)
+			component.retryCheck = 0
+		}
+	}
+}
+
+func (r *CheckResult) checkFailure() error {
+	if r != nil && r.trayFailure != nil {
+		return r.trayFailure
+	}
+	return nil
+}
+
+// A discarded selection still counts any failed check it performed.
+func (health *ProcessHealth) discardCheck(err error) {
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	health.clearCheckLocked()
+	if err != nil {
+		category := updateCategory(err, pb.HealthCategory_HEALTH_CATEGORY_UPDATE_CHECK)
+		increment(&health.totals.outcomes[category].failures)
+	}
+}
+
+func (health *ProcessHealth) clearCheckLocked() {
+	health.daemon.checking = updateObservation{}
+	health.tray.checking = updateObservation{}
 }
 
 func (d *Daemon) checked(result *CheckResult, err error) {
 	health := d.health
+	health.mu.Lock()
+	defer health.mu.Unlock()
+	defer health.clearCheckLocked()
 	trayErr, trayOnly := errors.AsType[*TrayCheckError](err)
+	repair := health.tray.checking.stage != 0 && health.daemon.checking.stage == 0
 	if err != nil && !trayOnly && !errors.Is(err, ErrUpToDate) {
-		health.observe(
-			&health.daemon,
-			"",
+		component := &health.daemon
+		if repair {
+			component = &health.tray
+		} else {
+			// A shared manifest failure is one failure. No separate tray result.
+			health.observeLocked(&health.tray, "", 0, 0)
+		}
+		health.observeLocked(
+			component,
+			component.checking.target,
 			pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,
 			updateCategory(err, pb.HealthCategory_HEALTH_CATEGORY_UPDATE_CHECK),
 		)
-		// A shared manifest failure is one failure. No separate tray result.
-		health.observe(&health.tray, "", 0, 0)
 		return
 	}
 	if result == nil {
@@ -115,15 +173,19 @@ func (d *Daemon) checked(result *CheckResult, err error) {
 	}
 	offer := func(component *componentHealth, info *UpdateInfo) {
 		if info == nil {
-			health.observe(component, "", pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_IDLE, 0)
+			health.observeLocked(component, "", pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_IDLE, 0)
 		} else {
-			health.observe(component, info.Version, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_OFFERED, 0)
+			health.observeLocked(component, info.Version, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_OFFERED, 0)
 		}
 	}
-	offer(&health.daemon, result.Daemon)
+	// A successful repair check can settle a prior shared manifest
+	// failure, but cannot supersede a daemon release observation.
+	if !repair || health.daemon.current.target == "" {
+		offer(&health.daemon, result.Daemon)
+	}
 	if d.cfg.TrayBinaryPath != "" {
 		if trayOnly {
-			health.observe(
+			health.observeLocked(
 				&health.tray,
 				trayErr.Version,
 				pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,

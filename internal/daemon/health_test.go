@@ -321,7 +321,7 @@ func TestHealthBounds(t *testing.T) {
 func TestHealthBusyAndUnknown(t *testing.T) {
 	d := newSyncFixture("d2r").d
 	d.cfg.Version = "0.0.0-dev.42.private"
-	d.checking()
+	d.checking("")
 	d.checked(&CheckResult{Daemon: &UpdateInfo{Version: "private-name"}}, nil)
 	now := time.Now()
 	reports := 0
@@ -392,4 +392,37 @@ func TestHealthStagingReleases(t *testing.T) {
 	if r = prod.healthReport(time.Now()); r.GetDaemonUpdate().TargetVersion != nil || r.GetDaemonVersion() != "2.6.0" {
 		t.Fatal("staging version exposed in production", r)
 	}
+}
+
+func TestHealthNewWorkOverParkedSave(t *testing.T) {
+	bothUnits(t, func(t *testing.T, f *syncFixture) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			f.event(t)
+			f.reject(t, f.push(t, 0), pb.PushSaveError_PUSH_SAVE_ERROR_INVALID_INPUT)
+			time.Sleep(time.Hour)
+			queue := &fileQueue{jobs: make(map[gamePath]fileJob)}
+			f.d.work = queue
+			f.edit("B")
+			f.event(t)
+			f.event(t)
+			time.Sleep(time.Minute)
+			report := f.d.healthReport(time.Now())
+			if report.GetPendingWork() != 1 || report.GetOldestPendingAgeSeconds() != 60 ||
+				report.GetRetryingWork() != 0 || report.GetFailedWork() != 1 {
+				t.Errorf("queued over parked input: %v", report)
+			}
+			job := queue.pop()
+			scan := f.d.beginWork(job.game, job.path, job.directory, job.entered)
+			if work := f.d.workHealth(); work.pending != 1 || time.Since(work.oldest) != time.Minute {
+				t.Errorf("active scan over parked input: %+v", work)
+			}
+			f.d.endScan(scan)
+			f.d.processFile(t.Context(), job)
+			ackPush(t, f.d, f.ws, 1)
+			if work := f.d.workHealth(); work.pending != 0 || work.failed != 0 {
+				t.Fatalf("settled work: %+v", work)
+			}
+		})
+	})
 }

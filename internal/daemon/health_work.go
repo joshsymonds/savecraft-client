@@ -27,8 +27,12 @@ func (work *workHealth) add(start time.Time, retry bool) {
 	}
 }
 
-// Caller holds d.mu. The pending ledger takes precedence over an overlapping
-// scan, then the active worker, then a coalesced follow-up job.
+func (item *pendingSave) parked() bool {
+	return item.due.IsZero() && item.id == ""
+}
+
+// Caller holds d.mu. Outstanding deliveries take precedence over overlapping
+// scans and jobs. A parked input can coexist with a fresh edit at that path.
 func (d *Daemon) workHealth() workHealth {
 	n := len(d.pending) + len(d.scans)
 	if n > healthWorkLimit {
@@ -46,12 +50,12 @@ func (d *Daemon) workHealth() workHealth {
 		d.countJobs(&work, queue)
 	}
 	for key, scan := range d.scans {
-		if d.pending[key] == nil {
+		if item := d.pending[key]; item == nil || item.parked() && item.scan != scan && item.readRetry != scan {
 			work.add(scan.entered, scan.retrying())
 		}
 	}
 	for _, item := range d.pending {
-		if item.due.IsZero() && item.id == "" {
+		if item.parked() {
 			work.failed++
 			continue
 		}
@@ -67,7 +71,9 @@ func (d *Daemon) workHealth() workHealth {
 
 func (d *Daemon) countJobs(work *workHealth, queue *fileQueue) {
 	count := func(job fileJob) {
-		if job.path != "" && d.pending[job.key()] == nil && d.scans[job.key()] == nil &&
+		key := job.key()
+		item := d.pending[key]
+		if job.path != "" && (item == nil || item.parked()) && d.scans[key] == nil &&
 			d.pluginGenerations[job.game] == job.generation {
 			work.add(job.entered, false)
 		}

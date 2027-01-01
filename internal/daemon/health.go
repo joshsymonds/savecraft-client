@@ -124,9 +124,9 @@ func (d *Daemon) healthReport(now time.Time) *pb.SourceHealth {
 	// The process lock never spans sampling, IO, or a delivery lock.
 	health.mu.Lock()
 	sample.healthTotals = health.totals
-	sample.daemon = health.daemon.current
+	sample.daemon = health.daemon.observation()
 	if runtime.GOOS == healthWindows {
-		sample.tray, sample.trayVersion = health.tray.current, health.trayVersion
+		sample.tray, sample.trayVersion = health.tray.observation(), health.trayVersion
 	}
 	if health.sequence >= healthMaxExact || health.sequence != 0 &&
 		(now.Sub(health.last) < healthMinimum || now.Sub(health.last) < healthInterval && sample == health.previous) {
