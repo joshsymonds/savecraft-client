@@ -92,6 +92,9 @@ func (d *Daemon) resetSession() {
 	clear(d.lastSnapshot)
 	if d.sessionLinked {
 		clear(d.revisions)
+	} else {
+		// Keep unclaimed disk records for the first identified account only.
+		maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return r.sessionOnly })
 	}
 	d.retiredMillis = 0
 	clear(d.ownedSave)
@@ -144,12 +147,9 @@ func (d *Daemon) invalidateParser(game string) {
 	}
 	// A reload must not make a rejected or unconfirmed snapshot look
 	// newer. Leave these slots eligible for pruning by the next inventory.
-	var outstanding map[string]cachedRevision
+	outstanding := make(map[string]cachedRevision)
 	for slot, record := range d.revisions {
-		if record.Game == game && record.live {
-			if outstanding == nil {
-				outstanding = make(map[string]cachedRevision)
-			}
+		if record.Game == game {
 			record.live = false
 			outstanding[slot] = record
 		}

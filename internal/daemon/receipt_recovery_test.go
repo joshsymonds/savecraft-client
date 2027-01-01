@@ -296,3 +296,62 @@ func TestConflictSurvivesParserActivationAndRestart(t *testing.T) {
 		f.checkSettled(t, "C")
 	})
 }
+
+func TestConflictAcrossInterruptedReload(t *testing.T) {
+	for _, mode := range []string{"durable", "anonymous", "no-cache"} {
+		t.Run(mode, func(t *testing.T) {
+			bothUnits(t, func(t *testing.T, f *syncFixture) {
+				t.Helper()
+				user := "same"
+				if mode == "anonymous" {
+					user = ""
+				}
+				if mode != "no-cache" {
+					f.d.configDir, f.d.cfg.SourceUUID = t.TempDir(), "device"
+				}
+				f.d.handleSourceLinked(t.Context(), user)
+				f.configureSaves(t)
+				f.event(t)
+				initial := f.push(t, 0)
+				f.reject(t, initial, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
+				f.now = f.now.Add(time.Minute)
+				f.fs.readErrs = map[string]error{f.member: errors.New("busy")}
+				f.d.handlePluginReload(t.Context(), f.game)
+				if countEventType(f.ws, "pushSave") != 1 {
+					t.Fatal("sent during failed read")
+				}
+				f.fs.readErrs = nil
+				f.d.handlePluginReload(t.Context(), f.game)
+				replay := f.push(t, 1)
+				if !proto.Equal(initial.ParsedAt, replay.ParsedAt) {
+					t.Fatal("a second reload advanced an unchanged conflict")
+				}
+				if mode == "anonymous" {
+					_, err := os.Stat(filepath.Join(f.d.configDir, revisionCacheFile))
+					if !errors.Is(err, fs.ErrNotExist) {
+						t.Fatal("anonymous revision persisted")
+					}
+				}
+				f.reject(t, replay, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
+				if mode == "durable" {
+					f.d.cfg.ConfigDir = f.d.configDir
+					f.d = New(f.d.cfg, f.fs, newFakeWatcher(), f.runner, f.ws, f.d.plugins, nil, testLogger())
+					f.d.now = func() time.Time { return f.now }
+					f.d.handleSourceLinked(t.Context(), user)
+					f.configureSaves(t)
+					f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], true)
+					restarted := f.push(t, 2)
+					if !proto.Equal(initial.ParsedAt, restarted.ParsedAt) {
+						t.Fatal("restart advanced the interrupted conflict")
+					}
+					f.reject(t, restarted, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
+				}
+				next := countEventType(f.ws, "pushSave")
+				f.edit("C")
+				f.event(t)
+				f.persist(t, next, true)
+				f.checkSettled(t, "C")
+			})
+		})
+	}
+}

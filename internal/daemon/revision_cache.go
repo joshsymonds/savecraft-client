@@ -20,10 +20,11 @@ const revisionCacheFile = "save_revisions.json"
 // A restart can reuse an ordering timestamp, never a receipt. Neither the
 // account, filenames, player names nor save payloads belong in this cache.
 type cachedRevision struct {
-	Game   string `json:"game"`
-	Digest string `json:"digest"`
-	Millis int64  `json:"millis"`
-	live   bool   // set on claim, never serialized
+	Game        string `json:"game"`
+	Digest      string `json:"digest"`
+	Millis      int64  `json:"millis"`
+	live        bool   // set on claim, never serialized
+	sessionOnly bool   // no durable account or storage
 }
 
 func revisionSlot(path gamePath) string {
@@ -48,9 +49,6 @@ func (d *Daemon) revisionDigest(scan *saveScan, cache *sectionHashCache, push *p
 	d.mu.RLock()
 	user := d.sessionUser
 	d.mu.RUnlock()
-	if d.configDir == "" || d.cfg.SourceUUID == "" || user == "" {
-		return ""
-	}
 	identity, err := proto.MarshalOptions{Deterministic: true}.Marshal(push.Identity)
 	if err != nil {
 		return ""
@@ -79,7 +77,10 @@ func (d *Daemon) rememberRevision(scan *saveScan, digest string, millis int64, c
 	if d.revisions == nil {
 		d.revisions = make(map[string]cachedRevision)
 	}
-	d.revisions[slot] = cachedRevision{Game: scan.gameID, Digest: digest, Millis: millis, live: true}
+	d.revisions[slot] = cachedRevision{
+		Game: scan.gameID, Digest: digest, Millis: millis, live: true,
+		sessionOnly: d.configDir == "" || d.cfg.SourceUUID == "" || d.sessionUser == "",
+	}
 	return millis
 }
 
@@ -116,8 +117,13 @@ func (d *Daemon) pruneRevisions(batch *scanBatch) {
 // Never hold the daemon lock across serialization or filesystem operations.
 func (d *Daemon) persistRevisions() error {
 	d.mu.RLock()
+	if d.configDir == "" || d.cfg.SourceUUID == "" || d.sessionUser == "" {
+		d.mu.RUnlock()
+		return nil
+	}
 	entries := maps.Clone(d.revisions)
 	d.mu.RUnlock()
+	maps.DeleteFunc(entries, func(_ string, r cachedRevision) bool { return r.sessionOnly })
 	data, err := json.Marshal(entries)
 	if err != nil {
 		return fmt.Errorf("marshal revisions: %w", err)

@@ -392,11 +392,11 @@ func TestColdRecoveryAndInvalidation(t *testing.T) {
 					t.Fatal("missing fresh complete push")
 				}
 				switch action {
-				case "reload", "remove":
+				case "remove":
 					if p.ParsedAt.AsTime().UnixMilli() <= stale.ParsedAt.AsTime().UnixMilli() {
 						t.Fatal("invalidation reused the retired revision")
 					}
-				case "reconnect", "rescan":
+				case "reload", "reconnect", "rescan":
 					if !proto.Equal(p.ParsedAt, stale.ParsedAt) {
 						t.Fatal("replay advanced an uncertain revision")
 					}
