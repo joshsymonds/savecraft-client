@@ -279,7 +279,12 @@ func TestConflictSurvivesParserActivationAndRestart(t *testing.T) {
 			action()
 			replay := f.push(t, i+1)
 			if !proto.Equal(initial.ParsedAt, replay.ParsedAt) || replay.GetPushId() == initial.GetPushId() {
-				t.Errorf("step %d advanced unchanged conflict from %v to %v or reused ID", i, initial.ParsedAt, replay.ParsedAt)
+				t.Errorf(
+					"step %d advanced unchanged conflict from %v to %v or reused ID",
+					i,
+					initial.ParsedAt,
+					replay.ParsedAt,
+				)
 			}
 			f.reject(t, replay, pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT)
 		}
