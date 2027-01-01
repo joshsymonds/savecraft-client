@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +55,32 @@ func oomFromStderr(stderr []byte) bool {
 	return bytes.Contains(stderr, []byte("memory allocation of")) ||
 		bytes.Contains(stderr, []byte("out of memory"))
 }
+
+// Keep only a bounded diagnostic excerpt. Continue checking for allocation
+// traps across writes even after the excerpt fills.
+type guestLog struct {
+	excerpt []byte
+	tail    []byte
+	oom     bool
+}
+
+func (l *guestLog) Write(chunk []byte) (int, error) {
+	const excerptSize = 4096
+	const overlap = len("memory allocation of") - 1
+	l.excerpt = append(l.excerpt, chunk[:min(len(chunk), excerptSize-len(l.excerpt))]...)
+	if !l.oom {
+		l.tail = append(l.tail, chunk[:min(len(chunk), overlap)]...)
+		l.oom = oomFromStderr(l.tail) || oomFromStderr(chunk)
+		suffix := l.tail
+		if len(chunk) >= overlap {
+			suffix = chunk
+		}
+		l.tail = append(l.tail[:0], suffix[max(0, len(suffix)-overlap):]...)
+	}
+	return len(chunk), nil
+}
+
+func (l *guestLog) String() string { return string(l.excerpt) }
 
 // defaultParseTimeout bounds a single plugin execution. Combined with
 // WithCloseOnContextDone, a wedged or infinite-looping plugin is unwound
@@ -188,6 +214,31 @@ func (wr *WazeroRunner) LoadPluginWithCommit(
 	next := &pluginModule{compiled: compiled}
 	next.refs.Store(1)
 
+	// Run relies on the WASI command ABI. Instantiation alone succeeds
+	// even if there is no _start function to invoke.
+	start := compiled.ExportedFunctions()["_start"]
+	if start == nil || len(start.ParamTypes()) != 0 || len(start.ResultTypes()) != 0 {
+		next.release(ctx)
+		return fmt.Errorf("plugin %s must export WASI _start with no parameters or results", gameID)
+	}
+
+	// Compilation alone does not resolve imports. Link an anonymous instance
+	// before publication without invoking the command's WASI _start.
+	probeCtx, cancel := context.WithTimeout(ctx, wr.parseTimeout)
+	defer cancel()
+	probe, err := wr.runtime.InstantiateModule(
+		probeCtx,
+		compiled,
+		wazero.NewModuleConfig().WithName("").WithStartFunctions(),
+	)
+	if err == nil {
+		err = probe.Close(context.WithoutCancel(ctx))
+	}
+	if err != nil {
+		next.release(ctx)
+		return fmt.Errorf("instantiate plugin %s: %w", gameID, err)
+	}
+
 	wr.mu.Lock()
 	defer wr.mu.Unlock()
 	switch {
@@ -211,13 +262,26 @@ func (wr *WazeroRunner) LoadPluginWithCommit(
 }
 
 // Run executes the plugin for gameID, feeding saveBytes on stdin and parsing ndjson from stdout.
-// Status lines are forwarded via onStatus. Returns the final GameState or an error.
+// Run coalesces progress while onStatus is busy. A callback already in
+// progress may finish after cancellation. Returns the final GameState or an error.
 func (wr *WazeroRunner) Run(
 	ctx context.Context,
 	gameID string,
 	fileName string,
 	saveBytes []byte,
 	onStatus func(string),
+) (*daemon.GameState, error) {
+	return wr.RunIfCurrent(ctx, gameID, fileName, saveBytes, onStatus, nil)
+}
+
+// RunIfCurrent pins the module before checking the scan that selected its
+// input. Publication retires old scans under the same module lookup lock.
+func (wr *WazeroRunner) RunIfCurrent(
+	ctx context.Context,
+	gameID, fileName string,
+	saveBytes []byte,
+	onStatus func(string),
+	current func() bool,
 ) (*daemon.GameState, error) {
 	wr.mu.Lock()
 	module := wr.modules[gameID]
@@ -231,8 +295,18 @@ func (wr *WazeroRunner) Run(
 	defer wr.busy.Done()
 	defer module.release(ctx)
 
+	if current != nil && !current() {
+		return nil, errors.New("save scan retired")
+	}
+
+	return wr.execute(ctx, module, gameID, fileName, saveBytes, onStatus)
+}
+
+func (wr *WazeroRunner) execute(
+	ctx context.Context, module *pluginModule, gameID, fileName string, saveBytes []byte, onStatus func(string),
+) (*daemon.GameState, error) {
 	stdoutR, stdoutW := io.Pipe()
-	var stderr bytes.Buffer
+	var stderr guestLog
 
 	id := wr.counter.Add(1)
 	config := wazero.NewModuleConfig().
@@ -247,16 +321,16 @@ func (wr *WazeroRunner) Run(
 		parseErr error
 	)
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		result, parseErr = wr.parsePluginOutput(stdoutR, onStatus)
-	})
-
 	// Bound every execution. With WithCloseOnContextDone(true) a timeout or a
 	// parent-context cancel unwinds the guest instead of pinning this
 	// goroutine (and its OS thread) forever.
 	runCtx, cancel := context.WithTimeout(ctx, wr.parseTimeout)
 	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		result, parseErr = wr.parseRunOutput(runCtx, stdoutR, onStatus)
+	})
 
 	mod, instantiateErr := wr.runtime.InstantiateModule(runCtx, module.compiled, config)
 	if err := stdoutW.Close(); err != nil {
@@ -293,7 +367,7 @@ func (wr *WazeroRunner) Run(
 			// A guest that died allocating hit the memory cap: report it as a
 			// structured resource_limit error so the daemon forwards a
 			// RESOURCE_LIMIT ParseFailed instead of a generic parse error.
-			if oomFromStderr(stderr.Bytes()) {
+			if stderr.oom {
 				return nil, &daemon.PluginError{
 					Type: daemon.PluginErrorTypeResourceLimit,
 					Message: fmt.Sprintf(
@@ -313,6 +387,50 @@ func (wr *WazeroRunner) Run(
 	return result, nil
 }
 
+// Progress is best effort. Keep the first update and at most the latest
+// pending one while a send is in flight, so a slow socket cannot back up
+// the guest's stdout pipe. Join delivery before returning a result. On
+// timeout only the in-flight callback may finish independently.
+func (wr *WazeroRunner) parseRunOutput(
+	ctx context.Context, stdout io.Reader, onStatus func(string),
+) (*daemon.GameState, error) {
+	if onStatus == nil {
+		return wr.parsePluginOutput(stdout, nil)
+	}
+	var pending chan string
+	done := make(chan struct{})
+	result, err := wr.parsePluginOutput(stdout, func(message string) {
+		if pending == nil {
+			pending = make(chan string, 1)
+			go func() {
+				defer close(done)
+				for ctx.Err() == nil {
+					onStatus(message)
+					var ok bool
+					message, ok = <-pending
+					if !ok {
+						return
+					}
+				}
+			}()
+			return
+		}
+		select {
+		case <-pending:
+		default:
+		}
+		pending <- message
+	})
+	if pending != nil {
+		close(pending)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return result, err
+}
+
 // parsePluginOutput reads ndjson lines from the plugin's stdout, forwarding
 // status messages via onStatus and returning the parsed GameState or error.
 func (wr *WazeroRunner) parsePluginOutput(
@@ -330,13 +448,27 @@ func (wr *WazeroRunner) parsePluginOutput(
 	)
 
 	for scanner.Scan() {
+		// Keep draining the pipe so the guest can finish writing. A result
+		// is authoritative only if it was the final line.
+		if parseErr != nil {
+			continue
+		}
 		if splitter.consumeLineTooLong() {
-			parseErr = fmt.Errorf("result exceeds %d byte limit", maxResultSize)
+			parseErr = daemon.ErrPluginResultTooLarge
+			continue
+		}
+		if result != nil {
+			parseErr = errors.New("unexpected output after plugin result")
 			continue
 		}
 		line := scanner.Bytes()
 		var msg pluginLine
 		if err := json.Unmarshal(line, &msg); err != nil {
+			// Allow leading plain-text noise, but a malformed NDJSON
+			// object could be a failed attempt at a terminal record.
+			if bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+				parseErr = errors.New("malformed plugin output")
+			}
 			continue
 		}
 
@@ -346,20 +478,7 @@ func (wr *WazeroRunner) parsePluginOutput(
 				onStatus(msg.Message)
 			}
 		case "result":
-			if len(line) > maxResultSize {
-				parseErr = fmt.Errorf("result exceeds %d byte limit", maxResultSize)
-				continue
-			}
-			result = &daemon.GameState{
-				Identity: daemon.Identity{
-					SaveName:    msg.Identity.SaveName,
-					GameID:      msg.Identity.GameID,
-					Extra:       msg.Identity.Extra,
-					DisplayName: msg.Identity.DisplayName,
-				},
-				Summary:  msg.Summary,
-				Sections: msg.Sections,
-			}
+			result, parseErr = msg.gameState(len(line))
 		case "error":
 			parseErr = &daemon.PluginError{
 				Type:       msg.ErrorType,
@@ -372,11 +491,33 @@ func (wr *WazeroRunner) parsePluginOutput(
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read plugin output: %w", err)
 	}
-	if result == nil && parseErr == nil {
-		parseErr = errPluginProducedNoResult
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if result == nil {
+		return nil, errPluginProducedNoResult
 	}
 
-	return result, parseErr
+	return result, nil
+}
+
+func (msg *pluginLine) gameState(size int) (*daemon.GameState, error) {
+	if size > maxResultSize {
+		return nil, daemon.ErrPluginResultTooLarge
+	}
+	if msg.Identity.GameID == "" {
+		return nil, errors.New("missing game identity in plugin result")
+	}
+	return &daemon.GameState{
+		Identity: daemon.Identity{
+			SaveName:    msg.Identity.SaveName,
+			GameID:      msg.Identity.GameID,
+			Extra:       msg.Identity.Extra,
+			DisplayName: msg.Identity.DisplayName,
+		},
+		Summary:  msg.Summary,
+		Sections: msg.Sections,
+	}, nil
 }
 
 // pluginLineSplitter bounds plugin output buffering so an oversized result is

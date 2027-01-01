@@ -3,6 +3,7 @@ package envfile_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/envfile"
@@ -159,9 +160,7 @@ func TestWrite(t *testing.T) {
 		if statErr != nil {
 			t.Fatalf("stat: %v", statErr)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("permissions = %o, want 600", info.Mode().Perm())
-		}
+		checkEnvFileMode(t, info)
 	})
 }
 
@@ -211,5 +210,80 @@ func TestEnvFilePath_Staging(t *testing.T) {
 	want := "/custom/config/savecraft-staging/env"
 	if path != want {
 		t.Errorf("EnvFilePath = %q, want %q", path, want)
+	}
+}
+
+func TestAtomicRewriteOfTemplate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "env")
+	if err := os.WriteFile(path, []byte("OLD=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// On Windows, os.Stat can defer looking up the file ID until SameFile,
+	// when the path would already refer to the replacement.
+	original, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := original.Stat()
+	if closeErr := original.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := envfile.LockRegistration(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeErr := envfile.Write(path, map[string]string{"NEW": "2"})
+	// Setup and the daemon must still exclude each other after the env
+	// inode changes. Closing the handle lets the next registration proceed.
+	if second, lockErr := envfile.LockRegistration(path); lockErr == nil {
+		_ = second.Close()
+		t.Error("replacement released the registration lock")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	next, err := envfile.LockRegistration(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(prior, after) {
+		t.Error("rewrote the template in place")
+	}
+	checkEnvFileMode(t, after)
+	vars, err := envfile.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vars) != 1 || vars["NEW"] != "2" {
+		t.Errorf("rewritten configuration = %v, want only NEW=2", vars)
+	}
+}
+
+func checkEnvFileMode(t *testing.T, info os.FileInfo) {
+	t.Helper()
+	mode := info.Mode().Perm()
+	if runtime.GOOS == "windows" {
+		// Mode reflects the read-only attribute. Privacy comes from the inherited ACL.
+		if mode&0o200 == 0 {
+			t.Error("configuration file is read-only")
+		}
+		return
+	}
+	if mode != 0o600 {
+		t.Errorf("permissions = %o, want 600", mode)
 	}
 }

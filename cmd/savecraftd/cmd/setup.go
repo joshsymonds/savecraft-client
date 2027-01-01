@@ -2,12 +2,15 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -25,9 +28,9 @@ type setupDeps struct {
 	verifyToken    func(ctx context.Context, serverURL, token string) error
 	register       func(ctx context.Context, serverURL, hostname string) (*registerResult, error)
 	writeEnv       func(path string, vars map[string]string) error
-	removeFile     func(path string) error
-	startDaemon    func() error
+	startDaemon    func(context.Context, *registerResult, string) error
 	startTray      func(trayPath string, args ...string) error
+	trayReady      func(path, port, version, generation string) bool
 	boot           func(ctx context.Context) (*localapi.BootResponse, error)
 	link           func(ctx context.Context) (*localapi.LinkResponse, int, error)
 	sleep          func(d time.Duration)
@@ -35,15 +38,18 @@ type setupDeps struct {
 
 // setupConfig holds resolved configuration for the setup command.
 type setupConfig struct {
-	appName     string
-	serverURL   string
-	statusPort  string
-	frontendURL string
-	envPath     string
-	authToken   string // from env file, may be empty
-	hostname    string
-	trayPath    string // empty if tray binary not found
-	output      io.Writer
+	profileLocked bool
+	registration  *registerResult
+	defaultOrigin string
+	generation    string
+	serverURL     string
+	statusPort    string
+	version       string
+	envPath       string
+	authToken     string // from env file, may be empty
+	hostname      string
+	trayPath      string // empty if tray binary not found
+	output        io.Writer
 }
 
 // setupPollSchedule returns the backoff intervals for polling the daemon local API.
@@ -59,8 +65,43 @@ func setupPollSchedule() []time.Duration {
 	}
 }
 
-func buildSetupCommand(serverURL, appName, statusPort, frontendURL string) *cobra.Command {
-	return &cobra.Command{
+func buildSetupCommand(serverURL, appName, statusPort, version string) *cobra.Command {
+	return buildSetupWithDeps(serverURL, appName, statusPort, version, defaultSetupDeps)
+}
+
+func defaultSetupDeps(appName string, client *localapi.Client) setupDeps {
+	svcCfg := svcmgr.Config{
+		Name:        appName + "-daemon",
+		DisplayName: serviceDisplayName,
+		Description: serviceDescription,
+		AppName:     appName,
+	}
+
+	return setupDeps{
+		installService: func() error { return svcmgr.Control(svcCfg, "install") },
+		verifyToken:    httpVerifyToken,
+		register:       wsRegister,
+		writeEnv:       envfile.Write,
+		startDaemon: func(ctx context.Context, reg *registerResult, generation string) error {
+			return startSetupDaemon(ctx, svcCfg, client, reg, generation)
+		},
+		startTray: func(path string, args ...string) error {
+			return startTrayProcess(envfile.EnvFilePath(appName), path, args...)
+		},
+		trayReady: func(path, port, version, generation string) bool {
+			return svcmgr.WaitTrayPoll(appName, path, port, version, generation)
+		},
+		boot:  client.Boot,
+		link:  client.Link,
+		sleep: time.Sleep,
+	}
+}
+
+func buildSetupWithDeps(
+	serverURL, appName, statusPort, version string,
+	makeDeps func(string, *localapi.Client) setupDeps,
+) *cobra.Command {
+	command := &cobra.Command{
 		Use:   "setup",
 		Short: "Install, register, and start the daemon (idempotent)",
 		Long: `Performs the full post-download installation lifecycle:
@@ -73,16 +114,26 @@ func buildSetupCommand(serverURL, appName, statusPort, frontendURL string) *cobr
 Safe to run multiple times — reuses valid credentials and recovers
 from stale state automatically.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			loadEnvFileDefaults(appName)
+			if err := loadEnvFileDefaults(appName); err != nil {
+				return fmt.Errorf("load env: %w", err)
+			}
+			port, err := envfile.StatusPort(appName, statusPort)
+			if err != nil {
+				return fmt.Errorf("read status port: %w", err)
+			}
 
 			resolvedServerURL := os.Getenv(envServerURL)
 			if resolvedServerURL == "" {
 				resolvedServerURL = serverURL
 			}
 
+			if err := requireSecureURL(resolvedServerURL, os.Getenv("SAVECRAFT_DEV") != ""); err != nil {
+				return err
+			}
+
 			hostname, err := os.Hostname()
 			if err != nil {
-				return fmt.Errorf("get hostname: %w", err)
+				return &commandError{"Could not read the device name. Check system settings.", err}
 			}
 			if envID := os.Getenv("SAVECRAFT_SOURCE_ID"); envID != "" {
 				hostname = envID
@@ -90,51 +141,69 @@ from stale state automatically.`,
 
 			exePath, exeErr := os.Executable()
 			if exeErr != nil {
-				return fmt.Errorf("get executable path: %w", exeErr)
+				return &commandError{"Could not locate the daemon executable. Check the installation.", exeErr}
 			}
 
-			trayPath := filepath.Join(filepath.Dir(exePath), "savecraft-tray"+trayBinaryExt())
-			if _, statErr := os.Stat(trayPath); statErr != nil {
-				trayPath = ""
+			client, err := localapi.NewProfileClient("http://localhost:"+port, appName)
+			if err != nil {
+				return &commandError{"Could not identify the current user. Check the Savecraft profile.", err}
 			}
-
-			svcCfg := svcmgr.Config{
-				Name:        appName + "-daemon",
-				DisplayName: serviceDisplayName,
-				Description: serviceDescription,
-				AppName:     appName,
-			}
-
-			client := localapi.NewClient("http://localhost:" + statusPort)
-
 			cfg := setupConfig{
-				appName:     appName,
-				serverURL:   resolvedServerURL,
-				statusPort:  statusPort,
-				frontendURL: frontendURL,
-				envPath:     envfile.EnvFilePath(appName),
-				authToken:   os.Getenv(envAuthToken),
-				hostname:    hostname,
-				trayPath:    trayPath,
-				output:      cmd.ErrOrStderr(),
+				profileLocked: runtime.GOOS == osWindows,
+				defaultOrigin: serverURL,
+
+				serverURL:  resolvedServerURL,
+				statusPort: port,
+				version:    version,
+				envPath:    envfile.EnvFilePath(appName),
+				authToken:  os.Getenv(envAuthToken),
+				hostname:   hostname,
+				trayPath:   setupTrayPath(exePath, runtime.GOOS == osWindows),
+				output:     cmd.OutOrStdout(),
 			}
 
-			deps := setupDeps{
-				installService: func() error { return svcmgr.Control(svcCfg, "install") },
-				verifyToken:    httpVerifyToken,
-				register:       wsRegister,
-				writeEnv:       envfile.Write,
-				removeFile:     os.Remove,
-				startDaemon:    func() error { return svcmgr.Control(svcCfg, "start") },
-				startTray:      startTrayProcess,
-				boot:           client.Boot,
-				link:           client.Link,
-				sleep:          time.Sleep,
-			}
-
+			deps := makeDeps(appName, client)
 			return runSetup(cmd.Context(), cfg, deps)
 		},
 	}
+	if runtime.GOOS == osWindows {
+		serializeSetup(command, envfile.EnvFilePath(appName))
+	}
+	return command
+}
+
+// Windows ships both executables. Let Start report a missing or inaccessible tray.
+func setupTrayPath(exePath string, required bool) string {
+	path := filepath.Join(filepath.Dir(exePath), "savecraft-tray"+trayBinaryExt())
+	if !required {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+	}
+	return path
+}
+
+// Hold the profile from the first read through readiness. A second
+// setup must not register or retire this setup's daemon.
+func serializeSetup(command *cobra.Command, path string) {
+	run := command.RunE
+	command.RunE = func(cmd *cobra.Command, args []string) error {
+		lock, err := lockSetup(path)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		return run(cmd, args)
+	}
+}
+
+func lockSetup(path string) (*os.File, error) {
+	lock, err := envfile.LockRegistration(path)
+	if err != nil {
+		const advice = "Wait for registration to finish, check profile permissions and retry setup."
+		return nil, &commandError{advice, err}
+	}
+	return lock, nil
 }
 
 func runSetup(ctx context.Context, cfg setupConfig, deps setupDeps) error {
@@ -145,184 +214,204 @@ func runSetup(ctx context.Context, cfg setupConfig, deps setupDeps) error {
 	if err := deps.installService(); err != nil {
 		fmt.Fprintln(output)
 
-		return fmt.Errorf("register autostart: %w", err)
+		return &commandError{"Could not register autostart. Check service permissions.", err}
 	}
 	fmt.Fprintln(output, " done")
 
 	// Step 2: Credential check + registration.
-	creds, err := setupCredentials(ctx, cfg, deps, output)
-	if err != nil {
+	if err := setupCredentials(ctx, &cfg, deps, output); err != nil {
 		return err
 	}
 
 	// Step 3: Start daemon + tray.
 	fmt.Fprint(output, "  [3/4] Starting daemon...")
-	if err := deps.startDaemon(); err != nil {
+	if err := deps.startDaemon(ctx, cfg.registration, cfg.generation); err != nil {
 		fmt.Fprintln(output)
 
-		return fmt.Errorf("start daemon: %w", err)
+		if failure, ok := errors.AsType[*commandError](err); ok {
+			return failure
+		}
+		return &commandError{"Could not start daemon. Check the service installation.", err}
 	}
 	if cfg.trayPath != "" {
 		if trayErr := deps.startTray(cfg.trayPath); trayErr != nil {
-			fmt.Fprintf(output, " (tray: %v)", trayErr)
+			fmt.Fprintln(output)
+			return &commandError{"Could not start tray. Check the Savecraft installation and rerun setup.", trayErr}
 		}
 	}
 	fmt.Fprintln(output, " done")
 
 	// Step 4: Wait for link code.
-	return setupPollLink(ctx, cfg, deps, output, creds)
+	return setupPollLink(ctx, cfg, deps, output)
 }
 
-// credentialResult holds the outcome of setupCredentials.
-type credentialResult struct {
-	// registered is non-nil when a new source was registered and contains the
-	// link code needed for the polling fallback.
-	registered *registerResult
-}
+var errTokenRejected = errors.New("token rejected (HTTP 401)")
 
-// setupCredentials checks existing credentials and registers if needed.
-func setupCredentials(
-	ctx context.Context,
-	cfg setupConfig,
-	deps setupDeps,
-	output io.Writer,
-) (credentialResult, error) {
-	fmt.Fprint(output, "  [2/4] Checking credentials...")
-
-	if cfg.authToken == "" {
-		fmt.Fprintln(output, " none found, registering")
-
-		result, err := setupRegister(ctx, cfg, deps, output)
-		if err != nil {
-			return credentialResult{}, err
-		}
-
-		return credentialResult{registered: result}, nil
-	}
-
-	verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	verifyErr := deps.verifyToken(verifyCtx, cfg.serverURL, cfg.authToken)
-	cancel()
-
-	if verifyErr == nil {
-		fmt.Fprintln(output, " valid")
-
-		return credentialResult{}, nil
-	}
-
-	fmt.Fprintf(output, " invalid (%v), re-registering\n", verifyErr)
-
-	if removeErr := deps.removeFile(cfg.envPath); removeErr != nil && !os.IsNotExist(removeErr) {
-		return credentialResult{}, fmt.Errorf("remove stale credentials: %w", removeErr)
-	}
-
-	result, err := setupRegister(ctx, cfg, deps, output)
+func setupCredentials(ctx context.Context, cfg *setupConfig, deps setupDeps, output io.Writer) error {
+	saved, err := envfile.Read(cfg.envPath)
 	if err != nil {
-		return credentialResult{}, err
+		return fmt.Errorf("read saved credentials: %w", err)
 	}
-
-	return credentialResult{registered: result}, nil
-}
-
-// setupRegister registers a new source and persists credentials.
-// Always returns a result on success.
-func setupRegister(
-	ctx context.Context,
-	cfg setupConfig,
-	deps setupDeps,
-	output io.Writer,
-) (*registerResult, error) {
+	cfg.generation = saved[envGeneration]
+	if err := cfg.checkOverrides(saved); err != nil {
+		return err
+	}
+	fmt.Fprint(output, "  [2/4] Checking credentials...")
+	if cfg.authToken != "" {
+		verifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := deps.verifyToken(verifyCtx, cfg.serverURL, cfg.authToken)
+		cancel()
+		if cfg.profileLocked {
+			if profileErr := cfg.confirmRegistration(saved, deps, errors.Is(err, errTokenRejected)); profileErr != nil {
+				return profileErr
+			}
+		}
+		switch {
+		case err == nil:
+			fmt.Fprintln(output, " valid")
+			return nil
+		case !errors.Is(err, errTokenRejected):
+			fmt.Fprintln(output, " verification unavailable, keeping existing credentials for reconnect")
+			return nil
+		default:
+			fmt.Fprintln(output, " verification failed, re-registering")
+		}
+	} else {
+		fmt.Fprintln(output, " none found, registering")
+	}
 	result, err := deps.register(ctx, cfg.serverURL, cfg.hostname)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"could not reach savecraft.gg — check your internet connection: %w",
-			err,
-		)
+		return &commandError{registrationAdvice, err}
 	}
-
-	if writeErr := deps.writeEnv(cfg.envPath, map[string]string{
-		envAuthToken:            result.Token,
-		"SAVECRAFT_SOURCE_UUID": result.SourceUUID,
-		envServerURL:            cfg.serverURL,
-	}); writeErr != nil {
-		return nil, fmt.Errorf("save credentials: %w", writeErr)
+	cfg.generation = rand.Text()
+	save := saveRegistration
+	if cfg.profileLocked {
+		save = saveRegistrationLocked
 	}
-
+	if err := save(cfg.envPath, cfg.serverURL, result, deps.writeEnv, saved, cfg.generation); err != nil {
+		return &commandError{persistAdvice, err}
+	}
 	fmt.Fprintln(output, "  [2/4] Registered")
-
-	return result, nil
+	cfg.registration = result
+	return nil
 }
 
-func setupPollLink(
-	ctx context.Context,
-	cfg setupConfig,
-	deps setupDeps,
-	output io.Writer,
-	creds credentialResult,
-) error {
-	fmt.Fprintln(output, "  [4/4] Waiting for daemon...")
+func (cfg *setupConfig) confirmRegistration(saved map[string]string, deps setupDeps, rejected bool) error {
+	current, checkErr := currentRegistration(cfg.envPath, saved)
+	if checkErr != nil {
+		return &commandError{"Credentials changed. Run setup again.", checkErr}
+	}
+	// Give a reused pre-generation profile an identity before activation.
+	// Keep the saved credentials and settings even when verification is offline.
+	if cfg.generation == "" && current[envAuthToken] != "" && !rejected {
+		cfg.generation = rand.Text()
+		current[envGeneration] = cfg.generation
+		if writeErr := deps.writeEnv(cfg.envPath, current); writeErr != nil {
+			return &commandError{persistAdvice, writeErr}
+		}
+	}
+	return nil
+}
 
+func (cfg *setupConfig) checkOverrides(saved map[string]string) error {
+	if saved[envAuthToken] != "" {
+		origin := saved[envServerURL]
+		if origin == "" {
+			origin = cfg.defaultOrigin
+		}
+		if saved[envAuthToken] != cfg.authToken ||
+			(origin != "" && setupServerKey(origin) != setupServerKey(cfg.serverURL)) ||
+			(saved[envUUID] != "" && os.Getenv(envUUID) != "" && saved[envUUID] != os.Getenv(envUUID)) {
+			return errors.New(
+				"saved credentials conflict with environment overrides, clear SAVECRAFT_AUTH_TOKEN, SAVECRAFT_SOURCE_UUID and SAVECRAFT_SERVER_URL before setup",
+			)
+		}
+		if origin != "" {
+			cfg.serverURL = origin
+		}
+	}
+	return nil
+}
+
+func (cfg *setupConfig) ready(boot *localapi.BootResponse) bool {
+	return (cfg.version == "" || boot.Version == cfg.version) &&
+		(cfg.generation == "" || cfg.generation == boot.Generation) &&
+		(boot.State == localapi.StateRunning || boot.State == localapi.StateRegistered)
+}
+
+// A ready sample requires either a confirmed link or a successful local
+// link response. An expired code leaves setup waiting for a replacement.
+func checkSetupLink(ctx context.Context, linked bool, deps setupDeps, output io.Writer) (ready, done bool) {
+	if linked {
+		fmt.Fprintln(output, "  Already linked to your account.")
+		return true, true
+	}
+	link, status, err := deps.link(ctx)
+	if err != nil {
+		return false, false
+	}
+	if status == http.StatusOK && link != nil && link.ValidAt(time.Now()) {
+		printLinkCode(output, link.LinkCode, link.LinkURL)
+		return true, true
+	}
+	return true, false
+}
+
+func setupPollLink(parent context.Context, cfg setupConfig, deps setupDeps, output io.Writer) error {
+	fmt.Fprintln(output, "  [4/4] Waiting for daemon...")
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	trayReady := cfg.trayPath == ""
+	ready := false
 	for _, delay := range setupPollSchedule() {
 		deps.sleep(delay)
-
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("setup canceled: %w", err)
+		if ctx.Err() != nil {
+			break
 		}
-
-		boot, bootErr := deps.boot(ctx)
-		if bootErr != nil {
-			continue // daemon not ready yet
+		ready = false
+		boot, err := deps.boot(ctx)
+		if err != nil && ctx.Err() != nil {
+			break
 		}
-
-		if boot.State == localapi.StateError {
-			return fmt.Errorf("daemon error: %s", boot.Error)
-		}
-
-		link, status, linkErr := deps.link(ctx)
-		if linkErr != nil {
+		if err != nil {
 			continue
 		}
-
-		switch status {
-		case http.StatusOK:
-			if link.LinkCode != "" {
-				printLinkCode(output, link.LinkCode, link.LinkURL)
-
-				return nil
-			}
-		case http.StatusNotFound:
-			fmt.Fprintln(output, "  Already linked to your account.")
-
+		if boot.State == localapi.StateError {
+			return &commandError{"daemon startup failed, check configuration and connectivity.", nil}
+		}
+		if !cfg.ready(boot) {
+			continue
+		}
+		trayReady = trayReady || deps.trayReady(cfg.trayPath, cfg.statusPort, boot.Version, boot.Generation)
+		if !trayReady {
+			return &commandError{"Tray did not become ready. Restart the Savecraft tray and rerun setup.", nil}
+		}
+		var done bool
+		ready, done = checkSetupLink(ctx, boot.Linked, deps, output)
+		if done {
 			return nil
 		}
+		if !ready && ctx.Err() != nil {
+			break
+		}
 	}
+	return setupPollResult(parent.Err(), ready, output)
+}
 
-	// If we registered and got a link code, the daemon is just slow to start.
-	// Show the link code we already have rather than failing.
-	if creds.registered != nil && creds.registered.LinkCode != "" {
-		linkURL := localapi.BuildLinkURL(cfg.frontendURL, creds.registered.LinkCode)
-		printLinkCode(output, creds.registered.LinkCode, linkURL)
-
+// An exhausted local polling budget preserves a confirmed ready sample.
+// Cancellation by the caller always wins.
+func setupPollResult(canceled error, ready bool, output io.Writer) error {
+	if canceled != nil {
+		return &commandError{"Setup stopped. Run setup again to finish.", canceled}
+	}
+	if ready {
+		fmt.Fprintln(
+			output,
+			"  Daemon ready. Account confirmation pending. Check your connection and open the tray to finish pairing.",
+		)
 		return nil
 	}
-
-	// Final check after all retries.
-	boot, bootErr := deps.boot(ctx)
-	if bootErr != nil {
-		return fmt.Errorf(
-			"daemon not responding after 30s — check if port %s is in use by another program",
-			cfg.statusPort,
-		)
-	}
-
-	if boot.State == localapi.StateError {
-		return fmt.Errorf("daemon error: %s", boot.Error)
-	}
-
-	return fmt.Errorf(
-		"daemon started but link code not available after 30s — check logs: http://localhost:%s/logs",
-		cfg.statusPort,
-	)
+	return &commandError{"daemon not ready after startup. Check the local port and restart Savecraft.", nil}
 }
 
 func printLinkCode(output io.Writer, code, linkURL string) {
@@ -346,12 +435,20 @@ func httpVerifyToken(ctx context.Context, serverURL, token string) error {
 
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	// Only the configured verification endpoint can reject these credentials.
+	client := &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("verify request: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errTokenRejected
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("token rejected (HTTP %d)", resp.StatusCode)
 	}
@@ -361,10 +458,15 @@ func httpVerifyToken(ctx context.Context, serverURL, token string) error {
 
 // startTrayProcess launches the tray app as a background process.
 // Extra args (e.g. --link-code, --link-url) are passed through.
-func startTrayProcess(path string, args ...string) error {
+func startTrayProcess(envPath, path string, args ...string) error {
 	trayCmd := exec.CommandContext(
 		context.Background(), path, args...,
 	)
+	env, err := envfile.ChildEnvironment(envPath)
+	if err != nil {
+		return fmt.Errorf("prepare tray environment: %w", err)
+	}
+	trayCmd.Env = env
 	if err := trayCmd.Start(); err != nil {
 		return fmt.Errorf("start tray: %w", err)
 	}

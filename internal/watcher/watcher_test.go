@@ -1,12 +1,14 @@
 package watcher
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 )
@@ -62,24 +64,11 @@ func TestFileCreate_EmitsEvent(t *testing.T) {
 	if ev.Path != path {
 		t.Errorf("path = %q, want %q", ev.Path, path)
 	}
+	if ev.Data != nil {
+		t.Fatal("create event carried payload")
+	}
 	if ev.Op != daemon.FileCreate {
 		t.Errorf("op = %d, want FileCreate (%d)", ev.Op, daemon.FileCreate)
-	}
-}
-
-func TestFileCreate_EventContainsData(t *testing.T) {
-	w, dir := newTestWatcher(t)
-	path := filepath.Join(dir, "save.d2s")
-
-	content := []byte("save file contents for data test")
-	os.WriteFile(path, content, 0o644)
-
-	ev := waitForEvent(t, w.Events())
-	if ev.Data == nil {
-		t.Fatal("ev.Data is nil, want file contents")
-	}
-	if !bytes.Equal(ev.Data, content) {
-		t.Errorf("ev.Data = %q, want %q", ev.Data, content)
 	}
 }
 
@@ -98,47 +87,54 @@ func TestFileModify_EmitsEvent(t *testing.T) {
 }
 
 func TestDebounce_CoalescesRapidWrites(t *testing.T) {
-	w, dir := newTestWatcher(t)
-	path := filepath.Join(dir, "save.d2s")
-
-	// Write 10 times in rapid succession — should produce only 1 event.
-	for i := range 10 {
-		os.WriteFile(path, []byte{byte(i)}, 0o644)
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	ev := waitForEvent(t, w.Events())
-	if ev.Path != path {
-		t.Errorf("path = %q, want %q", ev.Path, path)
-	}
-
-	// No second event should arrive.
-	expectNoEvent(t, w.Events())
+	// The real filesystem cases above check native event delivery. Drive
+	// the same handler with virtual time so a loaded host cannot turn one
+	// burst into two legitimate debounce windows.
+	synctest.Test(t, func(t *testing.T) {
+		w := &FSWatcher{
+			events:   make(chan daemon.FileEvent, 10),
+			timers:   make(map[string]*time.Timer),
+			pending:  make(map[string]daemon.FileOp),
+			debounce: testDebounce,
+		}
+		const path = "save.d2s"
+		for range 10 {
+			w.handleFSEvent(fsnotify.Event{Name: path, Op: fsnotify.Write})
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(testDebounce - 6*time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-w.Events():
+			t.Fatal("event delivered before the last write settled")
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case ev := <-w.Events():
+			if ev.Path != path || ev.Op != daemon.FileModify {
+				t.Fatalf("unexpected event: %+v", ev)
+			}
+		default:
+			t.Fatal("missing event at the end of the debounce window")
+		}
+		expectNoEvent(t, w.Events())
+	})
 }
 
-func TestHashDedup_SkipsUnchangedContent(t *testing.T) {
+func TestRepeatedWrite_LeavesDeliveryDedupToDaemon(t *testing.T) {
 	w, dir := newTestWatcher(t)
 	path := filepath.Join(dir, "save.d2s")
 
 	os.WriteFile(path, []byte("same content"), 0o644)
 	waitForEvent(t, w.Events()) // first event
 
-	// Write identical content — should NOT emit.
+	// An earlier read or delivery may have failed.
 	os.WriteFile(path, []byte("same content"), 0o644)
-	expectNoEvent(t, w.Events())
-}
-
-func TestHashDedup_EmitsOnContentChange(t *testing.T) {
-	w, dir := newTestWatcher(t)
-	path := filepath.Join(dir, "save.d2s")
-
-	os.WriteFile(path, []byte("version 1"), 0o644)
-	waitForEvent(t, w.Events())
-
-	os.WriteFile(path, []byte("version 2"), 0o644)
 	ev := waitForEvent(t, w.Events())
-	if ev.Path != path {
-		t.Errorf("path = %q, want %q", ev.Path, path)
+	if ev.Path != path || ev.Op != daemon.FileModify || ev.Data != nil {
+		t.Fatalf("unusable repeat event: %v", ev)
 	}
 }
 
@@ -159,7 +155,7 @@ func TestFileRemove_EmitsEvent(t *testing.T) {
 	}
 }
 
-func TestFileRemove_ClearsHash(t *testing.T) {
+func TestFileRemove_Recreate(t *testing.T) {
 	w, dir := newTestWatcher(t)
 	path := filepath.Join(dir, "save.d2s")
 
@@ -169,7 +165,7 @@ func TestFileRemove_ClearsHash(t *testing.T) {
 	os.Remove(path)
 	waitForEvent(t, w.Events()) // remove
 
-	// Recreate with same content — should emit because hash was cleared.
+	// Recreate with same content — should emit.
 	os.WriteFile(path, []byte("data"), 0o644)
 	ev := waitForEvent(t, w.Events())
 	if ev.Path != path {
@@ -225,7 +221,7 @@ func TestRemove_StopsEvents(t *testing.T) {
 func TestRemove_ClearsState(t *testing.T) {
 	w, dir := newTestWatcher(t)
 
-	// Write a file so there's hash state.
+	// Write a file.
 	path := filepath.Join(dir, "save.d2s")
 	os.WriteFile(path, []byte("data"), 0o644)
 	waitForEvent(t, w.Events())
@@ -234,7 +230,7 @@ func TestRemove_ClearsState(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 
-	// Re-add the directory. The same file should emit again since hash state was cleared.
+	// Re-add the directory. The same file should emit again.
 	if addErr := w.Add(dir); addErr != nil {
 		t.Fatalf("Add after Remove: %v", addErr)
 	}
@@ -344,41 +340,6 @@ func TestAddDirectoryUnit_ExcludedSubdirectory_NoEvents(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "backup", "Level.sav.bak"), []byte("old"), 0o644)
 
 	expectNoEvent(t, w.Events())
-}
-
-// TestAddDirectoryUnit_MemberWrite_SkipsPerFileHashRead confirms the P4 fix:
-// a directory-unit member write goes straight to the root's quiescence
-// scheduling without a per-file read+hash. Per-file SHA-256 dedup no longer
-// applies to directory-unit members (unlike a plain file-unit path — see
-// TestHashDedup_SkipsUnchangedContent, unaffected by this change): rewriting
-// a member with byte-identical content still produces a new root event,
-// because the daemon now deduplicates directory-unit content at the
-// aggregate level instead (dispatchDirectoryUnit's dirUnitSnapshotHashes).
-// It also proves w.hashes is never populated for a directory-unit member
-// path, confirming the read+hash step was actually skipped, not just that
-// dedup happened to not trigger.
-func TestAddDirectoryUnit_MemberWrite_SkipsPerFileHashRead(t *testing.T) {
-	w, root := newDirectoryUnitWatcher(t, nil)
-	path := filepath.Join(root, "Level.sav")
-
-	os.WriteFile(path, []byte("same content"), 0o644)
-	waitForEvent(t, w.Events())
-
-	w.mu.Lock()
-	_, hashed := w.hashes[path]
-	w.mu.Unlock()
-	if hashed {
-		t.Errorf(
-			"w.hashes contains directory-unit member %q; per-file read+hash must be skipped for dir-unit members",
-			path,
-		)
-	}
-
-	os.WriteFile(path, []byte("same content"), 0o644)
-	ev := waitForEvent(t, w.Events())
-	if ev.Path != root {
-		t.Errorf("event path = %q, want %q", ev.Path, root)
-	}
 }
 
 // TestAddDirectoryUnit_Remove_StopsEvents confirms Remove on a

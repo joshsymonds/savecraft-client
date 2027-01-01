@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -89,8 +90,18 @@ func processStartHook(gs *GameState, raw json.RawMessage) {
 	// An explicit empty snapshot removes all decks. An omitted snapshot leaves them alone.
 	if hook.Decks != nil {
 		section := &ActiveDecksSection{}
+		current := make(map[string]startHookDeckSummary, len(hook.Decks))
 		for deckID, deckData := range hook.Decks {
 			summary := summaryByID[deckID]
+			// Decks determines membership and cards. Summaries can be partial.
+			if deckID != "" {
+				previous := gs.deckSummaries[deckID]
+				summary.Name = cmp.Or(summary.Name, previous.Name, deckID)
+				if summary.Attributes == nil {
+					summary.Attributes = previous.Attributes
+				}
+				current[deckID] = summary
+			}
 			if summary.Name == "" || strings.HasPrefix(summary.Name, "?=?Loc/") {
 				continue
 			}
@@ -104,6 +115,7 @@ func processStartHook(gs *GameState, raw json.RawMessage) {
 			}
 			section.Decks = append(section.Decks, deck)
 		}
+		gs.deckSummaries = current
 		gs.ActiveDecks = section
 	}
 

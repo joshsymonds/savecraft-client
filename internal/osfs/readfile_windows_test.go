@@ -3,10 +3,15 @@
 package osfs
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // These tests pin how a ReadFileShared-style reader interacts with a game
@@ -84,7 +89,11 @@ func TestSaveCommit_DeleteThenRenameSucceedsDuringHeldRead(t *testing.T) {
 	<-closed
 
 	if deleteElapsed < hold/2 {
-		t.Errorf("delete returned after %v — expected it to wait ~%v for the reader's close (oplock break)", deleteElapsed, hold)
+		t.Errorf(
+			"delete returned after %v — expected it to wait ~%v for the reader's close (oplock break)",
+			deleteElapsed,
+			hold,
+		)
 	}
 
 	got, err := ReadFileShared(target)
@@ -146,5 +155,70 @@ func TestPlainOsOpen_BlocksDelete(t *testing.T) {
 	if err := os.Remove(target); err == nil {
 		t.Fatal("delete over a plain os.Open handle succeeded — the stdlib " +
 			"now shares delete access, so the osfs platform split is obsolete")
+	}
+}
+
+// Hide the parent's cancelCtx so context.AfterFunc uses our registration
+// hook. readChunk installs it only after ReadFile reports ERROR_IO_PENDING.
+type pendingReadContext struct {
+	context.Context
+	registered chan struct{}
+}
+
+func (pendingReadContext) Value(any) any { return nil }
+
+func (ctx pendingReadContext) AfterFunc(f func()) func() bool {
+	stop := context.AfterFunc(ctx.Context, f)
+	close(ctx.registered)
+	return stop
+}
+
+// A connected, idle, local-only pipe gives the reader pending overlapped
+// IO without requiring a slow volume or interfering with a real save.
+func TestCanceledOverlappedRead(t *testing.T) {
+	name, err := windows.UTF16PtrFromString(`\\.\pipe\savecraft-test-` + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := windows.CreateNamedPipe(
+		name,
+		windows.PIPE_ACCESS_INBOUND|windows.FILE_FLAG_OVERLAPPED,
+		windows.PIPE_REJECT_REMOTE_CLIENTS,
+		1,
+		0,
+		1,
+		0,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(server)
+	client, err := windows.CreateFile(name, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(client)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pending := pendingReadContext{ctx, make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { _, err := readChunk(pending, &sharedReader{handle: server}, make([]byte, 1)); done <- err }()
+	select {
+	case <-pending.registered:
+	case err := <-done:
+		t.Fatalf("read completed before cancellation: %v", err)
+	case <-time.After(2 * time.Second):
+		_ = windows.CancelIoEx(server, nil)
+		t.Fatal("pending read did not register cancellation")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("overlapped read did not drain")
 	}
 }

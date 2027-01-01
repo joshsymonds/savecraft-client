@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="30 30 452 452" fill="none" role="img" aria-label="Savecraft">
+<defs>
+  <linearGradient id="brass" x1=".16" y1=".05" x2=".7" y2="1"><stop stop-color="#ffda77"/><stop offset=".18" stop-color="#fff0aa"/><stop offset=".33" stop-color="#c68535"/><stop offset=".59" stop-color="#ffda7b"/><stop offset=".79" stop-color="#be7023"/><stop offset=".98" stop-color="#ffe59c"/></linearGradient>
+  <linearGradient id="gold" x1=".32" y1="0" x2=".72" y2="1"><stop stop-color="#fff09a"/><stop offset=".26" stop-color="#f5bb4d"/><stop offset=".45" stop-color="#ffdd7a"/><stop offset=".72" stop-color="#ebaa3d"/><stop offset="1" stop-color="#c78525"/></linearGradient>
+  <linearGradient id="blue" x1=".35" y1=".06" x2=".6" y2=".93"><stop stop-color="#829eff"/><stop offset=".33" stop-color="#4c68cc"/><stop offset=".55" stop-color="#344eae"/><stop offset=".72" stop-color="#6187ed"/><stop offset="1" stop-color="#31489b"/></linearGradient>
+  <radialGradient id="glass" cx=".32" cy=".2" r=".86"><stop stop-color="#23366c"/><stop offset=".46" stop-color="#101e4c"/><stop offset=".83" stop-color="#091334"/><stop offset="1" stop-color="#14255a"/></radialGradient>
+  <radialGradient id="jade" cx=".31" cy=".22" r=".8"><stop stop-color="#daffdc"/><stop offset=".3" stop-color="#70f8bf"/><stop offset=".75" stop-color="#1db78b"/><stop offset="1" stop-color="#00755c"/></radialGradient>
+  <path id="hex" d="M225 49Q256 31 287 49L415 123Q446 141 446 177V335Q446 371 415 389L287 463Q256 481 225 463L97 389Q66 371 66 335V177Q66 141 97 123Z"/>
+  <path id="letter" d="M337 181 C356 200 326 230 307 211 L293 197 Q284 188 272 188 H237 Q224 188 217 195 Q209 202 209 212 C209 229 226 233 259 237 C300.25 242 345 248 345 300 Q345 325 326 343 Q307 362 275 362 H231 Q206 362 189 345 L175 331 C156 312 186 282 205 301 L219 315 Q228 324 240 324 H275 Q288 324 295 317 Q303 310 303 300 C303 283 286 279 253 275 C211.75 270 167 264 167 212 Q167 187 186 169 Q205 150 237 150 H281 Q306 150 323 167 Z"/>
+  <path id="engraving" d="M222 92L244 79Q256 72 268 79L290 92"/>
+  <g id="gem"><circle r="12" fill="#101e3a" stroke="#ffe196" stroke-width="1.6"/><circle r="8.2" fill="url(#jade)"/></g>
+</defs>
+<use href="#hex" fill="url(#blue)" stroke="url(#brass)" stroke-width="13"/>
+<use href="#hex" transform="translate(256 256) scale(.887) translate(-256 -256)" fill="url(#glass)" stroke="url(#brass)" stroke-width="5"/>
+<g stroke="#8fa9ff" stroke-width="4.5" opacity=".78" stroke-linecap="round">
+<use href="#engraving"/><use href="#engraving" transform="rotate(60 256 256)"/><use href="#engraving" transform="rotate(120 256 256)"/><use href="#engraving" transform="rotate(180 256 256)"/><use href="#engraving" transform="rotate(240 256 256)"/><use href="#engraving" transform="rotate(300 256 256)"/>
+</g>
+<g transform="translate(256 256) scale(1.18) translate(-256 -256)">
+<use href="#letter" transform="translate(0 5)" fill="#75421d" stroke="#673918" stroke-width="5" stroke-linejoin="round"/>
+<use href="#letter" fill="url(#gold)" stroke="#ffea9f" stroke-width="3.5" stroke-linejoin="round"/>
+<path d="M322 196 L307 181 Q295 169 277 169 H237 Q214 169 201 182 Q188 195 188 212 C188 246 219 251.5 256 256 C293 260.5 324 266 324 300 Q324 317 311 330 Q298 343 275 343 H235 Q217 343 205 331 L190 316" stroke="#102044" stroke-width="9" stroke-linejoin="round"/>
+<use href="#gem" x="322" y="196"/><use href="#gem" x="188" y="212"/><use href="#gem" x="256" y="256"/><use href="#gem" x="324" y="300"/><use href="#gem" x="190" y="316"/>
+</g>
+</svg>

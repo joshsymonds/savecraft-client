@@ -20,7 +20,10 @@ test-go:
         if ls "$dir"/*_test.go &>/dev/null; then echo "$pkg"; fi
     done)
     if [[ -z "$internal_pkgs" ]]; then echo "No internal test packages found"; exit 1; fi
-    internal_output=$(echo "$internal_pkgs" | xargs go test -cover)
+    internal_output=$(echo "$internal_pkgs" | xargs go test -cover) || {
+        echo "$internal_output" >&2
+        exit 1
+    }
     echo "$internal_output"
     fail=0
     while IFS= read -r line; do
@@ -128,6 +131,11 @@ build-daemon os arch version="dev" server_url="https://api.savecraft.gg" install
     output="dist/{{app_name}}-daemon-{{os}}-{{arch}}"
     if [[ "{{os}}" == "windows" ]]; then
         ldflags="${ldflags} -H=windowsgui"
+        if [[ -n "${SAVECRAFT_MSI_LAYOUT:-}" ]] || { [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; }; then
+            layout="${SAVECRAFT_MSI_LAYOUT:-$(bash install/windows/layout.sh)}"
+            [[ $layout =~ ^[a-zA-Z0-9+/]{43}=[.][a-zA-Z0-9+/]{43}=$ ]]
+            ldflags+=" -X github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout=$layout"
+        fi
         output="${output}.exe"
     fi
     CGO_ENABLED=0 GOOS={{os}} GOARCH={{arch}} go build -ldflags "${ldflags}" -o "${output}" ./cmd/savecraftd/
@@ -140,24 +148,36 @@ build-daemon-all version="dev" server_url="https://api.savecraft.gg" install_url
     just build-daemon windows amd64 {{version}} {{server_url}} {{install_url}} {{app_name}} {{status_port}} {{frontend_url}}
 
 # Cross-compile the tray. macOS requires CGO; release CI currently builds Windows.
-build-tray os arch app_name="savecraft" status_port="9182" frontend_url="https://my.savecraft.gg":
+build-tray os arch app_name="savecraft" status_port="9182" frontend_url="https://my.savecraft.gg" version="dev":
     #!/usr/bin/env bash
     set -euo pipefail
     export GOEXPERIMENT=jsonv2
     mkdir -p dist
     cgo=0
-    ldflags="-s -w -X main.appName={{app_name}} -X main.defaultStatusPort={{status_port}} -X main.defaultFrontendURL={{frontend_url}}"
+    ldflags="-s -w -X main.releaseVersion={{version}} -X main.appName={{app_name}} -X main.defaultStatusPort={{status_port}} -X main.defaultFrontendURL={{frontend_url}}"
     output="dist/{{app_name}}-tray-{{os}}-{{arch}}"
     if [[ "{{os}}" == "darwin" ]]; then
         cgo=1
     elif [[ "{{os}}" == "windows" ]]; then
         ldflags="${ldflags} -H=windowsgui"
+        if [[ -n "${SAVECRAFT_MSI_LAYOUT:-}" ]] || { [[ "${OS:-}" == Windows_NT ]] && command -v wix >/dev/null; }; then
+            layout="${SAVECRAFT_MSI_LAYOUT:-$(bash install/windows/layout.sh)}"
+            [[ $layout =~ ^[a-zA-Z0-9+/]{43}=[.][a-zA-Z0-9+/]{43}=$ ]]
+            ldflags+=" -X github.com/joshsymonds/savecraft-client/internal/svcmgr.msiLayout=$layout"
+        fi
         output="${output}.exe"
     fi
     CGO_ENABLED="${cgo}" GOOS={{os}} GOARCH={{arch}} go build -ldflags "${ldflags}" -o "${output}" ./cmd/savecraft-tray/
 
 build-tray-all app_name="savecraft" status_port="9182" frontend_url="https://my.savecraft.gg":
     just build-tray windows amd64 {{app_name}} {{status_port}} {{frontend_url}}
+
+# Version resources are required for Windows Installer's per-file version rules.
+build-windows version msi_version server install app port frontend:
+    bash install/windows/resources.sh version "{{msi_version}}" "{{version}}" "{{server}}" "{{install}}" "{{app}}" "{{port}}" "{{frontend}}"
+
+build-setup app_name="savecraft":
+    bash install/windows/resources.sh setup "{{app_name}}"
 
 build-msi version="1.0.0" app_name="savecraft":
     wix build \
@@ -166,7 +186,6 @@ build-msi version="1.0.0" app_name="savecraft":
         -d DaemonPath=dist/{{app_name}}-daemon-windows-amd64.exe \
         -d TrayPath=dist/{{app_name}}-tray-windows-amd64.exe \
         -o dist/{{app_name}}.msi \
-        -ext WixToolset.Util.wixext \
         install/windows/savecraft.wxs
 
 lint-sh:
@@ -225,3 +244,7 @@ check:
     just test
     just test-rust
     just public-boundary
+
+# Exercise a disposable installed client against a signed loopback fixture.
+test-desktop:
+    GOEXPERIMENT=jsonv2 go test -count=1 -v ./tests/desktop

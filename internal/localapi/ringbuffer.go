@@ -1,11 +1,9 @@
 package localapi
 
 import (
-	"context"
-	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
-	"time"
 )
 
 // DefaultBufferSize is the default number of log entries to retain.
@@ -31,43 +29,25 @@ type ringState struct {
 // RingBuffer is a slog.Handler that captures log entries in a
 // fixed-size circular buffer while delegating to an inner handler.
 type RingBuffer struct {
+	*diagnosticHandler
 	state *ringState
-	inner slog.Handler
 }
 
-// NewRingBuffer creates a ring buffer wrapping inner, retaining up to size entries.
+// NewRingBuffer captures only sanitized events and forwards them to inner.
 func NewRingBuffer(size int, inner slog.Handler) *RingBuffer {
-	return &RingBuffer{
-		state: &ringState{
-			entries: make([]LogEntry, size),
-			size:    size,
-		},
-		inner: inner,
-	}
+	st := &ringState{entries: make([]LogEntry, size), size: size}
+	return &RingBuffer{state: st, diagnosticHandler: &diagnosticHandler{inner: inner, capture: st.append}}
 }
 
-// Enabled reports whether the handler handles records at the given level.
-func (rb *RingBuffer) Enabled(ctx context.Context, level slog.Level) bool {
-	return rb.inner.Enabled(ctx, level)
+// NewDaemonRingBuffer attaches the compiled version even after startup
+// messages rotate out of the buffer.
+func NewDaemonRingBuffer(size int, inner slog.Handler, version string) *RingBuffer {
+	rb := NewRingBuffer(size, inner)
+	rb.version = DiagnosticVersion(version)
+	return rb
 }
 
-// Handle captures the record in the ring buffer and delegates to the inner handler.
-func (rb *RingBuffer) Handle(ctx context.Context, record slog.Record) error {
-	entry := LogEntry{
-		Time:    record.Time.Format(time.RFC3339),
-		Level:   record.Level.String(),
-		Message: record.Message,
-	}
-
-	if record.NumAttrs() > 0 {
-		entry.Attrs = make(map[string]any, record.NumAttrs())
-		record.Attrs(func(a slog.Attr) bool {
-			entry.Attrs[a.Key] = a.Value.Any()
-			return true
-		})
-	}
-
-	st := rb.state
+func (st *ringState) append(entry LogEntry) {
 	st.mu.Lock()
 	st.entries[st.pos] = entry
 	st.pos = (st.pos + 1) % st.size
@@ -75,46 +55,39 @@ func (rb *RingBuffer) Handle(ctx context.Context, record slog.Record) error {
 		st.full = true
 	}
 	st.mu.Unlock()
-
-	if err := rb.inner.Handle(ctx, record); err != nil {
-		return fmt.Errorf("inner handler: %w", err)
-	}
-
-	return nil
-}
-
-// WithAttrs returns a new handler with the given attributes, sharing the same buffer.
-func (rb *RingBuffer) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &RingBuffer{
-		state: rb.state,
-		inner: rb.inner.WithAttrs(attrs),
-	}
-}
-
-// WithGroup returns a new handler with the given group name, sharing the same buffer.
-func (rb *RingBuffer) WithGroup(name string) slog.Handler {
-	return &RingBuffer{
-		state: rb.state,
-		inner: rb.inner.WithGroup(name),
-	}
 }
 
 // Entries returns a copy of all captured log entries in chronological order.
 func (rb *RingBuffer) Entries() []LogEntry {
+	return rb.entries(cloneAttrs)
+}
+
+func (rb *RingBuffer) entries(clone func([]LogEntry)) []LogEntry {
 	st := rb.state
 	st.mu.RLock()
-	defer st.mu.RUnlock()
 
-	if !st.full {
-		result := make([]LogEntry, st.pos)
-		copy(result, st.entries[:st.pos])
-
-		return result
+	entries := st.entries[:st.pos]
+	if st.full {
+		entries = st.entries
+	}
+	result := make([]LogEntry, len(entries))
+	if st.full {
+		copy(result, entries[st.pos:])
+		copy(result[st.size-st.pos:], entries[:st.pos])
+	} else {
+		copy(result, entries)
 	}
 
-	result := make([]LogEntry, st.size)
-	copy(result, st.entries[st.pos:])
-	copy(result[st.size-st.pos:], st.entries[:st.pos])
+	st.mu.RUnlock()
 
+	// Appends replace whole entries, so the copy retains immutable maps
+	// even when a writer reuses a slot during cloning.
+	clone(result)
 	return result
+}
+
+func cloneAttrs(entries []LogEntry) {
+	for i := range entries {
+		entries[i].Attrs = maps.Clone(entries[i].Attrs)
+	}
 }

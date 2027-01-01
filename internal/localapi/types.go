@@ -1,6 +1,9 @@
 package localapi
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // State represents the daemon's lifecycle phase.
 type State string
@@ -16,9 +19,15 @@ const (
 
 // BootResponse is the JSON body returned by GET /boot.
 type BootResponse struct {
+	Version    string `json:"version"`
+	Generation string `json:"registrationId,omitempty"`
+	// Linked requires positive server confirmation. Running alone only means ready.
+	Linked         bool   `json:"linked"`
+	DeliveryStatus string `json:"deliveryStatus,omitempty"`
 	State          State  `json:"state"`
 	Error          string `json:"error,omitempty"`
 	PendingVersion string `json:"pendingVersion,omitempty"`
+	UpdateFailure  string `json:"updateFailure,omitempty"`
 }
 
 // LinkResponse is the JSON body returned by GET /link.
@@ -28,6 +37,12 @@ type LinkResponse struct {
 	ExpiresAt string `json:"expiresAt,omitempty"`
 	Error     string `json:"error,omitempty"`
 	State     State  `json:"state,omitempty"`
+}
+
+// ValidAt reports whether the entire pairing link is present and unexpired.
+func (r LinkResponse) ValidAt(now time.Time) bool {
+	expiry, err := time.Parse(time.RFC3339, r.ExpiresAt)
+	return err == nil && now.Before(expiry) && r.LinkCode != "" && r.LinkURL != ""
 }
 
 // LogsResponse is the JSON body returned by GET /logs.
@@ -44,6 +59,7 @@ type OKResponse struct {
 // UpdatePluginsResponse is the JSON body returned by POST /update-plugins.
 type UpdatePluginsResponse struct {
 	Updated []string `json:"updated"`
+	Failed  []string `json:"failed,omitempty"`
 	Error   string   `json:"error,omitempty"`
 }
 

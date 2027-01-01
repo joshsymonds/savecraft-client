@@ -3,17 +3,24 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/joshsymonds/savecraft-client/internal/envfile"
 	"github.com/joshsymonds/savecraft-client/internal/localapi"
 	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
 const (
+	registrationAdvice = "Source registration failed. Check your connection and server settings."
+	persistAdvice      = "Could not save credentials. Check config folder permissions and disk space."
 	serviceDisplayName = "Savecraft Daemon"
 	serviceDescription = "Syncs game saves to the cloud via Savecraft"
 	envAuthToken       = "SAVECRAFT_AUTH_TOKEN"
@@ -24,13 +31,17 @@ const (
 // When invoked with no subcommand, the daemon runs (same as "run").
 // All string params are compile-time defaults (set via ldflags in main).
 func Execute(version, serverURL, installURL, appName, statusPort, frontendURL string) error {
+	// Cover standard-library logging during setup and other commands, before
+	// the long-running daemon installs its versioned ring buffer.
+	slog.SetDefault(slog.New(localapi.NewDiagnosticHandler(slog.NewJSONHandler(os.Stderr, nil), version)))
 	runFn := buildRunFunc(version, serverURL, installURL, appName, statusPort, frontendURL)
 
 	root := &cobra.Command{
-		Use:          "savecraftd",
-		Short:        "Savecraft daemon — syncs game saves to the cloud",
-		SilenceUsage: true,
-		RunE:         runFn,
+		Use:           "savecraftd",
+		Short:         "Savecraft daemon — syncs game saves to the cloud",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE:          runFn,
 	}
 
 	runCmd := &cobra.Command{
@@ -48,17 +59,49 @@ func Execute(version, serverURL, installURL, appName, statusPort, frontendURL st
 
 	root.AddCommand(runCmd)
 	root.AddCommand(buildServiceCommand("install", "Install the daemon as an OS service", svcCfg))
-	root.AddCommand(buildUninstallCommand(svcCfg, appName))
+	root.AddCommand(buildUninstallCommand(svcCfg))
 	root.AddCommand(buildServiceCommand("start", "Start the daemon OS service", svcCfg))
-	root.AddCommand(buildStopCommand(statusPort))
-	root.AddCommand(buildRepairCommand(statusPort))
-	root.AddCommand(buildUpdatePluginsCommand(statusPort))
-	root.AddCommand(buildSetupCommand(serverURL, appName, statusPort, frontendURL))
+	root.AddCommand(buildStopCommand(svcCfg, statusPort))
+	root.AddCommand(buildRepairCommand(appName, statusPort))
+	root.AddCommand(buildUpdatePluginsCommand(appName, statusPort))
+	root.AddCommand(buildSetupCommand(serverURL, appName, statusPort, version))
 	root.AddCommand(buildVerifyCommand(appName, serverURL))
 	root.AddCommand(buildVersionCommand(version))
+	root.AddCommand(buildDiagnosticsCommand(appName, statusPort))
 
-	if err := root.Execute(); err != nil {
-		return fmt.Errorf("command failed: %w", err)
+	return executeCommand(root, version)
+}
+
+// commandError keeps a fixed, player-facing explanation separate from
+// the underlying error. Never format the cause for command output.
+type commandError struct {
+	advice string
+	cause  error
+}
+
+func (e *commandError) Error() string { return e.advice }
+func (e *commandError) Unwrap() error { return e.cause }
+
+func executeCommand(root *cobra.Command, version string) error {
+	// Cobra's default error includes arbitrary arguments, URLs and nested errors.
+	// Display only locally defined advice, the registered name and the build.
+	if command, err := root.ExecuteC(); err != nil {
+		name := "daemon"
+		if command != nil {
+			name = command.Name()
+		}
+		advice := "Check the command arguments, daemon settings and service status."
+		if failure, ok := errors.AsType[*commandError](err); ok {
+			advice = failure.advice
+		}
+		fmt.Fprintf(
+			root.ErrOrStderr(),
+			"Savecraft %s (%s) failed. %s\n",
+			name,
+			localapi.DiagnosticVersion(version),
+			advice,
+		)
+		return &commandError{advice, err}
 	}
 
 	return nil
@@ -82,14 +125,29 @@ func buildServiceCommand(action, short string, cfg svcmgr.Config) *cobra.Command
 	}
 }
 
+func profileClient(appName, statusPort string) (*localapi.Client, error) {
+	port, err := envfile.StatusPort(appName, statusPort)
+	if err != nil {
+		return nil, fmt.Errorf("read status port: %w", err)
+	}
+	client, err := localapi.NewProfileClient("http://localhost:"+port, appName)
+	if err != nil {
+		return nil, fmt.Errorf("identify profile: %w", err)
+	}
+	return client, nil
+}
+
 // buildRepairCommand creates a cobra command that triggers re-pairing via the
 // local API /repair endpoint.
-func buildRepairCommand(statusPort string) *cobra.Command {
+func buildRepairCommand(appName, statusPort string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "repair",
 		Short: "Re-pair the daemon with a different user account",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			client := localapi.NewClient("http://localhost:" + statusPort)
+			client, err := profileClient(appName, statusPort)
+			if err != nil {
+				return err
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -108,25 +166,34 @@ func buildRepairCommand(statusPort string) *cobra.Command {
 
 // buildUpdatePluginsCommand creates a cobra command that triggers an immediate
 // plugin update check via the local API /update-plugins endpoint.
-func buildUpdatePluginsCommand(statusPort string) *cobra.Command {
+func buildUpdatePluginsCommand(appName, statusPort string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "update-plugins",
 		Short: "Check for and download plugin updates",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			client := localapi.NewClient("http://localhost:" + statusPort)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			client, err := profileClient(appName, statusPort)
+			if err != nil {
+				return err
+			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
 			defer cancel()
 
 			resp, err := client.UpdatePlugins(ctx)
+			if resp != nil && len(resp.Updated) > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "Updated: %s\n", strings.Join(resp.Updated, ", "))
+			}
 			if err != nil {
-				return fmt.Errorf("update plugins: %w", err)
+				advice := "Check the daemon connection and retry the plugin update."
+				if resp != nil && len(resp.Failed) > 0 {
+					fmt.Fprintf(cmd.OutOrStdout(), "Failed: %s\n", strings.Join(resp.Failed, ", "))
+					advice = "Check network and disk access, then retry the plugin update."
+				}
+				return &commandError{advice, err}
 			}
 
 			if len(resp.Updated) == 0 {
-				fmt.Println("All plugins are up to date.")
-			} else {
-				fmt.Printf("Updated: %s\n", strings.Join(resp.Updated, ", "))
+				fmt.Fprintln(cmd.OutOrStdout(), "All plugins are up to date.")
 			}
 
 			return nil
@@ -134,14 +201,28 @@ func buildUpdatePluginsCommand(statusPort string) *cobra.Command {
 	}
 }
 
-// buildStopCommand creates a cobra command that stops the daemon via the
-// local API /shutdown endpoint (cross-platform, no platform-specific stop).
-func buildStopCommand(statusPort string) *cobra.Command {
+func buildStopCommand(cfg svcmgr.Config, statusPort string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "Stop the running daemon via local API",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			client := localapi.NewClient("http://localhost:" + statusPort)
+		Short: "Stop the running daemon",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			message := "Daemon shutdown requested"
+			// A synchronous systemd stop job waits for the service cgroup
+			// and suppresses Restart=always across daemon handoffs.
+			if runtime.GOOS == osLinux {
+				err := svcmgr.Control(cfg, "stop")
+				if err == nil {
+					fmt.Fprintln(cmd.OutOrStdout(), "Daemon stopped")
+					return nil
+				}
+				if !errors.Is(err, svcmgr.ErrNoUserUnit) {
+					return fmt.Errorf("stop service: %w", err)
+				}
+			}
+			client, err := profileClient(cfg.AppName, statusPort)
+			if err != nil {
+				return err
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -150,7 +231,7 @@ func buildStopCommand(statusPort string) *cobra.Command {
 				return fmt.Errorf("stop daemon: %w", err)
 			}
 
-			fmt.Println("Daemon stopped")
+			fmt.Fprintln(cmd.OutOrStdout(), message)
 
 			return nil
 		},

@@ -175,6 +175,41 @@ func TestBuildPlayerSection(t *testing.T) {
 	}
 }
 
+func TestPlayerInventoryDecodeFailureAbortsCollection(t *testing.T) {
+	header := testHeader()
+	inv := sav.Object{
+		ObjectHeader: sav.ObjectHeader{
+			ClassPath:    "/Script/FactoryGame.FGInventoryComponent",
+			InstanceName: "Persistent_Level:PersistentLevel.Char_Player_C_0.inventory",
+		},
+		SaveVersion:       header.SaveVersion,
+		PackageVersionUE5: 1017,
+		// Serialization control, FString("None") and no GUID. Empty inventory is valid.
+		Data: []byte("\x00\x05\x00\x00\x00None\x00\x00\x00\x00\x00"),
+	}
+	first := newSaveState(header)
+	if !first.want(inv.ObjectHeader) {
+		t.Fatal("player inventory was not selected")
+	}
+	if err := first.collect(inv); err != nil {
+		t.Fatalf("collect valid inventory: %v", err)
+	}
+	if _, ok := first.buildPlayerSection()["inventory"]; !ok {
+		t.Fatal("missing inventory in valid player section")
+	}
+
+	// Change only the property name length, keeping the object size intact.
+	inv.Data[1] = 100
+	next := newSaveState(header)
+	err := next.collect(inv)
+	if err == nil {
+		t.Fatal("corrupt inventory would publish a partial player section")
+	}
+	if errorType(err) != "corrupt_file" || !strings.Contains(err.Error(), inv.InstanceName) {
+		t.Errorf("expected corrupt_file identifying the inventory, got %v", err)
+	}
+}
+
 func TestBuildOverviewSection(t *testing.T) {
 	data := testState().buildOverviewSection()
 

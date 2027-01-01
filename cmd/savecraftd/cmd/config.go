@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
@@ -33,16 +35,15 @@ type subsystems struct {
 	runner  *runner.WazeroRunner
 	plugins *pluginmgr.Manager
 	updater *selfupdate.HTTPUpdater
-	ws      *wsconn.Client
 }
 
 func (s *subsystems) close(ctx context.Context, logger *slog.Logger) {
 	if closeErr := s.runner.Close(ctx); closeErr != nil {
-		logger.ErrorContext(ctx, "close runner", slog.String("error", closeErr.Error()))
+		logger.ErrorContext(ctx, "close runner", slog.Any("error", closeErr))
 	}
 
 	if closeErr := s.watcher.Close(); closeErr != nil {
-		logger.ErrorContext(ctx, "close watcher", slog.String("error", closeErr.Error()))
+		logger.ErrorContext(ctx, "close watcher", slog.Any("error", closeErr))
 	}
 }
 
@@ -56,7 +57,7 @@ func createSubsystems(
 
 	wt, err := watcher.New()
 	if err != nil {
-		return nil, fmt.Errorf("create watcher: %w", err)
+		return nil, &commandError{"Could not create the save watcher. Check system file and watch limits.", err}
 	}
 
 	// Plugin and self-update signature verification is unconditional: there is
@@ -65,7 +66,10 @@ func createSubsystems(
 	if err != nil {
 		wt.Close()
 
-		return nil, fmt.Errorf("create runner: %w", err)
+		return nil, &commandError{
+			"Could not initialize the plugin runner. Restart the daemon and check the installation.",
+			err,
+		}
 	}
 
 	pubKey := signing.PublicKey()
@@ -86,17 +90,17 @@ func createSubsystems(
 	updateCacheDir := filepath.Join(cacheDir, "updates")
 	updater := selfupdate.New(cfg.InstallURL, pubKey, updateCacheDir, version)
 
-	wsURL := cfg.ServerURL + "/ws/daemon"
-	ws := wsconn.New(wsURL, cfg.AuthToken, wsconn.WithLogger(logger))
-
 	return &subsystems{
 		fsys:    fsys,
 		watcher: wt,
 		runner:  wr,
 		plugins: mgr,
 		updater: updater,
-		ws:      ws,
 	}, nil
+}
+
+func newDaemonSocket(cfg *appConfig, logger *slog.Logger) *wsconn.Client {
+	return wsconn.New(cfg.ServerURL+"/ws/daemon", cfg.AuthToken, wsconn.WithLogger(logger))
 }
 
 // registerResult holds credentials returned by WS registration.
@@ -114,6 +118,33 @@ type appConfig struct {
 	AuthToken  string `json:"-"`
 	PluginDir  string
 	Daemon     daemon.Config
+}
+
+// Fold ASCII DNS host case and the HTTPS default port. Preserve the scheme
+// and everything after the authority, including escapes and delimiters.
+func setupServerKey(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil {
+		return raw
+	}
+	scheme, address, _ := strings.Cut(raw, "://")
+	authority := parsed.Host
+	suffix, ok := strings.CutPrefix(address, authority)
+	if !ok || parsed.Hostname() == "" {
+		return raw
+	}
+	if scheme == "https" && parsed.Port() == "443" {
+		authority = strings.TrimSuffix(authority, ":443")
+	}
+	if !strings.HasPrefix(authority, "[") {
+		for _, c := range authority {
+			if c > 127 {
+				return raw
+			}
+		}
+		authority = strings.ToLower(authority)
+	}
+	return scheme + "://" + authority + suffix
 }
 
 // requireSecureURL rejects any server/install URL that is not TLS-protected.
@@ -230,18 +261,47 @@ func autoRegister(ctx context.Context, cfg *appConfig, envPath string) (*registe
 		return nil, false, nil
 	}
 
-	result, err := wsRegister(ctx, cfg.ServerURL, cfg.Daemon.SourceID)
+	return registerOnLogin(ctx, cfg, envPath, runtime.GOOS == osWindows, wsRegister)
+}
+
+func registerOnLogin(
+	ctx context.Context, cfg *appConfig, envPath string, windowsLogin bool,
+	register func(context.Context, string, string) (*registerResult, error),
+) (*registerResult, bool, error) {
+	var generation string
+	if windowsLogin {
+		// Compete with setup before creating a remote source. A login
+		// that already loaded credentials needs no lock to become ready.
+		lock, err := lockSetup(envPath)
+		if err != nil {
+			return nil, false, err
+		}
+		defer lock.Close()
+		if _, err := currentRegistration(envPath, nil); err != nil {
+			return nil, false, err
+		}
+		generation = rand.Text()
+	}
+	result, err := register(ctx, cfg.ServerURL, cfg.Daemon.SourceID)
 	if err != nil {
-		return nil, false, fmt.Errorf("source registration: %w", err)
+		return nil, false, &commandError{registrationAdvice, err}
 	}
 
 	// Persist credentials.
-	if writeErr := envfile.Write(envPath, map[string]string{
-		envAuthToken:            result.Token,
-		"SAVECRAFT_SOURCE_UUID": result.SourceUUID,
-		envServerURL:            cfg.ServerURL,
-	}); writeErr != nil {
-		return nil, false, fmt.Errorf("persist credentials: %w", writeErr)
+	var writeErr error
+	if generation != "" {
+		writeErr = saveRegistrationLocked(envPath, cfg.ServerURL, result, envfile.Write, nil, generation)
+	} else {
+		writeErr = persistRegistration(envPath, cfg.ServerURL, result, envfile.Write)
+	}
+	if writeErr != nil {
+		return nil, false, &commandError{persistAdvice, writeErr}
+	}
+
+	if generation != "" {
+		if err := os.Setenv(envGeneration, generation); err != nil {
+			return nil, false, fmt.Errorf("set registration ID: %w", err)
+		}
 	}
 
 	// Update config in place.
@@ -252,9 +312,85 @@ func autoRegister(ctx context.Context, cfg *appConfig, envPath string) (*registe
 	return result, true, nil
 }
 
+const (
+	envUUID       = "SAVECRAFT_SOURCE_UUID"
+	envGeneration = "SAVECRAFT_REGISTRATION_ID"
+)
+
+// Merge only the credential fields. Refuse partial registration responses
+// before touching either the existing file or the running configuration.
+func persistRegistration(
+	path, serverURL string,
+	result *registerResult,
+	write func(string, map[string]string) error,
+) error {
+	return saveRegistration(path, serverURL, result, write, nil, "")
+}
+
+func (result *registerResult) complete() bool {
+	return result != nil && strings.TrimSpace(result.Token) != "" && strings.TrimSpace(result.SourceUUID) != ""
+}
+
+func saveRegistration(
+	path, serverURL string,
+	result *registerResult,
+	write func(string, map[string]string) error,
+	saved map[string]string,
+	generation string,
+) error {
+	if !result.complete() {
+		return fmt.Errorf("incomplete registration credentials")
+	}
+	lock, err := envfile.LockRegistration(path)
+	if err != nil {
+		return fmt.Errorf("protect credential update: %w", err)
+	}
+	defer lock.Close()
+	return saveRegistrationLocked(path, serverURL, result, write, saved, generation)
+}
+
+func currentRegistration(path string, saved map[string]string) (map[string]string, error) {
+	vars, err := envfile.Read(path)
+	if err != nil {
+		return nil, fmt.Errorf("read previous configuration: %w", err)
+	}
+	// Verification and registration may have taken several network round trips.
+	for _, key := range []string{envAuthToken, envUUID, envServerURL, envGeneration} {
+		if (saved != nil || key == envAuthToken) && vars[key] != saved[key] {
+			return nil, fmt.Errorf("credentials changed during registration, rerun setup")
+		}
+	}
+	return vars, nil
+}
+
+func saveRegistrationLocked(
+	path, serverURL string,
+	result *registerResult,
+	write func(string, map[string]string) error,
+	saved map[string]string,
+	generation string,
+) error {
+	if !result.complete() {
+		return fmt.Errorf("incomplete registration credentials")
+	}
+	vars, err := currentRegistration(path, saved)
+	if err != nil {
+		return err
+	}
+	if generation != "" {
+		vars[envGeneration] = generation
+	}
+	vars[envAuthToken] = result.Token
+	vars["SAVECRAFT_SOURCE_UUID"] = result.SourceUUID
+	vars[envServerURL] = serverURL
+	return write(path, vars)
+}
+
 // wsRegister connects to /ws/register and performs source registration over
 // WebSocket + protobuf.
 func wsRegister(ctx context.Context, serverURL, hostname string) (*registerResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	wsURL := strings.Replace(serverURL, "http://", "ws://", 1)
 	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
 	wsURL += "/ws/register"
@@ -320,19 +456,37 @@ func wsRegister(ctx context.Context, serverURL, hostname string) (*registerResul
 // loadEnvFileDefaults reads the env file and sets environment variables
 // for any keys not already set. Auto-registration writes credentials here
 // on first boot; subsequent runs pick them up automatically.
-func loadEnvFileDefaults(appName string) {
-	loadEnvFileDefaultsFromPath(envfile.EnvFilePath(appName))
+func loadEnvFileDefaults(appName string) error {
+	return loadEnvFileDefaultsFromPath(envfile.EnvFilePath(appName))
 }
 
-func loadEnvFileDefaultsFromPath(path string) {
+func loadEnvFileDefaultsFromPath(path string) error {
+	return loadDaemonEnvironment(path, false)
+}
+
+func loadDaemonEnvironment(path string, windowsLogin bool) error {
+	if err := envfile.Secure(path); err != nil {
+		return fmt.Errorf("secure environment: %w", err)
+	}
 	vars, err := envfile.Read(path)
 	if err != nil {
-		return
+		return fmt.Errorf("read environment: %w", err)
 	}
-
-	for key, value := range vars {
-		if os.Getenv(key) == "" {
-			os.Setenv(key, value)
+	// A supervisor or update child may inherit an older profile. Keep
+	// the generation, credentials and their origin from one snapshot.
+	if windowsLogin && vars[envAuthToken] != "" && vars[envGeneration] != "" {
+		for _, key := range []string{envGeneration, envAuthToken, envUUID, envServerURL} {
+			if err := os.Setenv(key, vars[key]); err != nil {
+				return fmt.Errorf("load saved identity: %w", err)
+			}
 		}
 	}
+	for key, value := range vars {
+		if os.Getenv(key) == "" {
+			if err := os.Setenv(key, value); err != nil {
+				return fmt.Errorf("load configuration: %w", err)
+			}
+		}
+	}
+	return nil
 }

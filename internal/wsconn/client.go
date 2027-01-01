@@ -39,6 +39,13 @@ func WithLogger(log *slog.Logger) Option {
 	}
 }
 
+// Frame identifies the socket that received a command. Buffered frames
+// can outlive that connection.
+type Frame struct {
+	Session uint64
+	Data    []byte
+}
+
 // Client maintains a persistent WebSocket connection with automatic
 // reconnection. A single connect-or-retry loop establishes the initial
 // connection and all subsequent reconnections through the same code path:
@@ -53,11 +60,12 @@ type Client struct {
 
 	mu             sync.Mutex
 	conn           *websocket.Conn
+	session        uint64
 	cancel         context.CancelFunc
 	connected      chan struct{}
 	forceReconnect chan struct{}
 
-	messages  chan []byte
+	messages  chan Frame
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 
@@ -73,7 +81,7 @@ func New(serverURL, token string, opts ...Option) *Client {
 		serverURL:      serverURL,
 		token:          token,
 		log:            slog.New(slog.DiscardHandler),
-		messages:       make(chan []byte, 64),
+		messages:       make(chan Frame, 64),
 		connected:      make(chan struct{}, 1),
 		forceReconnect: make(chan struct{}, 1),
 		reconnectBase:  defaultReconnectBase,
@@ -85,6 +93,29 @@ func New(serverURL, token string, opts ...Option) *Client {
 		opt(client)
 	}
 	return client
+}
+
+// Session identifies the active socket even before the event loop has
+// consumed its Connected notification. Zero denotes no live connection.
+func (c *Client) Session() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return 0
+	}
+	return c.session
+}
+
+// WithSession serializes a short in-memory commit with socket replacement.
+// The callback must not block or call any Client methods.
+func (c *Client) WithSession(session uint64, commit func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil || c.session != session {
+		return false
+	}
+	commit()
+	return true
 }
 
 // IsConnected reports whether the WebSocket connection is currently established.
@@ -131,21 +162,23 @@ func (c *Client) connectLoop(ctx context.Context) {
 			return
 		}
 
-		conn, err := c.dial(ctx)
-		if err != nil {
+		conn := c.dial(ctx)
+		if conn == nil {
 			c.log.WarnContext(ctx, "websocket dial failed, retrying",
-				slog.Duration("delay", delay), slog.String("error", err.Error()))
+				slog.Duration("delay", delay))
 			delay = nextDelay(delay, c.reconnectBase, c.reconnectMax)
 			continue
 		}
 
 		c.mu.Lock()
 		c.conn = conn
+		c.session++
+		session := c.session
 		c.mu.Unlock()
-		c.log.InfoContext(ctx, "websocket connected", slog.String("url", c.serverURL))
+		c.log.InfoContext(ctx, "websocket connected")
 		c.signalConnected()
 
-		c.serveConn(ctx, conn)
+		c.serveConn(ctx, conn, session)
 
 		c.mu.Lock()
 		c.conn = nil
@@ -177,14 +210,14 @@ func (c *Client) waitBackoff(ctx context.Context, delay time.Duration) bool {
 // serveConn reads messages from conn into the messages channel until a read
 // error (connection drop, ForceReconnect close, or shutdown), then returns so
 // connectLoop can redial.
-func (c *Client) serveConn(ctx context.Context, conn *websocket.Conn) {
+func (c *Client) serveConn(ctx context.Context, conn *websocket.Conn, session uint64) {
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
 		select {
-		case c.messages <- data:
+		case c.messages <- Frame{Session: session, Data: data}:
 		case <-ctx.Done():
 			return
 		}
@@ -213,8 +246,17 @@ var ErrDisconnected = errors.New("websocket disconnected")
 
 // Send reports transport errors. A successful write does not imply persistence.
 func (c *Client) Send(msg []byte) error {
+	return c.SendSession(c.Session(), msg)
+}
+
+// SendSession selects the socket and checks its generation under one lock.
+// A reconnect cannot redirect this write to a replacement connection.
+func (c *Client) SendSession(session uint64, msg []byte) error {
 	c.mu.Lock()
 	conn := c.conn
+	if session != c.session {
+		conn = nil
+	}
 	c.mu.Unlock()
 
 	if conn == nil {
@@ -231,7 +273,7 @@ func (c *Client) Send(msg []byte) error {
 }
 
 // Messages returns the channel of incoming messages from the server.
-func (c *Client) Messages() <-chan []byte { return c.messages }
+func (c *Client) Messages() <-chan Frame { return c.messages }
 
 // Connected returns a channel that signals after each successful connection,
 // including the first. The channel is buffered (size 1) so a signal is never
@@ -246,14 +288,16 @@ func (c *Client) ForceReconnect() {
 	c.log.Info("force reconnect requested")
 
 	c.mu.Lock()
-	if c.conn != nil {
-		if closeErr := c.conn.Close(websocket.StatusGoingAway, "force reconnect"); closeErr != nil {
-			c.log.Debug("close for force reconnect failed", slog.String("error", closeErr.Error()))
-		}
-		// serveConn holds a local copy of conn and will get a read error from
-		// the closed connection, returning so connectLoop redials.
-	}
+	conn := c.conn
+	c.conn = nil
 	c.mu.Unlock()
+	// serveConn retains the old pointer. A sleeping peer cannot acknowledge
+	// a close handshake, and must not hold up status or session checks.
+	if conn != nil {
+		if err := conn.CloseNow(); err != nil {
+			c.log.Debug("close for force reconnect failed")
+		}
+	}
 
 	// Non-blocking send — if one signal is already pending, skip.
 	select {
@@ -291,7 +335,9 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
+// dial returns nil to retry. Keep URLs and nested handshake errors out of
+// diagnostic records, including when a logger is attached before startup.
+func (c *Client) dial(ctx context.Context) *websocket.Conn {
 	dialCtx, cancel := context.WithTimeout(ctx, c.dialTimeout)
 	defer cancel()
 
@@ -302,13 +348,13 @@ func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 	})
 	if resp != nil && resp.Body != nil {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			c.log.DebugContext(ctx, "close response body failed", slog.String("error", closeErr.Error()))
+			c.log.DebugContext(ctx, "close response body failed")
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", c.serverURL, err)
+		return nil
 	}
-	return conn, nil
+	return conn
 }
 
 // stopping reports whether the connect loop should exit. Shutdown (Close) and

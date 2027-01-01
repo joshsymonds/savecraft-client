@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Link this computer to Savecraft</title>
+<style>
+{{styles}}
+body { text-align: center }
+header {
+  position: relative;
+  height: clamp(140px, 35vh, 210px);
+  background:
+    url(data:image/svg+xml;base64,{{file:assets/hills.svg}}) center bottom / 100% 65% no-repeat,
+    url(data:image/svg+xml;base64,{{file:assets/stars.svg}}) center 35% / cover no-repeat,
+    radial-gradient(ellipse at center bottom, #61437b, #2d224c 54%, var(--ink) 96%);
+}
+.wordmark { margin: auto; padding-top: 20px }
+video { position: absolute; bottom: -5px; left: 0; right: 0; margin: auto; height: 73%; max-width: 100% }
+main { display: grid; justify-items: center; padding: 10px 20px 16px }
+p { margin: 7px auto 0; max-width: 34ch }
+.code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 19px 0 16px;
+  width: min(100%, 308px);
+  padding: 10px 18px;
+  background: var(--plum);
+  border: 1px solid #c8bef643;
+  border-radius: 15px;
+  color: var(--lilac);
+  font-size: .94rem;
+}
+strong {
+  font: 700 1.53rem/1.25 Consolas, monospace;
+  letter-spacing: .09em;
+  color: var(--honey);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.primary { width: min(100%, 308px); padding: 11px 20px }
+.primary svg { vertical-align: -.15em; margin-left: 5px }
+.skip { font-size: .92rem; margin-top: 6px }
+@media (max-height: 450px) {
+  header { height: 110px }
+  .wordmark { padding-top: 9px; width: 110px }
+  .code { margin: 11px 0 }
+  main { padding: 6px 12px }
+}
+@media (max-height: 345px), (max-width: 305px) {
+  header { height: auto; padding: 8px }
+  main { padding-block: 3px }
+  video { display: none }
+  h1 { font-size: 1.35rem }
+  .code { justify-content: center; padding: 6px }
+}
+</style>
+</head>
+<body>
+<header>
+  <img class="wordmark" alt="Savecraft" src="data:image/svg+xml;base64,{{file:assets/wordmark.svg}}">
+  <video aria-hidden="true" muted playsinline preload="none" poster="data:image/webp;base64,{{file:assets/listening-rest.webp}}"></video>
+</header>
+<main>
+  <h1>Link this computer</h1>
+  <p>Savecraft will open in your browser and enter this code for you.</p>
+  <div class="code">Link code <strong>{{text}}</strong></div>
+  <button class="primary" id="link-btn" aria-label="Link Account" onclick="openLink()">Link Account
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 12 13 3M4 3h9v9"/>
+    </svg>
+  </button>
+  <button class="skip" onclick="closeDialog()">Skip for now</button>
+</main>
+<script>
+  const owl = document.querySelector("video");
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  function rest() {
+    if (owl.hasAttribute("src")) {
+      owl.removeAttribute("src");
+      owl.load();
+    }
+  }
+  if (!motion.matches && !document.hidden && owl.clientHeight) {
+    motion.addEventListener("change", rest);
+    document.addEventListener("visibilitychange", rest);
+    owl.addEventListener("ended", rest);
+    owl.src = "data:video/webm;base64,{{file:assets/listening.webm}}";
+    owl.play().catch(rest);
+  }
+</script>
+</body>
+</html>

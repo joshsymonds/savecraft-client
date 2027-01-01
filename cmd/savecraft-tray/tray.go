@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,10 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/localapi"
 )
 
+const titleConnected = "Connected"
+
+const titleConfirmAccount = "Waiting for account confirmation"
+
 const pollInterval = 3 * time.Second
 
 // toastFunc is the function used to show toast notifications.
@@ -22,17 +28,21 @@ var toastFunc = showToast //nolint:gochecknoglobals // test injection point
 
 // trayApp holds the tray application state.
 type trayApp struct {
+	reportBoot  func(bootStatus)
 	client      *localapi.Client
+	diagnostics *localapi.RingBuffer
 	frontendURL string
 	logger      *slog.Logger
 	cancel      context.CancelFunc
 	sup         *supervisor
 
-	// Link Account menu item — created at startup, shown/hidden dynamically.
-	// linkURL and linkCode are accessed from both pollState and handleClicks goroutines.
 	mLinkAccount *systray.MenuItem
-	linkURL      atomic.Pointer[string]
-	linkCode     atomic.Pointer[string]
+	link         atomic.Pointer[localapi.LinkResponse]
+	// Only a poll started after the last repair may restore Re-pair.
+	statusMu         sync.Mutex
+	confirmed        bool
+	repairing        bool
+	repairGeneration uint64
 
 	// Re-pair menu item — visible only in StateRunning.
 	mRepair *systray.MenuItem
@@ -40,23 +50,20 @@ type trayApp struct {
 	// Restart/upgrade menu item — text changes when an update is pending.
 	mRestart *systray.MenuItem
 
-	// initialLinkCode and initialLinkURL are passed via CLI flags when the
-	// daemon launches the tray after a fresh registration. When set, the
-	// pairing dialog opens immediately without waiting for a poll cycle.
-	initialLinkCode string
-	initialLinkURL  string
+	// Keep the last check visible across daemon status polls.
+	mPluginResult *systray.MenuItem
 
-	// notifiedFirstRun prevents repeated toast notifications within a single
-	// tray process lifetime. Set to true after the first toast fires.
+	// Notify once per distinct code. Invalidate the old dialog before
+	// publishing a replacement or leaving the registered state.
 	notifiedFirstRun bool
-
-	// pairedCh is created when the pairing dialog opens and closed when
-	// StateRunning is detected, signaling the dialog to auto-close.
-	pairedMu sync.Mutex
-	pairedCh chan struct{}
+	lastNotice       [sha256.Size]byte
+	pairedMu         sync.Mutex
+	pairedCh         chan struct{}
+	expiry           *time.Timer
+	dialog           chan struct{}
 }
 
-func (a *trayApp) onReady() {
+func (a *trayApp) onReady(publish func() bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 
@@ -74,8 +81,11 @@ func (a *trayApp) onReady() {
 
 	systray.AddSeparator()
 
-	mCopyLogs := systray.AddMenuItem("Copy Logs", "Copy daemon logs to clipboard")
+	mCopyLogs := systray.AddMenuItem("Preview Diagnostics", "Review sanitized tray and daemon events before copying")
 	a.mRestart = systray.AddMenuItem("Restart Daemon", "Restart the daemon process")
+	a.mPluginResult = systray.AddMenuItem("Checking plugins...", "Last plugin update check")
+	a.mPluginResult.Disable()
+	a.mPluginResult.Hide()
 	mUpdatePlugins := systray.AddMenuItem("Check for Plugin Updates", "Download the latest plugin versions")
 
 	systray.AddSeparator()
@@ -86,17 +96,15 @@ func (a *trayApp) onReady() {
 
 	mQuit := systray.AddMenuItem("Quit", "Close the tray app")
 
-	// If launched with --link-code/--link-url, show the pairing dialog
-	// immediately without waiting for a poll cycle.
-	if a.initialLinkCode != "" && a.initialLinkURL != "" {
-		a.linkCode.Store(&a.initialLinkCode)
-		a.linkURL.Store(&a.initialLinkURL)
-		a.mLinkAccount.Show()
-		a.maybeNotifyFirstRun()
+	// CLI link flags can be stale after delayed startup. Use the immediate
+	// boot/link poll as the sole authority for displaying a code.
+	if !publish() {
+		systray.Quit()
+		return
 	}
 
 	// Handle menu clicks.
-	go a.handleClicks(mCopyLogs, mUpdatePlugins, mDashboard, mQuit)
+	go a.handleClicks(ctx, mCopyLogs, mUpdatePlugins, mDashboard, mQuit, a.doCopyLogs, a.showPluginUpdates)
 
 	// Poll daemon state.
 	go a.pollState(ctx, mStatus)
@@ -109,27 +117,38 @@ func (a *trayApp) onExit() {
 }
 
 func (a *trayApp) handleClicks(
+	ctx context.Context,
 	mCopyLogs, mUpdatePlugins, mDashboard, mQuit *systray.MenuItem,
+	review, check func(context.Context),
 ) {
+	var reviewing, checking atomic.Bool
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-a.mLinkAccount.ClickedCh:
-			if url := a.linkURL.Load(); url != nil && *url != "" {
-				if err := openBrowser(*url); err != nil {
-					a.logger.Error("open link", slog.String("error", err.Error()))
-				}
-			}
+			a.openLink(a.link.Load(), openBrowser)
 		case <-a.mRepair.ClickedCh:
-			a.doRepair()
+			go a.doRepair(ctx)
 		case <-mCopyLogs.ClickedCh:
-			a.doCopyLogs()
-		case <-a.mRestart.ClickedCh:
-			a.doRestart()
+			// The dialog can stay open indefinitely. Keep other actions available
+			// and allow only one approved snapshot to own the clipboard at a time.
+			if reviewing.CompareAndSwap(false, true) {
+				go func() {
+					defer reviewing.Store(false)
+					review(ctx)
+				}()
+			}
 		case <-mUpdatePlugins.ClickedCh:
-			a.doUpdatePlugins()
+			if checking.CompareAndSwap(false, true) {
+				go func() {
+					defer checking.Store(false)
+					check(ctx)
+				}()
+			}
 		case <-mDashboard.ClickedCh:
 			if err := openBrowser(a.frontendURL); err != nil {
-				a.logger.Error("open dashboard", slog.String("error", err.Error()))
+				a.logger.ErrorContext(ctx, "open dashboard", slog.Any("error", err))
 			}
 		case <-mQuit.ClickedCh:
 			systray.Quit()
@@ -150,23 +169,67 @@ func (a *trayApp) pollState(ctx context.Context, mStatus *systray.MenuItem) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.mRestart.ClickedCh:
+			// Keep supervisor state on the polling goroutine.
+			if a.sup != nil && a.sup.exhausted() {
+				a.sup.reset()
+				a.mRestart.SetTitle("Restart Daemon")
+				a.updateStatus(mStatus)
+			} else {
+				a.doRestart()
+			}
 		case <-ticker.C:
 			a.updateStatus(mStatus)
 		}
 	}
 }
 
+func (a *trayApp) pollBoot(ctx context.Context) (bootStatus, error) {
+	a.statusMu.Lock()
+	generation := a.repairGeneration
+	a.statusMu.Unlock()
+
+	resp, err := readBoot(ctx, a.client)
+	a.statusMu.Lock()
+	defer a.statusMu.Unlock()
+	// A poll can overlap the entire account change. Keep health and
+	// delivery information but discard confirmation from the old account.
+	if a.repairing || generation != a.repairGeneration {
+		resp.Linked = false
+	}
+	a.confirmed = err == nil && resp.confirmed()
+	if a.confirmed {
+		a.mRepair.Show()
+	} else {
+		a.mRepair.Hide()
+	}
+	return resp, err
+}
+
 func (a *trayApp) updateStatus(mStatus *systray.MenuItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	resp, err := a.client.Boot(ctx)
-	if err != nil {
-		a.hideLinkAccount()
-
-		if a.sup != nil {
+	resp, err := a.pollBoot(ctx)
+	if err == nil && resp.ready() && a.reportBoot != nil {
+		a.reportBoot(resp)
+	}
+	if a.sup != nil {
+		if err == nil && resp.ready() {
+			a.sup.onDaemonReachable()
+		} else {
 			a.sup.onDaemonUnreachable()
 		}
+		if a.sup.exhausted() {
+			a.setLink(nil)
+			mStatus.SetTitle("Daemon unavailable — retry or repair Savecraft")
+			a.mRestart.SetTitle("Retry Daemon Startup")
+			systray.SetTooltip("Savecraft — check connection and repair installation")
+			return
+		}
+	}
+	if err != nil {
+		a.setLink(nil)
 
 		if a.sup != nil && a.sup.restarting() {
 			mStatus.SetTitle("Starting...")
@@ -181,48 +244,22 @@ func (a *trayApp) updateStatus(mStatus *systray.MenuItem) {
 		return
 	}
 
-	if a.sup != nil {
-		a.sup.onDaemonReachable()
-	}
-
-	// When registered, poll /link for the pairing URL.
-	var linkAvailable bool
-
-	if resp.State == localapi.StateRegistered {
-		linkAvailable = a.updateLinkAccount(ctx)
-		a.mRepair.Hide()
-
-		// Fire a one-shot toast notification on first detection.
-		if linkAvailable {
-			a.maybeNotifyFirstRun()
-		}
+	hasLink := resp.State == localapi.StateRegistered && a.updateLinkAccount(ctx)
+	if hasLink {
+		a.maybeNotifyFirstRun()
 	} else {
-		a.hideLinkAccount()
-
-		if resp.State == localapi.StateRunning {
-			a.mRepair.Show()
-			a.closePairedCh()
-		} else {
-			a.mRepair.Hide()
+		a.setLink(nil)
+		if resp.confirmed() {
+			a.lastNotice = [sha256.Size]byte{}
 		}
 	}
 
-	// Update restart menu item text based on pending update.
-	if resp.PendingVersion != "" {
-		a.mRestart.SetTitle(fmt.Sprintf("Upgrade to v%s", resp.PendingVersion))
-	} else {
-		a.mRestart.SetTitle("Restart Daemon")
-	}
-
-	title := stateTitle(resp.State)
-	if linkAvailable {
-		title = "Ready to link — click Link Account"
-	}
-
+	title, restart := updateTitles(resp, stateTitle(resp, hasLink))
+	a.mRestart.SetTitle(restart)
 	mStatus.SetTitle(title)
 
 	if resp.Error != "" {
-		mStatus.SetTooltip(resp.Error)
+		mStatus.SetTooltip("Check daemon configuration and network access.")
 	} else {
 		mStatus.SetTooltip("")
 	}
@@ -230,131 +267,297 @@ func (a *trayApp) updateStatus(mStatus *systray.MenuItem) {
 	systray.SetTooltip("Savecraft — " + title)
 }
 
-func (a *trayApp) updateLinkAccount(ctx context.Context) bool {
-	linkResp, status, err := a.client.Link(ctx)
-	if err != nil || status != 200 || linkResp.LinkURL == "" {
-		a.hideLinkAccount()
+func (a *trayApp) currentLink(ctx context.Context) *localapi.LinkResponse {
+	link, status, err := a.client.Link(ctx)
+	if err != nil || status != http.StatusOK || !validLink(link.LinkCode, link.LinkURL, link.ExpiresAt, time.Now()) {
+		return nil
+	}
+	return link
+}
 
+// Both the menu and WebView must act on exactly the offer the user saw.
+// The daemon can retire it between polls, or while the request is in flight.
+func (a *trayApp) openLink(shown *localapi.LinkResponse, open func(string) error) {
+	if shown == nil || a.link.Load() != shown {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	current := a.currentLink(ctx)
+	a.pairedMu.Lock()
+	defer a.pairedMu.Unlock()
+	if a.link.Load() != shown {
+		return
+	}
+	if current == nil || *current != *shown || !validLink(shown.LinkCode, shown.LinkURL, shown.ExpiresAt, time.Now()) {
+		a.retireLink()
+		return
+	}
+	if err := open(shown.LinkURL); err != nil {
+		a.logger.Error("open link", slog.Any("error", err))
+	}
+}
+
+func (a *trayApp) updateLinkAccount(ctx context.Context) bool {
+	link := a.currentLink(ctx)
+	if link == nil {
 		return false
 	}
-
-	a.linkURL.Store(&linkResp.LinkURL)
-	a.linkCode.Store(&linkResp.LinkCode)
-	a.mLinkAccount.Show()
-
+	// Both browser entry points revalidate the displayed offer in openLink.
+	a.setLink(link)
 	return true
 }
 
-// maybeNotifyFirstRun fires a first-run notification on the first call where
-// linkURL is set. On Windows, opens a branded WebView2 dialog; on other
-// platforms, fires a native toast notification. Subsequent calls are no-ops.
-func (a *trayApp) maybeNotifyFirstRun() {
-	if a.notifiedFirstRun {
-		return
-	}
-
-	url := a.linkURL.Load()
-	if url == nil || *url == "" {
-		return
-	}
-
-	// Create pairedCh BEFORE setting notifiedFirstRun, so closePairedCh
-	// (called from pollState on StateRunning) always finds the channel
-	// if notifiedFirstRun is true.
-	a.pairedMu.Lock()
-	a.pairedCh = make(chan struct{})
-	a.pairedMu.Unlock()
-
-	a.notifiedFirstRun = true
-	a.notifyFirstRun(*url)
-}
-
-var emptyStr string //nolint:gochecknoglobals // reused sentinel avoids allocation per poll cycle
-
-func (a *trayApp) hideLinkAccount() {
-	a.linkURL.Store(&emptyStr)
-	a.linkCode.Store(&emptyStr)
-	a.mLinkAccount.Hide()
-}
-
-// closePairedCh signals the pairing dialog (if open) to auto-close.
-func (a *trayApp) closePairedCh() {
+func (a *trayApp) setLink(next *localapi.LinkResponse) {
 	a.pairedMu.Lock()
 	defer a.pairedMu.Unlock()
+	if prev := a.link.Load(); prev != nil && next != nil && *prev == *next {
+		return
+	}
+	a.retireLink()
+	a.link.Store(next)
+	if next != nil && a.mLinkAccount != nil {
+		a.mLinkAccount.Show()
+	}
+}
 
+func (a *trayApp) maybeNotifyFirstRun() {
+	a.pairedMu.Lock()
+	defer a.pairedMu.Unlock()
+	link := a.link.Load()
+	if a.notifiedFirstRun || link == nil {
+		return
+	}
+	if !validLink(link.LinkCode, link.LinkURL, link.ExpiresAt, time.Now()) {
+		a.retireLink()
+		return
+	}
+
+	if a.dialog == nil {
+		a.dialog = make(chan struct{}, 1)
+	}
+	a.pairedCh = make(chan struct{})
+	a.notifiedFirstRun = true
+	until, _ := time.Parse(time.RFC3339, link.ExpiresAt)
+	a.expiry = time.AfterFunc(time.Until(until), func() {
+		a.pairedMu.Lock()
+		defer a.pairedMu.Unlock()
+		if a.link.Load() == link {
+			a.retireLink()
+		}
+	})
+	// Hide inaccessible offers immediately, but avoid a second topmost
+	// window when a transient API failure clears and restores this offer.
+	notice := sha256.Sum256([]byte(link.LinkURL + "\x00" + link.LinkCode))
+	if a.lastNotice != notice {
+		a.lastNotice = notice
+		a.notifyFirstRun(link)
+	}
+}
+
+// retireLink requires pairedMu. A stopped timer may already be waiting for
+// that lock, so its callback also checks the original snapshot identity.
+func (a *trayApp) retireLink() {
+	prev := a.link.Swap(nil)
+	if a.expiry != nil {
+		a.expiry.Stop()
+		a.expiry = nil
+	}
+	a.closePairedCh()
+	a.notifiedFirstRun = false
+	if prev != nil && a.mLinkAccount != nil {
+		a.mLinkAccount.Hide()
+	}
+}
+
+func (a *trayApp) closePairedCh() {
 	if a.pairedCh != nil {
 		close(a.pairedCh)
 		a.pairedCh = nil
 	}
 }
 
-func stateTitle(state localapi.State) string {
-	switch state {
+// Preserve delivery and account warnings. Keep arbitrary error details out
+// of the menu and tooltip, including when polling an older daemon.
+func updateTitles(resp bootStatus, title string) (string, string) {
+	action := "Restart Daemon"
+	switch {
+	case strings.Contains(resp.UpdateFailure, "daemon failed") && strings.Contains(resp.UpdateFailure, "tray"):
+		return title + " — Daemon and tray updates failed", "Retry Both Updates and Restart"
+	case strings.Contains(resp.UpdateFailure, "tray"):
+		return title + " — Tray update failed", "Retry Tray Update and Restart"
+	case resp.UpdateFailure != "":
+		title += " — Update failed"
+		if resp.PendingVersion != "" {
+			action = "Retry Update and Restart"
+		}
+	case resp.PendingVersion != "":
+		action = fmt.Sprintf("Upgrade to v%s", resp.PendingVersion)
+	}
+	return title, action
+}
+
+func stateTitle(resp bootStatus, hasLink bool) string {
+	switch resp.State {
 	case localapi.StateStarting:
 		return "Starting..."
 	case localapi.StateRegistering:
 		return "Connecting..."
 	case localapi.StateRegistered:
-		return "Ready to link"
+		title := "Waiting for link code"
+		if hasLink {
+			title = "Ready to link — click Link Account"
+		}
+		if resp.DeliveryStatus != "" && resp.DeliveryStatus != titleConnected {
+			return resp.DeliveryStatus + " — " + title
+		}
+		return title
 	case localapi.StateRunning:
-		return "Connected"
+		if !resp.confirmed() {
+			if resp.DeliveryStatus != "" && resp.DeliveryStatus != titleConnected {
+				return resp.DeliveryStatus + " — waiting for account confirmation"
+			}
+			return titleConfirmAccount
+		}
+		if resp.DeliveryStatus != "" {
+			return resp.DeliveryStatus
+		}
+		return "Account linked"
 	case localapi.StateError:
 		return "Error"
 	default:
-		return string(state)
+		return "Unknown state"
 	}
 }
 
-func (a *trayApp) doCopyLogs() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	entries, err := a.client.Logs(ctx)
-	if err != nil {
-		a.logger.Error("copy logs", slog.String("error", err.Error()))
-
-		return
+func (a *trayApp) doCopyLogs(ctx context.Context) {
+	preview := func(text string) (bool, error) { return previewDiagnostics(ctx, text) }
+	if err := a.reviewDiagnostics(ctx, preview, copyToClipboard); err != nil && ctx.Err() == nil {
+		systray.SetTooltip("Savecraft — could not preview or copy diagnostics. Check daemon and desktop tools.")
 	}
+}
 
+// Keep a single snapshot across review and copy. A failed preview, dismissal
+// or cancellation must leave the existing clipboard alone.
+func (a *trayApp) reviewDiagnostics(
+	ctx context.Context,
+	preview func(string) (bool, error),
+	copyText func(string) error,
+) error {
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	entries, err := a.client.Logs(fetchCtx)
+	cancel()
+	if ctx.Err() != nil {
+		return fmt.Errorf("review diagnostics: %w", ctx.Err())
+	}
+	var trayEvents []localapi.LogEntry
+	if a.diagnostics != nil {
+		trayEvents = a.diagnostics.Entries()
+	}
 	text := formatLogEntries(entries)
+	if err != nil {
+		a.logger.ErrorContext(ctx, "copy logs")
+		if len(trayEvents) == 0 {
+			return fmt.Errorf("load diagnostics: %w", err)
+		}
+		text = "Daemon diagnostics unavailable. Check the local service.\n"
+	}
 	if text == "" {
 		text = "(no log entries)"
 	}
-
-	if clipErr := copyToClipboard(text); clipErr != nil {
-		a.logger.Error("clipboard", slog.String("error", clipErr.Error()))
+	if len(trayEvents) > 0 {
+		text = "Tray events\n" + formatLogEntries(trayEvents) + "Daemon events\n" + text
 	}
+	approved, err := preview(text)
+	if err != nil {
+		a.logger.ErrorContext(ctx, "preview diagnostics")
+		return err
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("review diagnostics: %w", ctx.Err())
+	}
+	if !approved {
+		return nil
+	}
+	if err := copyText(text); err != nil {
+		a.logger.ErrorContext(ctx, "clipboard")
+		return err
+	}
+	return nil
 }
 
-func (a *trayApp) doRepair() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (a *trayApp) doRepair(parent context.Context) {
+	a.statusMu.Lock()
+	if !a.confirmed || a.repairing {
+		a.statusMu.Unlock()
+		return
+	}
+	a.confirmed = false
+	a.repairing = true
+	if a.mRepair != nil {
+		a.mRepair.Hide()
+	}
+	a.statusMu.Unlock()
+	defer func() {
+		a.statusMu.Lock()
+		a.repairing = false
+		a.repairGeneration++
+		a.statusMu.Unlock()
+	}()
+
+	probe, stop := context.WithTimeout(parent, 2*time.Second)
+	boot, err := a.client.Boot(probe)
+	stop()
+	if err != nil || boot.State != localapi.StateRunning || !boot.Linked {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 
-	if _, err := a.client.Repair(ctx); err != nil {
-		a.logger.Error("repair daemon", slog.String("error", err.Error()))
-		systray.SetTooltip(fmt.Sprintf("Savecraft — re-pair failed: %v", err))
+	if _, err := a.client.Repair(ctx); err != nil && parent.Err() == nil {
+		a.logger.ErrorContext(ctx, "repair daemon", slog.Any("error", err))
+		systray.SetTooltip("Savecraft — re-pair failed. Preview Diagnostics for details.")
 	}
 
 	// State transitions to StateRegistered — pollState will show "Link Account" automatically.
 }
 
-func (a *trayApp) doUpdatePlugins() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+func (a *trayApp) showPluginUpdates(ctx context.Context) {
+	a.mPluginResult.SetTitle("Checking plugins...")
+	a.mPluginResult.Show()
+	result := a.doUpdatePlugins(ctx)
+	if ctx.Err() == nil {
+		a.mPluginResult.SetTitle(result)
+		systray.SetTooltip("Savecraft — " + result)
+	}
+}
+
+func (a *trayApp) doUpdatePlugins(parent context.Context) string {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 
 	resp, err := a.client.UpdatePlugins(ctx)
 	if err != nil {
-		a.logger.Error("update plugins", slog.String("error", err.Error()))
-		systray.SetTooltip(fmt.Sprintf("Savecraft — plugin update failed: %v", err))
-
-		return
+		a.logger.ErrorContext(ctx, "update plugins", slog.Any("error", err))
+		if resp == nil {
+			return "Plugin update failed"
+		}
 	}
 
-	if len(resp.Updated) == 0 {
-		systray.SetTooltip("Savecraft — all plugins up to date")
-	} else {
-		systray.SetTooltip(fmt.Sprintf("Savecraft — updated plugins: %s", strings.Join(resp.Updated, ", ")))
+	var parts []string
+	if len(resp.Failed) > 0 {
+		parts = append(parts, "Failed: "+strings.Join(resp.Failed, ", "))
+	} else if err != nil {
+		parts = append(parts, "Plugin update failed")
 	}
+	if len(resp.Updated) > 0 {
+		parts = append(parts, "Updated: "+strings.Join(resp.Updated, ", "))
+	}
+	if len(parts) == 0 {
+		return "All plugins up to date"
+	}
+	return strings.Join(parts, ". ")
 }
 
 func (a *trayApp) doRestart() {
@@ -362,9 +565,9 @@ func (a *trayApp) doRestart() {
 	defer cancel()
 
 	if err := a.client.Restart(ctx); err != nil {
-		a.logger.Error("restart daemon", slog.String("error", err.Error()))
+		a.logger.ErrorContext(ctx, "restart daemon", slog.Any("error", err))
 
 		// Show a brief tooltip indicating the error.
-		systray.SetTooltip(fmt.Sprintf("Savecraft — restart failed: %v", err))
+		systray.SetTooltip("Savecraft — restart failed. Preview Diagnostics for details.")
 	}
 }

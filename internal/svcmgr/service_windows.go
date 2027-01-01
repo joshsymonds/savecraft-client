@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/windows/registry"
@@ -16,7 +17,7 @@ const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
 
 //nolint:unparam // commandRunner parameter required by cross-platform interface
 func install(cfg Config, exePath string, _ commandRunner) error {
-	key, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("open registry Run key: %w", err)
 	}
@@ -24,6 +25,15 @@ func install(cfg Config, exePath string, _ commandRunner) error {
 
 	// Quote the exe path and append "run" subcommand.
 	value := `"` + exePath + `" run`
+	// A setup retry can follow an interrupted MSI operation. Never
+	// replace another program's command at the same display name.
+	prior, kind, readErr := key.GetStringValue(cfg.DisplayName)
+	if !errors.Is(readErr, registry.ErrNotExist) {
+		if readErr != nil || kind != registry.SZ || !strings.EqualFold(prior, value) {
+			return errors.New("unrecognized Savecraft startup entry")
+		}
+		return nil
+	}
 	if setErr := key.SetStringValue(cfg.DisplayName, value); setErr != nil {
 		return fmt.Errorf("set registry Run value: %w", setErr)
 	}

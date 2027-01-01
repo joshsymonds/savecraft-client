@@ -30,6 +30,7 @@ type PluginInfo struct {
 	// older than this requirement skips the plugin entirely rather than risk
 	// loading a plugin whose contract it doesn't understand yet.
 	MinDaemonVersion string `json:"min_daemon_version,omitempty"`
+	proof            *signedManifest
 }
 
 // Registry provides access to the plugin manifest and downloads.

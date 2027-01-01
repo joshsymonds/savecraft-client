@@ -2,11 +2,19 @@ package cmd
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/envfile"
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/handoff"
 )
 
 func TestLoadConfig_UsesServerURLDefault(t *testing.T) {
@@ -237,5 +245,111 @@ func TestLoadConfig_AllowsLoopbackPlaintextInDevMode(t *testing.T) {
 	}
 	if cfg.ServerURL != "http://localhost:8787" {
 		t.Errorf("ServerURL = %q", cfg.ServerURL)
+	}
+}
+
+const handoffFixtureApp = "savecraft-fixture"
+
+func TestComponentDaemonChild(t *testing.T) {
+	if os.Getenv("SAVECRAFT_TEST_CHILD") != "1" {
+		return
+	}
+	run := buildRunFunc("2", "", "", handoffFixtureApp, "", "")
+	if err := run(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// This subprocess used stdout as the handoff pipe. The parent owns
+	// test reporting, including coverage output after the pipe closes.
+	os.Exit(0)
+}
+
+func TestComponentRealDaemonHandoff(t *testing.T) {
+	home := t.TempDir()
+	remote := httptest.NewServer(http.NotFoundHandler())
+	defer remote.Close()
+	listener, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestComponentDaemonChild$")
+	cmd.Stderr = os.Stderr
+	cmd.Env = []string{
+		"GORACE=" + os.Getenv("GORACE") + " atexit_sleep_ms=0",
+		"HOME=" + home, "USERPROFILE=" + home, "APPDATA=" + home, "LOCALAPPDATA=" + home,
+		"XDG_DATA_HOME=" + home, "XDG_CONFIG_HOME=" + home, "XDG_CACHE_HOME=" + home,
+		"SystemRoot=" + os.Getenv("SystemRoot"), "SAVECRAFT_TEST_CHILD=1", "SAVECRAFT_RETRY_TRAY=2", "SAVECRAFT_DEV=1",
+		"SAVECRAFT_AUTH_TOKEN=fixture", "SAVECRAFT_SOURCE_ID=fixture", "SAVECRAFT_STATUS_PORT=" + port,
+		"SAVECRAFT_SERVER_URL=" + remote.URL, "SAVECRAFT_INSTALL_URL=" + remote.URL,
+	}
+	client, err := localapi.NewProfileClient("http://localhost:"+port, handoffFixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := handoff.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = child.Commit(func() error {
+		boot, bootErr := client.Boot(ctx)
+		if bootErr != nil {
+			return bootErr
+		}
+		if boot.State != localapi.StateRegistering {
+			t.Errorf("public readiness before publication: %+v", boot)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost:"+port+"/status", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Error("healthy status before publication")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := client.Boot(ctx)
+	for err == nil && boot.State == localapi.StateRegistering {
+		time.Sleep(time.Millisecond)
+		boot, err = client.Boot(ctx)
+	}
+	if err != nil || boot.State != localapi.StateRunning || boot.PendingVersion != "2" {
+		child.Abort()
+		t.Fatalf("replacement boot: %+v %v", boot, err)
+	}
+	if err = client.Shutdown(ctx); err != nil {
+		child.Abort()
+		t.Fatal(err)
+	}
+	if err = child.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestComponentRestartDoesNotFallThrough(t *testing.T) {
+	cfg := daemon.Config{Version: "1"}
+	d := daemon.New(cfg, nil, nil, nil, nil, nil, nil, nil)
+	plain := 0
+	restart := buildRestartFunc(t.Context(), d, func() error { plain++; return nil })
+	if err := restart(); err != nil || plain != 1 {
+		t.Error("plain restart unavailable")
+	}
+	d.StorePendingUpdate(&daemon.CheckResult{Tray: &daemon.UpdateInfo{Version: "1"}})
+	if err := restart(); err == nil || plain != 1 {
+		t.Error("missing updater should fail without a plain restart")
 	}
 }

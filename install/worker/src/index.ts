@@ -86,7 +86,19 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		return new Response('Bad request\n', { status: 400 });
 	}
 
-	const key = `daemon/${path}`;
+	// Bookmarks and older clients must never receive a stale standalone MSI.
+	if (path.replace(/^v[^/]+\//, "") === `${env.APP_NAME}.msi`) {
+		return handleWindowsInstall(env);
+	}
+
+	let key = `daemon/${path}`;
+	const currentSetup = path === `${env.APP_NAME}-setup.exe`;
+	if (currentSetup) {
+		// Keep the public URL stable even if a delayed compatibility PUT
+		// overwrites the unversioned copy during cutover.
+		const release = await readJson<InstallerMetadata>(env.INSTALL, 'daemon/setup.json');
+		if (release) key = `daemon/v${release.version}/${path}`;
+	}
 	const obj = await env.INSTALL.get(key);
 	if (!obj) {
 		return new Response('Not found\n', { status: 404 });
@@ -98,13 +110,16 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		headers: {
 			'content-type': contentType,
 			'content-length': obj.size.toString(),
+			...((currentSetup || path === 'setup.json') && { 'cache-control': 'no-store' }),
+			...(path.endsWith(`${env.APP_NAME}-setup.exe`) && {
+				'content-disposition': `attachment; filename="${env.APP_NAME}-setup.exe"`,
+			}),
 		},
 	});
 }
 
 function handleWindowsInstall(env: Env): Response {
-	const msiUrl = `${env.INSTALL_URL}/daemon/${env.APP_NAME}.msi`;
-	return Response.redirect(msiUrl, 302);
+	return Response.redirect(`${env.INSTALL_URL}/daemon/${env.APP_NAME}-setup.exe`, 302);
 }
 
 export default {

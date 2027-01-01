@@ -6,12 +6,21 @@ package localapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
 const clientTimeout = 30 * time.Second
+const pluginUpdateTimeout = 2 * time.Minute
+
+// Allow about 4 KiB per entry in a full default ring. Legacy daemons
+// included entire save summaries in multiple entries per parse.
+const maxLogsResponseBytes = 4 << 20
 
 // Client is an HTTP client for the daemon's local API.
 type Client struct {
@@ -23,7 +32,10 @@ type Client struct {
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
-		http:    &http.Client{Timeout: clientTimeout},
+		http: &http.Client{
+			Timeout:       clientTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -40,6 +52,9 @@ func (c *Client) Boot(ctx context.Context) (*BootResponse, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("boot HTTP %d", resp.StatusCode)
+	}
 	var result BootResponse
 	if decErr := json.NewDecoder(resp.Body).Decode(&result); decErr != nil {
 		return nil, fmt.Errorf("decode boot response: %w", decErr)
@@ -83,8 +98,21 @@ func (c *Client) Logs(ctx context.Context) ([]LogEntry, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("logs unavailable (HTTP %d)", resp.StatusCode)
+	}
+	// Check the actual body before allocating attribute maps, even when
+	// the response is streamed or transparently decompressed.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLogsResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read logs response: %w", err)
+	}
+	if len(body) > maxLogsResponseBytes {
+		return nil, fmt.Errorf("logs response too large")
+	}
+
 	var result LogsResponse
-	if decErr := json.NewDecoder(resp.Body).Decode(&result); decErr != nil {
+	if decErr := json.Unmarshal(body, &result); decErr != nil {
 		return nil, fmt.Errorf("decode logs response: %w", decErr)
 	}
 
@@ -93,7 +121,20 @@ func (c *Client) Logs(ctx context.Context) ([]LogEntry, error) {
 
 // Shutdown requests a graceful daemon shutdown via POST /shutdown.
 func (c *Client) Shutdown(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/shutdown", nil)
+	return c.shutdown(ctx, "/shutdown")
+}
+
+// ErrRegistrationChanged reports that the receiver no longer matches the boot sample.
+var ErrRegistrationChanged = errors.New("daemon registration changed")
+
+// Retire stops only the registration observed by setup. Use a distinct path
+// so an older daemon cannot mistake this for an unconditional shutdown.
+func (c *Client) Retire(ctx context.Context, generation string) error {
+	return c.shutdown(ctx, retirePath+"?registrationId="+url.QueryEscape(generation))
+}
+
+func (c *Client) shutdown(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, nil)
 	if err != nil {
 		return fmt.Errorf("build shutdown request: %w", err)
 	}
@@ -104,6 +145,9 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return ErrRegistrationChanged
+	}
 	var result OKResponse
 	if decErr := json.NewDecoder(resp.Body).Decode(&result); decErr != nil {
 		return fmt.Errorf("decode shutdown response: %w", decErr)
@@ -119,11 +163,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 // Repair triggers re-pairing via POST /repair.
 // Returns the new link code, URL, and expiry for the re-linking flow.
 func (c *Client) Repair(ctx context.Context) (*LinkResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/repair", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+repairPath, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build repair request: %w", err)
 	}
 
+	req.Header.Set("X-Savecraft-Action", "change-account")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("repair request: %w", err)
@@ -143,13 +188,18 @@ func (c *Client) Repair(ctx context.Context) (*LinkResponse, error) {
 }
 
 // UpdatePlugins triggers an immediate plugin update check via POST /update-plugins.
+// On partial failure the response contains both successful and failed game IDs.
 func (c *Client) UpdatePlugins(ctx context.Context) (*UpdatePluginsResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/update-plugins", nil)
 	if err != nil {
 		return nil, fmt.Errorf("build update-plugins request: %w", err)
 	}
 
-	resp, err := c.http.Do(req)
+	// The daemon reports per-game results only after the entire batch.
+	// Match the tray and CLI deadlines without changing concurrent polls.
+	client := *c.http
+	client.Timeout = pluginUpdateTimeout
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("update-plugins request: %w", err)
 	}
@@ -160,8 +210,14 @@ func (c *Client) UpdatePlugins(ctx context.Context) (*UpdatePluginsResponse, err
 		return nil, fmt.Errorf("decode update-plugins response: %w", decErr)
 	}
 
+	if len(result.Failed) > 0 {
+		return &result, fmt.Errorf("plugin update failed for %s", strings.Join(result.Failed, ", "))
+	}
 	if result.Error != "" {
-		return nil, fmt.Errorf("update-plugins: %s", result.Error)
+		return &result, fmt.Errorf("update-plugins: %s", result.Error)
+	}
+	if resp.StatusCode != http.StatusOK || result.Updated == nil {
+		return nil, fmt.Errorf("invalid update-plugins response (HTTP %d)", resp.StatusCode)
 	}
 
 	return &result, nil

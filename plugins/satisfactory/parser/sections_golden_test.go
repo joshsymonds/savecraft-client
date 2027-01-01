@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -339,25 +340,32 @@ func TestFixtureSectionSizeBudget(t *testing.T) {
 }
 
 func TestOversizedResultSectionsSplitAndReassemble(t *testing.T) {
-	items := make([]map[string]any, 400)
-	for i := range items {
-		items[i] = map[string]any{"name": strings.Repeat("item", 8), "count": i}
+	const rowCount = 400
+	rows := func(name string, count int) []map[string]any {
+		items := make([]map[string]any, count)
+		name = strings.Repeat(name, 8)
+		for i := range items {
+			items[i] = map[string]any{"name": name, "count": i}
+		}
+		return items
 	}
-	bases := []map[string]any{
-		{"base": "West", "items": items, "itemsOmitted": 12},
-		{"base": "West", "items": items[1:]},
-		{"base": "East", "items": items[:1]},
+	bases := func() []map[string]any {
+		return []map[string]any{
+			{"base": "West", "items": rows("item", rowCount), "itemsOmitted": 12},
+			{"base": "West", "items": rows("item", rowCount)[1:]},
+			{"base": "East", "items": rows("item", 1)},
+		}
 	}
 	cases := map[string]map[string]any{
-		"machines":           {"totalManufacturers": len(items), "manufacturers": items},
-		"production_summary": {"machinesWithoutRecipe": 0, "byRecipe": items},
-		"geography":          {"bases": items, "markers": items},
-		"flow_balance":       {"bases": bases},
+		"machines":           {"totalManufacturers": rowCount, "manufacturers": rows("item", rowCount)},
+		"production_summary": {"machinesWithoutRecipe": 0, "byRecipe": rows("item", rowCount)},
+		"geography":          {"bases": rows("base", rowCount), "markers": rows("marker", rowCount)},
+		"flow_balance":       {"bases": bases()},
 		"storage": {
-			"itemsInStorage":   items,
+			"itemsInStorage":   rows("item", rowCount),
 			"containers":       map[string]int{"Container": 1},
-			"byBase":           bases,
-			"dimensionalDepot": map[string]any{"items": items},
+			"byBase":           bases(),
+			"dimensionalDepot": map[string]any{"items": rows("item", rowCount)},
 		},
 	}
 	for section, original := range cases {
@@ -384,6 +392,18 @@ func TestOversizedResultSectionsSplitAndReassemble(t *testing.T) {
 				t.Errorf("split %s did not reassemble exactly", section)
 			}
 		})
+	}
+}
+
+func TestGeographyReassemblyDetectsRepeatedMarkers(t *testing.T) {
+	markers := []map[string]any{{"name": "West"}, {"name": "East"}, {"name": "South"}}
+	// Simulate a final page repeating the first marker instead of the last.
+	// The first page still has capacity for the missing row.
+	got := map[string]any{}
+	mergeResultData(t, got, map[string]any{"markers": markers[:2]})
+	mergeResultData(t, got, map[string]any{"markers": markers[:1]})
+	if markers[2]["name"] != "South" || reflect.DeepEqual(got["markers"], markers) {
+		t.Fatal("reassembly hid a repeated marker by overwriting the expected rows")
 	}
 }
 
@@ -556,6 +576,10 @@ func mergeResultData(t *testing.T, dst, src map[string]any) {
 			}
 			dst[key] = append(a, b...)
 			continue
+		}
+		// Pages can be subslices of the expected data. Append only to our own copy.
+		if rows, ok := value.([]map[string]any); ok {
+			value = slices.Clone(rows)
 		}
 		dst[key] = value
 	}

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Savecraft diagnostics</title>
+<style>
+{{styles}}
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: clamp(16px, 4vw, 32px);
+  background: radial-gradient(ellipse at top right, #342650, transparent 60%);
+}
+h1 { margin: 22px 0 5px }
+pre {
+  flex: 1 0 6rem;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid #c8bef643;
+  border-radius: 16px;
+  margin: 18px 0;
+  background: var(--plum);
+  color: var(--ivory);
+  padding: 16px;
+  font: 14px/1.6 Consolas, monospace;
+}
+footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 12px }
+</style>
+</head>
+<body>
+<img class="wordmark" alt="Savecraft" src="data:image/svg+xml;base64,{{file:assets/wordmark.svg}}">
+<h1>Review diagnostics</h1>
+<p>Check the report before sharing it. Copying only puts the text on your clipboard.</p>
+<pre tabindex="0" aria-label="Sanitized diagnostics">{{text}}</pre>
+<footer>
+  <button autofocus onclick="finish(false)">Cancel</button>
+  <button class="primary" onclick="finish(true)">Copy to clipboard</button>
+</footer>
+</body>
+</html>

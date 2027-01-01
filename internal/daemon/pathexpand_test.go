@@ -572,3 +572,7 @@ func TestFilterSaveFiles_NoFilters(t *testing.T) {
 		t.Errorf("filterSaveFiles with no filters = %v, want %v", got, want)
 	}
 }
+
+func resolveGlob(fsys FS, pattern string, excludeDirs []string) []string {
+	return (&Daemon{fs: fsys, allowedSaveRoots: testAllSaveRoots()}).glob(pattern, excludeDirs)
+}

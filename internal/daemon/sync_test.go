@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -52,25 +53,52 @@ type syncFixture struct {
 }
 
 func newSyncFixture(game string) *syncFixture {
-	f := &syncFixture{fs: d2rFS(), ws: newFakeWSClient(), runner: d2rRunner(), game: game,
-		path: "/saves/d2r/Hammerdin.d2s", now: time.Unix(1700000000, 123456789), stored: map[string]*pb.GameSection{}}
+	f := &syncFixture{
+		fs:     d2rFS(),
+		ws:     newFakeWSClient(),
+		runner: d2rRunner(),
+		game:   game,
+		path:   filepath.FromSlash("/saves/d2r/Hammerdin.d2s"),
+		now:    time.Unix(1700000000, 123456789),
+		stored: map[string]*pb.GameSection{},
+	}
 	f.ws.isConnected = true
 	cfg, plugins := d2rConfig(), &fakePluginManager{}
 	f.member = f.path
-	root := "/saves/d2r"
+	root := filepath.Dir(f.path)
 	if game == "palworld" {
 		cfg, plugins, f.fs = palworldConfig(), palworldPluginManager(), palworldFS()
-		f.path, root = palworldSaveDir, palworldSaveDir
-		f.member = f.path + "/Level.sav"
+		f.path = filepath.FromSlash(palworldSaveDir)
+		root = f.path
+		f.member = filepath.Join(f.path, "Level.sav")
 	}
+	// The fake filesystem compares keys literally. Watcher events and
+	// inventory walks must refer to the same native paths on Windows.
+	gameCfg := cfg.Games[game]
+	gameCfg.SavePath = filepath.FromSlash(gameCfg.SavePath)
+	cfg.Games[game] = gameCfg
+	nativeFixturePaths(f.fs.dirs)
+	nativeFixturePaths(f.fs.files)
 	f.d = New(cfg, f.fs, newFakeWatcher(), f.runner, f.ws, plugins, nil, testLogger())
+	f.d.allowedSaveRoots = []string{"/saves"}
 	f.d.configDir = ""
-	f.d.watchedDirs[root] = game
+	f.d.watchedDirs[root] = map[string]bool{game: true}
 	f.d.hasAnnounced = true
 	f.d.now = func() time.Time { return f.now }
 	f.edit("A")
 	return f
 }
+
+func nativeFixturePaths[T any](entries map[string]T) {
+	for path, entry := range entries {
+		if native := filepath.FromSlash(path); native != path {
+			entries[native] = entry
+			delete(entries, path)
+		}
+	}
+}
+
+func (f *syncFixture) key() gamePath { return gamePath{f.game, f.path} }
 
 func (f *syncFixture) edit(value string) {
 	f.fs.files[f.member] = []byte(value)
@@ -129,12 +157,15 @@ func (f *syncFixture) checkSettled(t *testing.T, value string) {
 	if got := f.stored["overview"].GetData().GetFields()["value"].GetStringValue(); got != value {
 		t.Fatalf("persisted value %q, want %q", got, value)
 	}
-	if len(f.d.attempts) != 0 || len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.path] == nil {
+	if len(f.d.attempts) != 0 || len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.key()] == nil {
 		t.Fatal("delivery did not settle")
 	}
 	pushes, runs := countEventType(f.ws, "pushSave"), len(f.runner.calls)
 	f.tick(t, time.Hour)
 	f.d.announceOnline(t.Context())
+	if f.d.sessionLinked {
+		f.d.handleSourceLinked(t.Context(), f.d.sessionUser)
+	}
 	f.event(t)
 	if countEventType(f.ws, "pushSave") != pushes || len(f.runner.calls) != runs {
 		t.Fatal("settled save ran or uploaded again")
@@ -155,7 +186,7 @@ func TestDisconnectedParseReplaysOnReconnect(t *testing.T) {
 		// transport. No server or dial is needed to exercise Send.
 		f.d.ws = wsconn.New("ws://example.invalid", "")
 		f.event(t)
-		if len(f.runner.calls) != 1 || f.d.lastPushedSectionHashes[f.path] != nil || len(f.d.attempts) != 0 {
+		if len(f.runner.calls) != 1 || f.d.lastPushedSectionHashes[f.key()] != nil || len(f.d.attempts) != 0 {
 			t.Fatal("offline parse was suppressed or advanced the baseline")
 		}
 		f.d.ws = f.ws
@@ -188,8 +219,8 @@ func TestCoalescedEditsAndLostReplies(t *testing.T) {
 		f.edit("B")
 		f.event(t)
 		old := f.persist(t, 1, false)
-		if len(old.Sections) != 1 {
-			t.Fatal("expected delta")
+		if len(old.Sections) != 2 {
+			t.Fatal("expected full snapshot")
 		}
 		// The last edit reverts the committed delta. Diffing against the
 		// acknowledged A here would incorrectly leave B on the server.
@@ -205,13 +236,15 @@ func TestCoalescedEditsAndLostReplies(t *testing.T) {
 		if len(newest.Sections) != 2 || newest.GetPushId() == old.GetPushId() {
 			t.Fatal("unsafe replay")
 		}
-		ackPush(t, f.d, f.ws, 1)
+		oldReply := ackBytes(t, old)
+		newestReply := ackBytes(t, newest)
+		f.d.handleCommand(t.Context(), oldReply)
 		if len(f.d.pending) != 1 {
 			t.Fatal("stale reply accepted")
 		}
-		ackPush(t, f.d, f.ws, 2)
-		ackPush(t, f.d, f.ws, 2)
-		ackPush(t, f.d, f.ws, 1)
+		f.d.handleCommand(t.Context(), newestReply)
+		f.d.handleCommand(t.Context(), newestReply)
+		f.d.handleCommand(t.Context(), oldReply)
 		f.checkSettled(t, "A")
 
 		f.edit("E")
@@ -284,6 +317,13 @@ func TestPermanentRejections(t *testing.T) {
 				}
 				f.edit("B")
 				f.event(t)
+				if reason == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {
+					f.d.announceOnline(t.Context())
+					if countEventType(f.ws, "pushSave") != 1 {
+						t.Fatal("removed save resurrected")
+					}
+					return
+				}
 				f.persist(t, 1, true)
 				f.checkSettled(t, "B")
 			})
@@ -303,7 +343,7 @@ func TestColdRecoveryAndInvalidation(t *testing.T) {
 					f.d.handleFileEvent(t.Context(), FileEvent{Path: f.path, Op: FileRemove})
 					f.event(t)
 				case "reload":
-					f.d.pluginChanged(t.Context(), f.game, f.d.cfg.Games[f.game])
+					f.d.handlePluginReload(t.Context(), f.game)
 				case "reconnect":
 					f.d.announceOnline(t.Context())
 				case "rescan":
@@ -316,6 +356,7 @@ func TestColdRecoveryAndInvalidation(t *testing.T) {
 					f.d.handleCommand(t.Context(), wire)
 				case "restart":
 					f.d = New(f.d.cfg, f.fs, newFakeWatcher(), f.runner, f.ws, f.d.plugins, nil, testLogger())
+					f.d.allowedSaveRoots = []string{"/saves"}
 					f.d.announceOnline(t.Context())
 				case "identity":
 					f.fs.files[f.member] = []byte("new player")
@@ -335,9 +376,23 @@ func TestColdRecoveryAndInvalidation(t *testing.T) {
 				if len(f.d.lastPushedSectionHashes) != 0 || len(f.d.pending) != 1 {
 					t.Fatal("retired attempt affected current state")
 				}
-				p := f.persist(t, 1, true)
+				p := f.persist(t, 1, false)
+				if action == "identity" && (stale.Identity.Name != "Hero" || p.Identity.Name != "New Hero") {
+					t.Fatalf("replacement identity %q -> %q", stale.Identity.Name, p.Identity.Name)
+				}
+				f.d.handleCommand(t.Context(), ackBytes(t, p))
 				if len(p.Sections) != 2 || p.GetPushId() == stale.GetPushId() {
 					t.Fatal("missing fresh complete push")
+				}
+				switch action {
+				case "reload", "remove":
+					if p.ParsedAt.AsTime().UnixMilli() <= stale.ParsedAt.AsTime().UnixMilli() {
+						t.Fatal("invalidation reused the retired revision")
+					}
+				case "reconnect", "rescan":
+					if !proto.Equal(p.ParsedAt, stale.ParsedAt) {
+						t.Fatal("replay advanced an uncertain revision")
+					}
 				}
 				f.checkSettled(t, "A")
 			})
@@ -350,7 +405,7 @@ func legacyResult(p *pb.PushSave) *pb.PushSaveResult {
 		SnapshotTimestamp: timestamppb.New(p.ParsedAt.AsTime().Truncate(time.Millisecond))}
 }
 
-func TestLegacyACKRequiresUnambiguousGameAndMillisecond(t *testing.T) {
+func TestLegacyACKCannotSettleEvenAtMatchingMillisecond(t *testing.T) {
 	f := newSyncFixture("d2r")
 	f.event(t)
 	first := f.push(t, 0)
@@ -369,9 +424,10 @@ func TestLegacyACKRequiresUnambiguousGameAndMillisecond(t *testing.T) {
 		}
 	}
 	f.d.handlePushSaveResult(t.Context(), legacyResult(first))
-	if len(f.d.lastPushedSectionHashes) != 1 {
-		t.Fatal("valid legacy response ignored")
+	if len(f.d.lastPushedSectionHashes) != 0 {
+		t.Fatal("legacy receipt advanced baseline")
 	}
+	ackPush(t, f.d, f.ws, 0)
 
 	f.tick(t, time.Millisecond)
 	f.edit("B")
@@ -416,7 +472,7 @@ func TestMembershipAndMetadataDeltas(t *testing.T) {
 			f.tick(t, time.Millisecond)
 			f.event(t)
 			p := f.persist(t, i, true)
-			if len(p.Sections) != 0 || !slices.Equal(p.AllSectionNames, []string{"overview"}) ||
+			if len(p.Sections) != 1 || !slices.Equal(p.AllSectionNames, []string{"overview"}) ||
 				f.stored["inventory"] != nil || f.summary != state.Summary || f.display != state.Identity.DisplayName {
 				t.Fatalf("delta %d: %v", i, p)
 			}
@@ -462,38 +518,58 @@ func TestMissingUUIDAndGuestFailureRecovery(t *testing.T) {
 		f.edit("A")
 		f.event(t)
 		p := f.push(t, 0)
-		f.d.handlePushSaveResult(t.Context(), &pb.PushSaveResult{GameId: f.game, PushId: p.PushId})
-		if len(f.d.lastPushedSectionHashes) != 0 {
-			t.Fatal("accepted zero enum with missing UUID")
+		f.d.handlePushSaveResult(
+			t.Context(),
+			&pb.PushSaveResult{GameId: f.game, PushId: p.PushId, SnapshotTimestamp: p.ParsedAt},
+		)
+		if got := f.d.Status().Delivery; got != (DeliveryStatus{Retrying: 1}) || len(f.d.attempts) != 0 ||
+			len(f.d.lastPushedSectionHashes) != 0 {
+			t.Fatalf("empty UUID: %+v", got)
 		}
 		f.tick(t, time.Second)
-		f.persist(t, 1, true)
+		if retry := f.persist(t, 1, true); retry.GetPushId() == p.GetPushId() {
+			t.Fatal("empty UUID retry reused retired push ID")
+		}
 		f.checkSettled(t, "A")
 	})
 }
 
 func TestDirectoryUnitRequiresAllMembers(t *testing.T) {
-	f := newSyncFixture("palworld")
-	f.fs.readErrs = map[string]error{f.member: errors.New("busy")}
-	f.event(t)
-	delete(f.fs.readErrs, f.member)
-	if len(f.runner.calls) != 0 {
-		t.Fatal("incomplete archive reached guest")
-	}
-	f.tick(t, time.Second)
-	f.persist(t, 0, true)
-	f.fs.dirs[f.path+"/Players"] = nil
-	f.event(t)
-	if len(f.runner.calls) != 2 {
-		t.Fatal("removed member missed")
-	}
-	f.checkSettled(t, "A")
-	f.fs.dirs[f.path+"/Players"] = []string{"player2.sav"}
-	f.fs.files[f.path+"/Players/player2.sav"] = []byte("player data")
-	f.event(t)
-	if len(f.runner.calls) != 3 {
-		t.Fatal("new member missed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newSyncFixture("palworld")
+		f.fs.readErrs = map[string]error{f.member: errors.New("busy")}
+		f.event(t)
+		delete(f.fs.readErrs, f.member)
+		if len(f.runner.calls) != 0 {
+			t.Fatal("incomplete archive reached guest")
+		}
+		checkArchive := func(index int, want ...string) {
+			t.Helper()
+			if got := len(f.runner.calls); got != index+1 {
+				t.Fatalf("parser calls = %d, want %d", got, index+1)
+			}
+			names, contents := readTarEntries(t, f.runner.calls[index].SaveBytes)
+			if !slices.Equal(names, want) {
+				t.Fatalf("guest received %v, want %v", names, want)
+			}
+			for _, name := range want {
+				if contents[name] != string(f.fs.files[filepath.Join(f.path, name)]) {
+					t.Fatalf("incorrect contents for %s", name)
+				}
+			}
+			f.persist(t, index, true)
+		}
+		f.tick(t, time.Second)
+		checkArchive(0, "Level.sav", "LevelMeta.sav", "Players/player1.sav")
+		f.fs.dirs[filepath.Join(f.path, "Players")] = nil
+		f.event(t)
+		checkArchive(1, "Level.sav", "LevelMeta.sav")
+		f.fs.dirs[filepath.Join(f.path, "Players")] = []string{"player2.sav"}
+		f.fs.files[filepath.Join(f.path, "Players", "player2.sav")] = []byte("second player")
+		f.event(t)
+		checkArchive(2, "Level.sav", "LevelMeta.sav", "Players/player2.sav")
+		f.checkSettled(t, "A")
+	})
 }
 
 func TestFileRemoveDuringParse(t *testing.T) {
@@ -505,10 +581,22 @@ func TestFileRemoveDuringParse(t *testing.T) {
 		defer close(done)
 		f.d.handleFileEvent(t.Context(), FileEvent{Path: f.path, Op: FileModify})
 	}()
-	<-runner.started
-	f.d.handleFileEvent(t.Context(), FileEvent{Path: f.path, Op: FileRemove})
-	close(runner.release)
-	<-done
+	func() {
+		defer close(runner.release)
+		select {
+		case <-runner.started:
+			f.d.handleFileEvent(t.Context(), FileEvent{Path: f.path, Op: FileRemove})
+		case <-done:
+			t.Fatal("modify returned without parsing")
+		case <-time.After(3 * time.Second):
+			t.Fatal("parse did not start")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("parse did not finish")
+	}
 	if len(f.d.pending) != 0 || len(f.d.lastKnownSaveNames) != 0 || countEventType(f.ws, "pushSave") != 0 {
 		t.Fatal("removed path resurrected")
 	}
@@ -550,7 +638,7 @@ func measureQuietLibrary(t *testing.T, fsys FS, files *fakeFS, markChanged func(
 	ws := newFakeWSClient()
 	d := New(d2rConfig(), fsys, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
 	d.hasAnnounced = true
-	d.watchedDirs[dir] = "d2r"
+	d.watchedDirs[dir] = map[string]bool{"d2r": true}
 	// Simulate a slow library without adding wall-clock sleeps to the suite.
 	now := time.Unix(1700000000, 0)
 	d.now = func() time.Time { now = now.Add(time.Second); return now }
@@ -626,7 +714,7 @@ func TestUnwatchMissingDirectoryCancelsRetries(t *testing.T) {
 	f := newSyncFixture("palworld")
 	f.event(t)
 	delete(f.fs.dirs, f.path)
-	f.d.unwatchGame(t.Context(), f.d.cfg.Games[f.game].SavePath)
+	f.d.unwatchGame(t.Context(), f.game)
 	ackPush(t, f.d, f.ws, 0)
 	if len(f.d.watchedDirs) != 0 || len(f.d.pending) != 0 || len(f.d.lastPushedSectionHashes) != 0 {
 		t.Fatal("vanished glob match retained delivery state")
@@ -670,14 +758,12 @@ func TestLegacyPushWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.d.handleCommand(t.Context(), reply)
-	if len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.path] == nil {
-		t.Fatal("legacy response did not settle")
+	if len(f.d.pending) != 1 || f.d.lastPushedSectionHashes[f.key()] != nil {
+		t.Fatal("legacy response confirmed storage")
 	}
 }
 
-// These are transport boundaries. Only the Worker decides the outcome.
-// Check that neither the gzip frame nor the protobuf conversion drops data
-// and that the client honors the exact outcome returned for each attempt.
+// Enforce receiver limits locally without truncating a valid snapshot.
 func TestPushBoundaryPayloads(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -688,42 +774,43 @@ func TestPushBoundaryPayloads(t *testing.T) {
 		{"extra section", 257, 0, pb.PushSaveError_PUSH_SAVE_ERROR_TOO_MANY_SECTIONS},
 		{"bytes", 1, 1 << 20, pb.PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED},
 		{"extra byte", 1, 1<<20 + 1, pb.PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE},
+		{"split Unicode", 2, 1 << 20, pb.PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED},
+		{"split Unicode extra byte", 2, 1<<20 + 1, pb.PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSyncFixture("d2r")
 			sections := map[string]Section{}
-			for i := range tc.count {
-				data := "{}"
-				if tc.size > 0 {
-					data = `{"v":"` + strings.Repeat("a", tc.size-len(`{"v":""}`)) + `"}`
+			if tc.count == 2 {
+				sections = splitUnicodeSections(tc.size)
+			} else {
+				for i := range tc.count {
+					data := "{}"
+					if tc.size > 0 {
+						data = `{"v":"` + strings.Repeat("a", tc.size-len(`{"v":""}`)) + `"}`
+					}
+					sections[fmt.Sprintf("section-%03d", i)] = Section{Data: jsontext.Value(data)}
 				}
-				sections[fmt.Sprintf("section-%03d", i)] = Section{Data: jsontext.Value(data)}
 			}
 			f.runner.results[f.game].Sections = sections
 			f.event(t)
-			push := f.push(t, 0)
-			if len(push.Sections) != tc.count || len(push.AllSectionNames) != tc.count {
-				t.Fatal("sections dropped")
+			if tc.outcome != pb.PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED {
+				if countEventType(f.ws, "pushSave") != 0 || f.d.Status().Delivery.Failed != 1 ||
+					f.d.lastPushedSectionHashes[f.key()] != nil {
+					t.Fatal("oversize snapshot must fail before writing")
+				}
+				return
 			}
-			if tc.size > 0 {
+			push := f.push(t, 0)
+			checkSnapshotSections(t, push, sections)
+			if tc.size > 0 && tc.count == 1 {
 				payload, err := push.Sections[0].Data.MarshalJSON()
 				if err != nil || len(payload) != tc.size {
 					t.Fatalf("payload bytes %d, want %d, err %v", len(payload), tc.size, err)
 				}
 			}
-			if tc.outcome == pb.PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED {
-				ackPush(t, f.d, f.ws, 0)
-				if len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.path] == nil {
-					t.Fatal("ACK missing")
-				}
-				return
-			}
-			f.d.handlePushSaveResult(
-				t.Context(),
-				&pb.PushSaveResult{GameId: f.game, PushId: push.PushId, Error: tc.outcome},
-			)
-			if f.d.lastPushedSectionHashes[f.path] != nil || !f.d.pending[f.path].rejected {
-				t.Fatal("rejection not parked")
+			f.d.handleCommand(t.Context(), ackBytes(t, push))
+			if len(f.d.pending) != 0 || f.d.lastPushedSectionHashes[f.key()] == nil {
+				t.Fatal("ACK missing")
 			}
 		})
 	}
@@ -733,14 +820,14 @@ func TestArchiveFailureDoesNotSeedDedup(t *testing.T) {
 	f := newSyncFixture("palworld")
 	// Synthetic path that cannot be encoded in a tar header.
 	const invalid = "invalid\x00.sav"
-	f.fs.files[f.path+"/"+invalid] = []byte("data")
+	f.fs.files[filepath.Join(f.path, invalid)] = []byte("data")
 	for range 2 {
-		f.d.dispatchDirectoryUnit(t.Context(), f.game, f.path, []string{invalid}, true)
+		f.d.dispatchDirectoryUnit(t.Context(), fileJob{game: f.game, path: f.path, quiet: true}, []string{invalid})
 		if len(f.d.lastPushedSectionHashes) != 0 || len(f.runner.calls) != 0 {
 			t.Fatal("failed archive reached parser or cache")
 		}
 	}
-	if f.d.pending[f.path].scan.parseRetries != 2 {
+	if f.d.pending[f.key()].scan.parseRetries != 2 {
 		t.Fatal("second archive attempt suppressed")
 	}
 	f.tick(t, time.Minute)
@@ -758,8 +845,8 @@ func TestLostDeletionOnlyDeltaReplaysSurvivingSections(t *testing.T) {
 		f.event(t)
 		// Drop this entire write. The store still contains the inventory.
 		delta := f.push(t, 1)
-		if len(delta.Sections) != 0 || !slices.Equal(delta.AllSectionNames, []string{"overview"}) {
-			t.Fatalf("expected membership-only deletion: %v", delta)
+		if len(delta.Sections) != 1 || !slices.Equal(delta.AllSectionNames, []string{"overview"}) {
+			t.Fatalf("expected complete deletion snapshot: %v", delta)
 		}
 		f.d.announceOnline(t.Context())
 		replay := f.persist(t, 2, true)
@@ -823,5 +910,34 @@ func TestSnapshotTimeSurvivesBusyFile(t *testing.T) {
 		if !proto.Equal(replay.ParsedAt, first.ParsedAt) || replay.GetPushId() == first.GetPushId() {
 			t.Fatal("busy file made old bytes appear new")
 		}
+	})
+}
+
+func TestSnapshotTimeAfterRejectedReplay(t *testing.T) {
+	bothUnits(t, func(t *testing.T, f *syncFixture) {
+		t.Helper()
+		f.event(t)
+		first := f.push(t, 0)
+		f.now = f.now.Add(-time.Hour)
+		f.d.announceOnline(t.Context())
+		replay := f.push(t, 1)
+		if !proto.Equal(replay.ParsedAt, first.ParsedAt) || replay.GetPushId() == first.GetPushId() {
+			t.Fatal("reconnect must replay the uncertain revision with a new attempt ID")
+		}
+		f.d.handlePushSaveResult(t.Context(), &pb.PushSaveResult{
+			GameId: f.game, PushId: replay.PushId, Error: pb.PushSaveError_PUSH_SAVE_ERROR_RETRYABLE,
+		})
+		// Backoff follows the local clock even when the revision is in the future.
+		f.tick(t, time.Second)
+		retry := f.push(t, 2)
+		if !proto.Equal(retry.ParsedAt, first.ParsedAt) || replay.GetPushId() == retry.GetPushId() {
+			t.Fatal("rejection must preserve the uncertain revision across clock rollback")
+		}
+		ackPush(t, f.d, f.ws, 1)
+		if f.d.attempts[retry.GetPushId()] == nil {
+			t.Fatal("retired receipt settled the new attempt")
+		}
+		f.persist(t, 2, true)
+		f.checkSettled(t, "A")
 	})
 }

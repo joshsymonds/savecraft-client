@@ -7,6 +7,7 @@ package power
 
 import (
 	"context"
+	"log/slog"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -24,14 +25,17 @@ const (
 )
 
 var (
-	user32             = windows.NewLazySystemDLL("user32.dll")
-	procRegisterClassW = user32.NewProc("RegisterClassExW")
-	procCreateWindowEx = user32.NewProc("CreateWindowExW")
-	procDestroyWindow  = user32.NewProc("DestroyWindow")
-	procGetMessage     = user32.NewProc("GetMessageW")
-	procDefWindowProc  = user32.NewProc("DefWindowProcW")
-	procPostMessage    = user32.NewProc("PostMessageW")
-	procPostQuitMsg    = user32.NewProc("PostQuitMessage")
+	user32               = windows.NewLazySystemDLL("user32.dll")
+	procRegisterClassW   = user32.NewProc("RegisterClassExW")
+	procCreateWindowEx   = user32.NewProc("CreateWindowExW")
+	procDestroyWindow    = user32.NewProc("DestroyWindow")
+	procGetMessage       = user32.NewProc("GetMessageW")
+	procDispatchMessage  = user32.NewProc("DispatchMessageW")
+	procDefWindowProc    = user32.NewProc("DefWindowProcW")
+	procPostMessage      = user32.NewProc("PostMessageW")
+	procPostQuitMsg      = user32.NewProc("PostQuitMessage")
+	procRegisterResume   = user32.NewProc("RegisterSuspendResumeNotification")
+	procUnregisterResume = user32.NewProc("UnregisterSuspendResumeNotification")
 )
 
 // hwndMessage is the HWND_MESSAGE constant for message-only windows.
@@ -66,8 +70,8 @@ type msg struct {
 // via closures, so we use a synchronized map to route events to the
 // correct channel.
 var (
-	windowChMu sync.RWMutex                    //nolint:gochecknoglobals // required by wndProc callback
-	windowChs  = map[uintptr]chan<- struct{}{} //nolint:gochecknoglobals // required by wndProc callback
+	windowChMu sync.RWMutex                  //nolint:gochecknoglobals // required by wndProc callback
+	windowChs  = map[uintptr]chan struct{}{} //nolint:gochecknoglobals // required by wndProc callback
 )
 
 // Monitor starts listening for Windows power events in a background goroutine.
@@ -89,6 +93,19 @@ func Monitor(ctx context.Context) (<-chan struct{}, func()) {
 
 		hwnd := createMessageWindow()
 		if hwnd == 0 {
+			slog.Warn("Could not create the Windows resume monitor")
+			ready <- 0
+			close(done)
+			return
+		}
+
+		// Message-only windows do not receive broadcasts. Subscribe this
+		// particular window to suspend/resume events before declaring it ready.
+		const deviceNotifyWindowHandle = 0
+		notification, _, err := procRegisterResume.Call(hwnd, deviceNotifyWindowHandle)
+		if notification == 0 {
+			slog.Warn("Could not subscribe to Windows resume events", "error", err)
+			procDestroyWindow.Call(hwnd) //nolint:errcheck // best effort
 			ready <- 0
 			close(done)
 			return
@@ -115,6 +132,7 @@ func Monitor(ctx context.Context) (<-chan struct{}, func()) {
 
 		messagePump()
 
+		procUnregisterResume.Call(notification) //nolint:errcheck // window is destroyed next
 		windowChMu.Lock()
 		delete(windowChs, hwnd)
 		windowChMu.Unlock()
@@ -174,6 +192,7 @@ func wndProc(hwnd uintptr, umsg uint32, wparam, lparam uintptr) uintptr {
 			default:
 			}
 		}
+		return 1
 	case umsg == wmClose:
 		// WM_CLOSE is delivered on the pump thread via PostMessageW.
 		// Call PostQuitMessage here so it targets the correct thread's
@@ -198,5 +217,7 @@ func messagePump() {
 		if int32(ret) <= 0 {
 			return
 		}
+		// Posted resume and close messages must reach wndProc on this thread.
+		procDispatchMessage.Call(uintptr(unsafe.Pointer(&m))) //nolint:errcheck // LRESULT is unused
 	}
 }

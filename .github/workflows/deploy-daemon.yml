@@ -11,6 +11,7 @@ on:
       - 'plugins/rimworld/Justfile'
       - 'plugins/rimworld/SavecraftRimWorld/Proto/Protocol.cs'
       - 'install/windows/**'
+      - 'Justfile'
       - 'buf.gen.yaml'
       - 'buf.yaml'
       - 'devenv.nix'
@@ -27,6 +28,7 @@ on:
       - 'plugins/rimworld/Justfile'
       - 'plugins/rimworld/SavecraftRimWorld/Proto/Protocol.cs'
       - 'install/windows/**'
+      - 'Justfile'
       - 'buf.gen.yaml'
       - 'buf.yaml'
       - 'devenv.nix'
@@ -207,8 +209,16 @@ jobs:
           path: |
             dist/${{ needs.environment.outputs.app_name }}-daemon-*
 
+  windows-tests:
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test-windows.yml
+    with:
+      release-gate: true
+
   build-windows:
-    name: Build (Windows + MSI)
+    name: Build signed Windows setup
     needs: [environment]
     runs-on: windows-latest
     environment: signing
@@ -221,22 +231,19 @@ jobs:
 
       - uses: ./.github/actions/setup-just-windows
 
-      - name: Build daemon (Windows)
+      - name: Install WiX v5
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Build versioned Windows binaries
         env:
+          MSI_VERSION: ${{ needs.environment.outputs.msi_version }}
           VERSION: ${{ needs.environment.outputs.version }}
           SERVER_URL: ${{ needs.environment.outputs.server_url }}
           INSTALL_URL: ${{ needs.environment.outputs.install_url }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
           STATUS_PORT: ${{ needs.environment.outputs.status_port }}
           FRONTEND_URL: ${{ needs.environment.outputs.frontend_url }}
-        run: just build-daemon windows amd64 "$env:VERSION" "$env:SERVER_URL" "$env:INSTALL_URL" "$env:APP_NAME" "$env:STATUS_PORT" "$env:FRONTEND_URL"
-
-      - name: Build tray (Windows)
-        env:
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-          STATUS_PORT: ${{ needs.environment.outputs.status_port }}
-          FRONTEND_URL: ${{ needs.environment.outputs.frontend_url }}
-        run: just build-tray windows amd64 "$env:APP_NAME" "$env:STATUS_PORT" "$env:FRONTEND_URL"
+        run: just build-windows "$env:VERSION" "$env:MSI_VERSION" "$env:SERVER_URL" "$env:INSTALL_URL" "$env:APP_NAME" "$env:STATUS_PORT" "$env:FRONTEND_URL"
 
       # Authenticode sign the .exe files before packaging into MSI
       - name: Azure login (OIDC)
@@ -260,27 +267,19 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      - name: Install WiX v5
-        run: dotnet tool install --global wix --version 5.0.2
-
-      - name: Add WixToolset.Util.wixext
-        run: wix extension add WixToolset.Util.wixext/5.0.2
-
-      - name: Build MSI (with signed binaries)
+      - name: Embed WiX package with signed binaries
         env:
           MSI_VERSION: ${{ needs.environment.outputs.msi_version }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
         run: |
-          wix build `
-            -arch x64 `
-            -d Version="$env:MSI_VERSION" `
-            -d DaemonPath="dist/$env:APP_NAME-daemon-windows-amd64.exe" `
-            -d TrayPath="dist/$env:APP_NAME-tray-windows-amd64.exe" `
-            -o "dist/$env:APP_NAME.msi" `
-            -ext WixToolset.Util.wixext `
-            install/windows/savecraft.wxs
+          just build-msi "$env:MSI_VERSION" "$env:APP_NAME"
+          if ($LASTEXITCODE) { throw "MSI build failed" }
+          just build-setup "$env:APP_NAME"
+          if ($LASTEXITCODE) { throw "Setup build failed" }
+          New-Item -Type Directory dist/setup
+          Move-Item "dist/$env:APP_NAME-setup.exe" dist/setup/
 
-      - name: Sign MSI (Authenticode)
+      - name: Sign Windows setup (Authenticode)
         uses: azure/trusted-signing-action@v0.5.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -288,11 +287,17 @@ jobs:
           endpoint: https://eus.codesigning.azure.net/
           trusted-signing-account-name: ${{ secrets.SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.CERT_PROFILE }}
-          files-folder: ${{ github.workspace }}/dist
-          files-folder-filter: msi
+          files-folder: ${{ github.workspace }}/dist/setup
+          files-folder-filter: exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+
+      - name: Verify signed setup
+        run: |
+          $file = Get-Item dist/setup/*-setup.exe
+          if ((Get-AuthenticodeSignature $file).Status -ne 'Valid') { throw "Setup signing failed" }
+          Move-Item $file dist/
 
       - name: Ed25519 sign binaries
         env:
@@ -318,11 +323,16 @@ jobs:
           path: |
             dist/${{ needs.environment.outputs.app_name }}-daemon-windows-*
             dist/${{ needs.environment.outputs.app_name }}-tray-windows-*
-            dist/${{ needs.environment.outputs.app_name }}.msi
+            dist/${{ needs.environment.outputs.app_name }}-setup.exe
 
   upload-r2:
+    # Different tags build concurrently. Serialize the read and promotion
+    # per bucket, then compare versions since jobs can finish out of order.
+    concurrency:
+      group: daemon-publication-${{ needs.environment.outputs.r2_bucket }}
+      cancel-in-progress: false
     name: Upload to R2
-    needs: [environment, build, build-windows, test]
+    needs: [environment, build, build-windows, test, windows-tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -342,7 +352,7 @@ jobs:
           APP_NAME: ${{ needs.environment.outputs.app_name }}
         run: |
           cd dist
-          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}.msi" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
+          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}-setup.exe" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
 
       - uses: actions/setup-go@v5
         with:
@@ -388,6 +398,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INSTALL_URL: ${{ needs.environment.outputs.install_url }}
           R2_BUCKET: ${{ needs.environment.outputs.r2_bucket }}
           VERSION: ${{ needs.environment.outputs.version }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
@@ -402,20 +413,56 @@ jobs:
             echo "ERROR: failed to upload $key after 3 attempts"
             return 1
           }
+          setup="${APP_NAME}-setup.exe"
+          digest=$(awk -v file="$setup" '$2 == file {print $1}' dist/checksums-sha256.txt)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "$digest  dist/$setup" | sha256sum --check
+
+          # Only a missing pointer means first publication. Fail closed on
+          # transport errors, corrupt metadata and conflicting rebuilds.
+          valid_version() {
+            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+\.[0-9a-f]+)?$ ]]
+          }
+          valid_version "$VERSION"
+          status=$(curl -sS --max-time 30 --retry 3 -o previous.json -w '%{http_code}' \
+            "$INSTALL_URL/daemon/setup.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+          current=true
+          case "$status" in
+            200)
+              previous=$(jq -er '.version' previous.json)
+              valid_version "$previous"
+              if [[ "$VERSION" == "$previous" ]]; then
+                jq -e --arg hash "$digest" '.sha256 == $hash' previous.json
+              elif [[ $(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1) != "$VERSION" ]]; then
+                echo "Keeping newer release $previous current"
+                current=false
+              fi
+              ;;
+            404) ;;
+            *) echo "::error::Cannot read current setup metadata (HTTP $status)"; exit 1 ;;
+          esac
+
           pids=()
           for f in dist/"${APP_NAME}"-daemon-* dist/"${APP_NAME}"-tray-*; do
             [ -f "$f" ] || continue
             filename=$(basename "$f")
             r2put "${R2_BUCKET}/daemon/v${VERSION}/${filename}" "$f" &
             pids+=($!)
+            if [[ "$current" != true ]]; then continue; fi
             r2put "${R2_BUCKET}/daemon/${filename}" "$f" &
             pids+=($!)
           done
-          # MSI: versioned + unversioned
-          r2put "${R2_BUCKET}/daemon/v${VERSION}/${APP_NAME}.msi" "dist/${APP_NAME}.msi" &
-          pids+=($!)
-          r2put "${R2_BUCKET}/daemon/${APP_NAME}.msi" "dist/${APP_NAME}.msi" &
-          pids+=($!)
+          r2put "${R2_BUCKET}/daemon/v${VERSION}/$setup" "dist/$setup"
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          if [[ "$current" != true ]]; then exit 0; fi
+
+          # Commit the versioned target before updating the compatibility
+          # copy used by pre-cutover Workers. A retry can repair that copy.
+          jq -n --arg version "$VERSION" --arg sha256 "$digest" \
+            '{version: $version, sha256: $sha256}' > setup.json
+          r2put "${R2_BUCKET}/daemon/setup.json" setup.json
+          r2put "${R2_BUCKET}/daemon/$setup" "dist/$setup"
+          pids=()
           # Manifest + detached signature over its literal bytes
           r2put "${R2_BUCKET}/daemon/manifest.json" "dist/daemon-manifest.json" &
           pids+=($!)
@@ -426,7 +473,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [environment, build, build-windows, test]
+    needs: [environment, build, build-windows, test, windows-tests]
     if: needs.environment.outputs.is_production == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -449,7 +496,7 @@ jobs:
           APP_NAME: ${{ needs.environment.outputs.app_name }}
         run: |
           cd dist
-          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}.msi" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
+          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}-setup.exe" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
 
       - name: Find previous daemon tag
         id: prev
@@ -474,7 +521,7 @@ jobs:
             "${notes_args[@]}" \
             dist/"${APP_NAME}"-daemon-* \
             dist/"${APP_NAME}"-tray-* \
-            dist/"${APP_NAME}".msi \
+            dist/"${APP_NAME}"-setup.exe \
             dist/checksums-sha256.txt
 
       - name: Announce player-facing changes

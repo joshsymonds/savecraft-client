@@ -16,7 +16,7 @@ The daemon:
 3. Connects to `/ws/daemon` with the source token. The server pushes link state (`SourceLinked` or `RefreshLinkCodeResult`) after `SourceOnline`, so the daemon never polls for link status.
 4. If the link code nears expiry, the daemon sends a `RefreshLinkCode` proto message to get a fresh code.
 
-On subsequent boots, the daemon reads the persisted token and skips registration. It connects to `/ws/daemon` with the source token for all subsequent communication.
+On subsequent boots, the daemon reads the persisted token and skips registration. It restores cached game enrollment only for the same source UUID. A legacy cache without an owner requires a fresh server configuration. It connects to `/ws/daemon` with the source token for all subsequent communication.
 
 ## Filesystem Watching
 
@@ -26,17 +26,17 @@ The daemon uses fsnotify to watch save file directories.
 
 1. fsnotify fires a write/rename/create event for a watched file extension.
 2. Start a 500ms debounce timer. Reset on subsequent events within the window.
-3. When timer expires, SHA-256 the file.
-4. If hash matches last successfully parsed hash, skip (no change).
-5. If hash differs, read file bytes and feed to WASM plugin.
-6. If plugin returns success (exit 0), send `PushSave` proto message over WebSocket. Store hash as last-known-good.
-7. If plugin returns error (exit 1), log the error and wait for next event. The game probably hasn't finished writing yet.
+3. When the timer expires, queue the path for each game whose filters match it. Each game keeps its own confirmed input, remembered save name and retry state for that path.
+4. The daemon compares input content and parser generation with the current confirmed snapshot. Linux can skip reads when device, inode, size, high-resolution change time and modification time are stable across the original read and still match. Directory membership must match too. On uncertain metadata, read and hash the bytes.
+5. A complete parse produces a logical save keyed by source session, canonical game and save name. The newest modification time wins among competing slots, with path order breaking ties. A directory uses the newest matching member. Linking or unlinking clears the session cache. Plugin and configuration changes invalidate affected work.
+6. The daemon keeps one validated protobuf conversion in memory for reuse when the section names and digests match. Each edited input sends all sections, even if its parsed output is identical, because another device may have changed the stored save. The maximum is 256 sections and 1 MiB combined UTF-8 serialized section data. A valid empty object of sections can clear the final section. Missing sections, invalid data and incomplete directory reads cannot.
+7. `ParseCompleted` means parsing succeeded. The daemon updates confirmed state only on a successful storage receipt with the outstanding `push_id`, canonical game, nonempty UUID and matching millisecond timestamp in the current connection. A newer observation retires the previous attempt.
 
-This handles:
-- **Temp-file-rename pattern** (most games): rename event → debounce → hash → parse. Clean.
-- **In-place write pattern** (some games): multiple write events → debounce waits for writes to stop → parse.
-- **Partial write corruption:** parser errors → daemon retries on next event.
-- **Steam Cloud sync overwrites:** treated the same as any save change. No special handling needed.
+## Recovery and mixed versions
+
+Queued saves, active reads, parses and writes awaiting a receipt appear as pending. A failed write or missing receipt leaves work outstanding. After a 30-second receipt timeout, the daemon retries with exponential backoff. After five retries, the tray shows a failure. A rescan or reconnect starts another retry window for transient failures. A permanent rejection stays parked for that input. The daemon parks a removed save until a server configuration makes it eligible again. A retry of the same uncertain input keeps its original snapshot time and uses a new attempt ID. A real edit advances the snapshot time. The daemon rereads the latest eligible save on retry or restart. It never spools raw save bytes.
+
+Upgrade the receiver first. Older senders can omit `section_names_complete` and an empty list then preserves stored sections. The new sender sets it even when the list is empty. A receiver that omits `push_id` cannot confirm an upload. On rollback, the tray exposes unresolved work until a compatible receiver returns and the daemon reconciles. See `proto/savecraft/v1/testdata/delivery.json` for hex-encoded uncompressed `Message` frames. The correlated success echoes the clear request's ID and timestamp.
 
 ## Save Directory Discovery
 
@@ -78,7 +78,7 @@ filenames; the affected game is not configured, scanned, or watched).
 
 ## WebSocket Client (Go)
 
-Uses `nhooyr.io/websocket` for context-aware WebSocket with clean shutdown. All messages are binary protobuf (`websocket.MessageBinary`). The daemon constructs typed `proto.Message` structs and calls `proto.Marshal` to send; incoming commands are decoded with `proto.Unmarshal` and dispatched via a type switch on the `Message.Payload` oneof. Both save data (`PushSave`) and status events flow over this single connection.
+Uses `github.com/coder/websocket` for context-aware WebSocket with clean shutdown. All messages are binary protobuf (`websocket.MessageBinary`). The daemon constructs typed `proto.Message` structs and calls `proto.Marshal` to send; incoming commands are decoded with `proto.Unmarshal` and dispatched via a type switch on the `Message.Payload` oneof. Both save data (`PushSave`) and status events flow over this single connection.
 
 **Connection lifecycle:**
 1. On startup, connect to `wss://api.savecraft.gg/ws/daemon` (or `wss://staging-api.savecraft.gg/ws/daemon` for staging) with bearer token in header. The WebSocket connection is authenticated via source token and routed to a per-source SourceHub DO (keyed by source UUID). The SourceHub forwards events to the user's UserHub DO for UI broadcast.
@@ -88,30 +88,38 @@ Uses `nhooyr.io/websocket` for context-aware WebSocket with clean shutdown. All 
 5. On disconnect, reconnect with exponential backoff: 1s → 2s → 4s → 8s → ... → 60s cap.
 6. On graceful shutdown (SIGTERM), send `SourceOffline` message, close connection.
 
-**Graceful degradation:** If the WebSocket is down, the daemon continues operating locally — watching files, parsing saves. Save pushes and status events are dropped during disconnection. On reconnect, the daemon sends `SourceOnline` and rescans to push any saves that changed while offline.
+The daemon keeps watching during an outage. Disconnected writes return an error. Reconnection sends `SourceOnline` and rescans for unconfirmed or edited saves. Each outgoing binary message is an independent gzip stream.
 
 ## Local API (`internal/localapi`)
 
 The daemon exposes a localhost HTTP API on port 9182 for tray-to-daemon IPC. The server starts early in the boot sequence so endpoints are available before registration completes.
 
 **Endpoints:**
-- `GET /boot` — Returns daemon lifecycle state (starting, registering, registered, running, error)
+- `GET /boot` — Returns daemon lifecycle state with `deliveryStatus`, `pendingVersion` and sanitized `updateFailure` for the tray. A failed tray check can be retried through Restart even without a pending version.
 - `GET /link` — Returns the 6-digit link code and URL during first-boot registration (503 before registration, 404 after linking)
 - `GET /logs` — Returns the last 1000 log entries from the in-memory ring buffer
-- `GET /status` — Returns daemon runtime status (connected games, sync activity). Added after subsystem initialization.
+- `GET /status` — Returns uptime, version, connection and watch state, and pending, retrying and failed upload counts. Games are numbered within the current configuration. Source IDs, game IDs, paths and extensions are omitted from the data. Added after subsystem initialization.
 - `POST /shutdown` — Triggers graceful daemon shutdown
 - `POST /restart` — Triggers service restart via `svcmgr.Control`
 
-**Ring buffer:** A `slog.Handler` wrapper (`RingBuffer`) that captures log records into a fixed-size circular buffer while forwarding to the underlying handler. Thread-safe. Entries are returned as structured JSON with timestamp, level, message, and attributes.
+The daemon rebuilds each event from known messages and safe fields before writing to the ring buffer or stderr. Warnings and errors include recovery advice. Unknown messages become generic events. The preview applies the same rules to responses from older daemons.
+
+### Getting help
+
+On Windows choose **Preview Diagnostics** in the tray. The preview lists tray events separately from daemon events, each with its own build version. If the daemon is unreachable, you can still review tray failures. Review the sanitized text, then choose **Copy to clipboard** or **Cancel**. Closing the window leaves your clipboard unchanged. On Linux run `~/.local/bin/savecraft-daemon diagnostics` in a terminal to preview locally. Use the installed binary name for other builds.
+
+Share just the relevant lines after reading them. Include the version, component, failure category and what you tried. Timestamps are in UTC. If the daemon cannot start, report the failed step and version. Keep journal output, raw API responses, installer transcripts, env files, pairing links and codes private. Older logs may still contain personal information.
 
 ## Service Manager (`internal/svcmgr`)
+
+On Windows x64 run the latest signed `savecraft-setup.exe` under the original Windows login. It handles new installations and upgrades. Use `/quiet` or `/qn` for silent setup. If setup is interrupted, run the same installer again.
 
 Cross-platform service management replacing `kardianos/service`. The daemon binary handles its own service lifecycle via `savecraftd install`, `savecraftd start`, `savecraftd stop`, and `savecraftd uninstall` subcommands.
 
 **Platform backends:**
 - **Linux:** systemd user units (`~/.config/systemd/user/`) with security hardening (ProtectSystem, ProtectHome, ReadWritePaths, NoNewPrivileges, RestrictAddressFamilies)
 - **macOS:** launchd user agents (`~/Library/LaunchAgents/`) with KeepAlive and RunAtLoad
-- **Windows:** Registry `HKCU\Run` key for auto-start. Stop uses `taskkill`. Restart is not supported (user must stop/start manually).
+- **Windows:** Registry `HKCU\Run` key for auto-start. The `stop` command requests shutdown through the local API. Use `start` to run the daemon again.
 
 The `Program` type wraps a `RunFunc` with context cancellation, WaitGroup-based goroutine tracking, and signal handling. `svcmgr.Run()` starts the program, waits for SIGINT/SIGTERM, stops gracefully, and returns any error from the run function.
 
@@ -121,12 +129,12 @@ A separate binary that displays daemon status in the system tray. Communicates w
 
 **Features:**
 - Polls `GET /boot` every 3 seconds to display daemon state
-- Copy Logs: fetches `GET /logs` and copies formatted entries to clipboard
+- Preview Diagnostics shows a local snapshot from `GET /logs` and copies only on confirmation
 - Restart Daemon: sends `POST /restart` to trigger service restart
 - Open Dashboard: opens the Savecraft web frontend in the default browser
 - Quit: exits the tray app (does not stop the daemon)
 
 **Platform notes:**
-- Linux: uses pure Go dbus backend (no CGO). Clipboard uses `wl-copy` on Wayland, `xclip` on X11.
+- Linux: uses pure Go dbus backend (no CGO). Preview uses Zenity on non-Windows desktops. Clipboard uses `wl-copy` on Wayland, `xclip` on X11.
 - macOS: requires CGO for Cocoa integration.
 - Windows: uses WinAPI. `-H=windowsgui` linker flag suppresses console window.

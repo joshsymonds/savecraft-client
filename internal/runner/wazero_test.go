@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,16 +9,34 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 )
 
+// A package test run uses the same target and sources for each fixture.
+// Keep the shared bytes immutable, including in tampering tests.
+var fixtureBuilds sync.Map //nolint:gochecknoglobals // Share one immutable WASM build per fixture across top-level tests.
+
 func buildPlugin(t *testing.T, pluginDir string) []byte {
 	t.Helper()
+	value, _ := fixtureBuilds.LoadOrStore(pluginDir, sync.OnceValues(func() ([]byte, error) {
+		return compileFixture(pluginDir, t.TempDir())
+	}))
+	build, ok := value.(func() ([]byte, error))
+	if !ok {
+		t.Fatalf("unexpected fixture build type %T for %s", value, pluginDir)
+	}
+	data, err := build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Clone(data)
+}
 
-	tmpDir := t.TempDir()
+func compileFixture(pluginDir, tmpDir string) ([]byte, error) {
 	wasmPath := filepath.Join(tmpDir, "plugin.wasm")
 
 	cmd := exec.Command("go", "build", "-o", wasmPath, ".")
@@ -26,14 +45,10 @@ func buildPlugin(t *testing.T, pluginDir string) []byte {
 
 	output, buildErr := cmd.CombinedOutput()
 	if buildErr != nil {
-		t.Fatalf("build plugin in %s: %v\n%s", pluginDir, buildErr, output)
+		return nil, fmt.Errorf("build plugin in %s: %w\n%s", pluginDir, buildErr, output)
 	}
 
-	wasm, readErr := os.ReadFile(wasmPath)
-	if readErr != nil {
-		t.Fatalf("read compiled wasm: %v", readErr)
-	}
-	return wasm
+	return os.ReadFile(wasmPath)
 }
 
 func pluginPath(name string) string {
@@ -281,6 +296,30 @@ func TestParsePluginOutput_SkipsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestParsePluginOutput_AmbiguousOutcome(t *testing.T) {
+	const result = `{"type":"result","identity":{"gameId":"g","saveName":"S"},"sections":{}}`
+	const malformed = `{"type":"result","identity":{"gameId":"g","saveName":"S"},"sections":[]}`
+	const failure = `{"type":"error","errorType":"parse_error","message":"failed"}`
+
+	for _, tc := range []struct{ name, first, last string }{
+		{"malformed result", result, malformed},
+		{"truncated error", result, `{"type":"error","message":`},
+		{"duplicate success", result, result},
+		{"late status", result, `{"type":"status","message":"working"}`},
+		{"error after success", result, failure},
+		{"success after error", failure, result},
+		{"success after malformed result", malformed, result},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.NewReader(tc.first + "\n" + tc.last)
+			state, err := (&WazeroRunner{}).parsePluginOutput(input, nil)
+			if err == nil || state != nil {
+				t.Fatalf("want nil state and error, got state=%+v err=%v", state, err)
+			}
+		})
+	}
+}
+
 func TestParsePluginOutput_DisplayName(t *testing.T) {
 	runner := &WazeroRunner{}
 
@@ -325,7 +364,8 @@ func TestParsePluginOutput_ResultSizeLimit(t *testing.T) {
 				if err == nil {
 					t.Fatal("expected size error")
 				}
-				if !strings.Contains(err.Error(), fmt.Sprintf("%d byte limit", maxResultSize)) {
+				if !errors.Is(err, daemon.ErrPluginResultTooLarge) ||
+					!strings.Contains(err.Error(), fmt.Sprintf("%d byte limit", maxResultSize)) {
 					t.Errorf("error = %q, want byte limit", err)
 				}
 				if strings.Contains(err.Error(), "token too long") {

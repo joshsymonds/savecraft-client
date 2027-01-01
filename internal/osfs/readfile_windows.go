@@ -3,9 +3,13 @@
 package osfs
 
 import (
+	"context"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -62,6 +66,7 @@ type requestOplockOutputBuffer struct {
 // rename-replace succeeds.
 type sharedReader struct {
 	handle windows.Handle
+	offset int64
 	// Oplock plumbing. The kernel writes into oplockOut and oplockOv when
 	// the oplock breaks, so both must stay alive until the handle closes.
 	oplockEvent windows.Handle
@@ -73,7 +78,7 @@ type sharedReader struct {
 func openShared(path string) (*sharedReader, error) {
 	pathp, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, &operationError{"open member", &os.PathError{Op: "open", Path: path, Err: err}}
 	}
 	h, err := windows.CreateFile(
 		pathp,
@@ -85,7 +90,7 @@ func openShared(path string) (*sharedReader, error) {
 		0,
 	)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, &operationError{"open member", &os.PathError{Op: "open", Path: path, Err: err}}
 	}
 	r := &sharedReader{handle: h}
 	r.requestOplock()
@@ -132,47 +137,43 @@ func (r *sharedReader) requestOplock() {
 	r.oplockOv = ov
 }
 
-// ReadAll reads the whole file via explicit overlapped reads (the handle
-// is FILE_FLAG_OVERLAPPED, so plain synchronous ReadFile calls are not an
-// option).
-func (r *sharedReader) ReadAll(path string) ([]byte, error) {
-	var size int64
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(r.handle, &info); err == nil {
-		size = int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
+// Read uses explicit offsets because the shared oplock handle is overlapped.
+func (r *sharedReader) Read(dst []byte) (int, error) {
+	return readChunk(context.Background(), r, dst)
+}
+
+func readChunk(ctx context.Context, r *sharedReader, dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
 	}
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
-		return nil, &os.PathError{Op: "read", Path: path, Err: err}
+		return 0, err
 	}
 	defer windows.CloseHandle(event)
-
-	buf := make([]byte, 0, size+1)
-	chunk := make([]byte, 1<<20)
-	var offset int64
-	for {
-		ov := windows.Overlapped{
-			Offset:     uint32(offset & 0xFFFFFFFF),
-			OffsetHigh: uint32(offset >> 32),
-			HEvent:     event,
-		}
-		var done uint32
-		err := windows.ReadFile(r.handle, chunk, &done, &ov)
-		if err == windows.ERROR_IO_PENDING {
-			err = windows.GetOverlappedResult(r.handle, &ov, &done, true)
-		}
-		if err != nil {
-			if err == windows.ERROR_HANDLE_EOF {
-				return buf, nil
-			}
-			return nil, &os.PathError{Op: "read", Path: path, Err: err}
-		}
-		buf = append(buf, chunk[:done]...)
-		offset += int64(done)
-		if done == 0 {
-			return buf, nil
+	ov := windows.Overlapped{Offset: uint32(r.offset & 0xffffffff), OffsetHigh: uint32(r.offset >> 32), HEvent: event}
+	var done uint32
+	err = windows.ReadFile(r.handle, dst[:min(len(dst), 1<<20)], &done, &ov)
+	if err == windows.ERROR_IO_PENDING {
+		// Cancel only this transfer, never the RH oplock. Drain completion
+		// before releasing the buffer, OVERLAPPED or either handle.
+		canceled := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = windows.CancelIoEx(r.handle, &ov)
+			close(canceled)
+		})
+		err = windows.GetOverlappedResult(r.handle, &ov, &done, true)
+		if !stop() {
+			<-canceled
+			err = ctx.Err()
 		}
 	}
+	runtime.KeepAlive(dst)
+	if err == windows.ERROR_HANDLE_EOF || (done == 0 && err == nil) {
+		return 0, io.EOF
+	}
+	r.offset += int64(done)
+	return int(done), err
 }
 
 // Close releases the handle (which also acknowledges any in-progress
@@ -201,5 +202,50 @@ func ReadFileShared(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Close()
-	return r.ReadAll(path)
+	var info windows.ByHandleFileInformation
+	var size int64
+	if windows.GetFileInformationByHandle(r.handle, &info) == nil {
+		size = int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
+	}
+	data := make([]byte, 0, size+1)
+	for {
+		if len(data) == cap(data) {
+			data = append(data, 0)
+			data = data[:len(data)-1]
+		}
+		n, readErr := r.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if readErr == io.EOF {
+			return data, nil
+		}
+		if readErr != nil {
+			return nil, &operationError{"read save", &os.PathError{Op: "read", Path: path, Err: readErr}}
+		}
+	}
+}
+
+func openedPath(r *sharedReader) (string, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(r.handle, &info); err != nil {
+		return "", err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		return "", fs.ErrPermission
+	}
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(r.handle, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if n >= uint32(len(buf)) {
+			buf = make([]uint16, n+1)
+			continue
+		}
+		name := windows.UTF16ToString(buf[:n])
+		if strings.HasPrefix(name, `\\?\UNC\`) {
+			return `\\` + name[8:], nil
+		}
+		return strings.TrimPrefix(name, `\\?\`), nil
+	}
 }

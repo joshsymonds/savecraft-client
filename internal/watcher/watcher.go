@@ -1,8 +1,8 @@
-// Package watcher wraps fsnotify with debounce and SHA-256 hash deduplication.
+// Package watcher wraps fsnotify with path-only debounced notifications.
 package watcher
 
 import (
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +14,9 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
-	"github.com/joshsymonds/savecraft-client/internal/osfs"
 )
+
+const maxPendingPaths = 256
 
 const defaultDebounce = 500 * time.Millisecond
 
@@ -27,8 +28,8 @@ func WithDebounceDuration(d time.Duration) Option {
 	return func(w *FSWatcher) { w.debounce = d }
 }
 
-// FSWatcher watches directories for file changes, debouncing rapid events
-// and deduplicating based on file content hash.
+// FSWatcher watches directories for file changes, coalescing by path.
+// Payloads are opened only in the daemon after admission.
 type FSWatcher struct {
 	inner    *fsnotify.Watcher
 	events   chan daemon.FileEvent
@@ -42,10 +43,17 @@ type FSWatcher struct {
 	// cannot do reliably.
 	addWatch func(dir string) error
 
-	mu      sync.Mutex
-	hashes  map[string][sha256.Size]byte // path → last emitted content hash
-	timers  map[string]*time.Timer       // path → active debounce timer
-	pending map[string]daemon.FileOp     // path → first op in debounce window
+	mu     sync.Mutex
+	owners map[string]owners
+	// Per-root owners currently debouncing and awaiting consumption.
+	// True means at least one member changed. False requests a quiet
+	// check after losing a subtree that may have been empty.
+	changes, ready map[string]map[string]bool
+	subtrees       map[string]func(string) bool
+	errors         chan error
+	registration   sync.Mutex
+	timers         map[string]*time.Timer   // path → active debounce timer
+	pending        map[string]daemon.FileOp // path → first op in debounce window
 
 	// dirUnits maps a directory-unit root to every directory registered
 	// with fsnotify beneath it (including the root itself), populated by
@@ -64,7 +72,7 @@ type FSWatcher struct {
 	dirUnitRootOf map[string]string
 
 	// dirUnitTimers holds the pending per-root quiescence timer for a
-	// directory unit. Layered over the per-file debounce above, it
+	// directory unit. It
 	// coalesces however many member files changed within the window into
 	// one FileEvent for the root, emitted once no further member change
 	// arrives within the window.
@@ -95,7 +103,11 @@ func New(opts ...Option) (*FSWatcher, error) {
 		inner:              inner,
 		events:             make(chan daemon.FileEvent, 100),
 		debounce:           defaultDebounce,
-		hashes:             make(map[string][sha256.Size]byte),
+		owners:             make(map[string]owners),
+		changes:            make(map[string]map[string]bool),
+		ready:              make(map[string]map[string]bool),
+		subtrees:           make(map[string]func(string) bool),
+		errors:             make(chan error, 1),
 		timers:             make(map[string]*time.Timer),
 		pending:            make(map[string]daemon.FileOp),
 		dirUnits:           make(map[string][]string),
@@ -118,42 +130,40 @@ func New(opts ...Option) (*FSWatcher, error) {
 
 // Add registers a directory for watching.
 func (w *FSWatcher) Add(path string) error {
-	if err := w.inner.Add(path); err != nil {
-		return fmt.Errorf("watch %s: %w", path, err)
+	w.registration.Lock()
+	defer w.registration.Unlock()
+	if err := w.addWatch(path); err != nil {
+		return &watchError{err}
 	}
+	w.mu.Lock()
+	// Record the native watch for rollback without installing an owner filter.
+	if _, ok := w.owners[path]; !ok {
+		w.owners[path] = nil
+	}
+	w.mu.Unlock()
 	return nil
 }
 
 // AddDirectoryUnit recursively watches root and every non-excluded
 // subdirectory beneath it (excludeDirs matched case-insensitively by name).
 // Unlike Add, a change to any member file beneath root does not produce a
-// per-file event: it is coalesced by an additional per-directory quiescence
-// window — the same debounce duration as the per-file debounce it layers
-// over — into a single FileEvent addressed to root, emitted once no further
+// per-file event. A per-directory debounce coalesces member notifications
+// into a single FileEvent addressed to root, emitted once no further
 // member change arrives within the window. Plain file-unit watching via Add
 // is unaffected.
 func (w *FSWatcher) AddDirectoryUnit(root string, excludeDirs []string) error {
-	dirs, err := collectDirectoryUnitDirs(root, excludeDirs)
+	w.registration.Lock()
+	defer w.registration.Unlock()
+	w.mu.Lock()
+	include := w.subtrees[root]
+	w.mu.Unlock()
+	dirs, err := collectDirectoryUnitDirs(root, excludeDirs, include)
 	if err != nil {
-		return fmt.Errorf("walk directory unit %s: %w", root, err)
+		return err
 	}
 
-	added := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		if addErr := w.addWatch(dir); addErr != nil {
-			// Unwind: the directories added before this one are already
-			// registered with fsnotify but would otherwise appear in no
-			// bookkeeping map (dirUnits/dirUnitRootOf are only populated
-			// below, on full success), leaving them watched forever with no
-			// way to Remove them.
-			for _, prior := range added {
-				if removeErr := w.inner.Remove(prior); removeErr != nil {
-					continue // best-effort unwind of an already-failing call; nothing actionable
-				}
-			}
-			return fmt.Errorf("watch %s: %w", dir, addErr)
-		}
-		added = append(added, dir)
+	if addErr := w.addDirectories(dirs); addErr != nil {
+		return addErr
 	}
 
 	w.mu.Lock()
@@ -191,7 +201,7 @@ func (w *FSWatcher) releaseDroppedDirUnitDirs(root string, dirs []string) {
 		// but a later legitimate re-add under the same path must not be
 		// silently treated as "already watched" either way.
 		delete(w.dirUnitRootOf, dir)
-		if newSet[dir] {
+		if _, shared := w.owners[dir]; shared || newSet[dir] {
 			continue
 		}
 		if removeErr := w.inner.Remove(dir); removeErr != nil {
@@ -202,20 +212,24 @@ func (w *FSWatcher) releaseDroppedDirUnitDirs(root string, dirs []string) {
 
 // collectDirectoryUnitDirs walks root and returns it plus every
 // non-excluded subdirectory beneath it.
-func collectDirectoryUnitDirs(root string, excludeDirs []string) ([]string, error) {
+func collectDirectoryUnitDirs(root string, excludeDirs []string, include func(string) bool) ([]string, error) {
 	var dirs []string
 	var walk func(path string) error
 	walk = func(path string) error {
 		dirs = append(dirs, path)
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return fmt.Errorf("read dir %s: %w", path, err)
+			return &watchError{err}
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() || isDirUnitExcluded(entry.Name(), excludeDirs) {
 				continue
 			}
-			if walkErr := walk(filepath.Join(path, entry.Name())); walkErr != nil {
+			child := filepath.Join(path, entry.Name())
+			if include != nil && !include(child) {
+				continue
+			}
+			if walkErr := walk(child); walkErr != nil {
 				return walkErr
 			}
 		}
@@ -238,24 +252,28 @@ func isDirUnitExcluded(name string, excludeDirs []string) bool {
 	return false
 }
 
-// Remove stops watching a directory and clears associated state (hashes,
-// timers). For a path registered via AddDirectoryUnit, every recursively
-// added subdirectory is unwatched too.
+// Remove clears a root's state and releases native watches that are no
+// longer needed by another root.
 func (w *FSWatcher) Remove(path string) error {
+	w.registration.Lock()
+	defer w.registration.Unlock()
 	w.mu.Lock()
+	delete(w.owners, path)
+	delete(w.subtrees, path)
 	dirs, isDirUnit := w.dirUnits[path]
-	w.mu.Unlock()
 	if isDirUnit {
-		return w.removeDirectoryUnit(path, dirs)
+		w.cancelDirectoryLocked(path)
+		delete(w.dirUnits, path)
+		delete(w.dirUnitExcludes, path)
+		// A nested plain owner keeps its native watch and file timers.
+		dirs = slices.DeleteFunc(dirs, func(dir string) bool {
+			delete(w.dirUnitRootOf, dir)
+			_, shared := w.owners[dir]
+			return shared
+		})
+	} else if _, member := w.dirUnitRootOf[path]; !member {
+		dirs = []string{path}
 	}
-
-	if err := w.inner.Remove(path); err != nil {
-		return fmt.Errorf("unwatch %s: %w", path, err)
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	for filePath, timer := range w.timers {
 		if filepath.Dir(filePath) == path || filePath == path {
 			timer.Stop()
@@ -263,65 +281,25 @@ func (w *FSWatcher) Remove(path string) error {
 			delete(w.pending, filePath)
 		}
 	}
-	for filePath := range w.hashes {
-		if filepath.Dir(filePath) == path || filePath == path {
-			delete(w.hashes, filePath)
-		}
-	}
+	w.mu.Unlock()
 
-	return nil
-}
-
-// removeDirectoryUnit unwatches every subdirectory previously registered by
-// AddDirectoryUnit for root and clears its per-directory quiescence timer
-// and the per-file dedup state of every member beneath it.
-func (w *FSWatcher) removeDirectoryUnit(root string, dirs []string) error {
 	var firstErr error
 	for _, dir := range dirs {
 		if err := w.inner.Remove(dir); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("unwatch %s: %w", dir, err)
+			firstErr = &watchError{err}
 		}
 	}
+	return firstErr
+}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	delete(w.dirUnits, root)
-	delete(w.dirUnitExcludes, root)
-	for _, dir := range dirs {
-		delete(w.dirUnitRootOf, dir)
-	}
-	if t, ok := w.dirUnitTimers[root]; ok {
+func (w *FSWatcher) cancelDirectoryLocked(root string) {
+	if t := w.dirUnitTimers[root]; t != nil {
 		t.Stop()
 		delete(w.dirUnitTimers, root)
 	}
 	delete(w.dirUnitGenerations, root)
-	for filePath, timer := range w.timers {
-		if pathUnderAnyDir(filePath, dirs) {
-			timer.Stop()
-			delete(w.timers, filePath)
-			delete(w.pending, filePath)
-		}
-	}
-	for filePath := range w.hashes {
-		if pathUnderAnyDir(filePath, dirs) {
-			delete(w.hashes, filePath)
-		}
-	}
-
-	if firstErr != nil {
-		return firstErr
-	}
-	return nil
-}
-
-func pathUnderAnyDir(filePath string, dirs []string) bool {
-	for _, dir := range dirs {
-		if filepath.Dir(filePath) == dir || filePath == dir {
-			return true
-		}
-	}
-	return false
+	delete(w.changes, root)
+	delete(w.ready, root)
 }
 
 // Events returns the channel of debounced, deduplicated file events.
@@ -359,10 +337,11 @@ func (w *FSWatcher) loop() {
 				return
 			}
 			w.handleFSEvent(ev)
-		case _, ok := <-w.inner.Errors:
+		case err, ok := <-w.inner.Errors:
 			if !ok {
 				return
 			}
+			w.report(err)
 		}
 	}
 }
@@ -388,29 +367,62 @@ func (w *FSWatcher) handleFSEvent(ev fsnotify.Event) {
 	w.scheduleFileDebounce(ev.Name, op)
 }
 
-// scheduleFileDebounce (re)starts the per-file debounce timer for path, the
-// same coalescing a real fsnotify Create/Write event drives in handleFSEvent.
-// Also used to replay a file discovered already present under a
-// dynamically-created directory-unit subdirectory (see
-// handleDirUnitSubdirCreate) as if its own Create event had just fired: if a
-// genuine fsnotify event for the same path arrives shortly after — the watch
-// attached just in time after all — it resets this same timer instead of
-// scheduling a second, independent one.
+// Errors is a level-triggered request to reconcile every enrolled game.
+// One pending signal covers any number of dropped events.
+func (w *FSWatcher) Errors() <-chan error { return w.errors }
+func (w *FSWatcher) report(err error) {
+	select {
+	case w.errors <- &watchError{err}:
+	default:
+	}
+}
+
+func (w *FSWatcher) emit(ev daemon.FileEvent) bool {
+	select {
+	case <-w.done:
+		return false
+	default:
+	}
+	select {
+	case w.events <- ev:
+		return true
+	default:
+		w.report(fsnotify.ErrEventOverflow)
+		return false
+	}
+}
+
 func (w *FSWatcher) scheduleFileDebounce(path string, op daemon.FileOp) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if _, exists := w.pending[path]; !exists {
+	if !w.admitLocked(path, false) {
+		return
+	}
+	if timer := w.timers[path]; timer != nil {
+		if timer.Stop() {
+			timer.Reset(w.debounce)
+			return
+		}
+	} else if len(w.timers)+len(w.dirUnitTimers) >= maxPendingPaths {
+		w.report(fsnotify.ErrEventOverflow)
+		return
+	}
+	if _, ok := w.pending[path]; !ok {
 		w.pending[path] = op
 	}
-
-	if t, ok := w.timers[path]; ok {
-		t.Reset(w.debounce)
-	} else {
-		w.timers[path] = time.AfterFunc(w.debounce, func() {
-			w.fireDebounced(path)
-		})
-	}
+	var timer *time.Timer
+	timer = time.AfterFunc(w.debounce, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.timers[path] != timer {
+			return
+		}
+		pendingOp := w.pending[path]
+		delete(w.pending, path)
+		delete(w.timers, path)
+		w.emit(daemon.FileEvent{Path: path, Op: pendingOp})
+	})
+	w.timers[path] = timer
 }
 
 // handleDirUnitSubdirCreate checks whether a Create event names a new
@@ -431,11 +443,13 @@ func (w *FSWatcher) handleDirUnitSubdirCreate(path string) bool {
 		return false
 	}
 
+	w.registration.Lock()
+	defer w.registration.Unlock()
 	w.mu.Lock()
 	root, isMember := w.dirUnitRootOf[filepath.Dir(path)]
 	if !isMember {
 		w.mu.Unlock()
-		return false
+		return true
 	}
 	// A duplicate Create for a subdirectory already registered under this
 	// unit (e.g. a redundant fsnotify event, or a Create arriving for a
@@ -445,29 +459,23 @@ func (w *FSWatcher) handleDirUnitSubdirCreate(path string) bool {
 		w.mu.Unlock()
 		return true
 	}
+	include := w.subtrees[root]
 	excludeDirs := w.dirUnitExcludes[root]
 	w.mu.Unlock()
 
-	if isDirUnitExcluded(filepath.Base(path), excludeDirs) {
+	if isDirUnitExcluded(filepath.Base(path), excludeDirs) || include != nil && !include(path) {
 		return true
 	}
 
-	dirs, err := collectDirectoryUnitDirs(path, excludeDirs)
+	dirs, err := collectDirectoryUnitDirs(path, excludeDirs, include)
 	if err != nil {
+		w.report(err)
 		return true
 	}
 
-	added := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		if addErr := w.addWatch(dir); addErr != nil {
-			for _, prior := range added {
-				if removeErr := w.inner.Remove(prior); removeErr != nil {
-					continue // best-effort unwind of an already-failing call; nothing actionable
-				}
-			}
-			return true
-		}
-		added = append(added, dir)
+	if err = w.addDirectories(dirs); err != nil {
+		w.report(err)
+		return true
 	}
 
 	w.mu.Lock()
@@ -477,125 +485,69 @@ func (w *FSWatcher) handleDirUnitSubdirCreate(path string) bool {
 	}
 	w.mu.Unlock()
 
-	// A file may have landed inside the new directory before its watch
-	// attached above; fsnotify will never report a Create for it, since the
-	// watch did not exist yet. Route it through the same per-file debounce a
-	// live Create event would use — this also means a genuine fsnotify event
-	// that does still arrive for the same path (the watch attached just in
-	// time after all) resets this same timer rather than scheduling the
-	// root's quiescence a second, independent time.
-	for _, existing := range collectExistingFiles(dirs) {
-		w.scheduleFileDebounce(existing, daemon.FileCreate)
-	}
-
+	w.replayDirUnitFiles(dirs)
 	return true
 }
 
-// collectExistingFiles returns every regular (non-directory) entry directly
-// inside each of dirs, without descending further — dirs already enumerates
-// every directory in the subtree, so iterating their immediate children
-// covers the whole tree.
-func collectExistingFiles(dirs []string) []string {
-	var files []string
+// Replay files that may have arrived before the watches attached. Use the
+// same debounce as live creates so overlapping events reset the same timer.
+func (w *FSWatcher) replayDirUnitFiles(dirs []string) {
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			w.report(err)
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
+			if entry.Type().IsRegular() {
+				w.scheduleFileDebounce(filepath.Join(dir, entry.Name()), daemon.FileCreate)
 			}
-			files = append(files, filepath.Join(dir, entry.Name()))
 		}
 	}
-	return files
 }
 
 func (w *FSWatcher) handleRemove(path string) {
+	w.registration.Lock()
+	defer w.registration.Unlock()
 	w.mu.Lock()
-	if t, ok := w.timers[path]; ok {
+	defer w.mu.Unlock()
+	if t := w.timers[path]; t != nil {
 		t.Stop()
 		delete(w.timers, path)
 		delete(w.pending, path)
 	}
-	delete(w.hashes, path)
 
-	// If path is itself a registered directory-unit subdirectory (not just a
-	// member file inside one — e.g. a dynamically-added Players/ removed
-	// from disk), drop its own bookkeeping too. Without this, a later
-	// recreation of the same path is silently treated as "already watched"
-	// by the dedup check in handleDirUnitSubdirCreate and never re-added.
-	if root, isDirUnitDir := w.dirUnitRootOf[path]; isDirUnitDir {
-		delete(w.dirUnitRootOf, path)
-		if dirs, ok := w.dirUnits[root]; ok {
-			w.dirUnits[root] = slices.DeleteFunc(dirs, func(d string) bool { return d == path })
+	if owner, ok := w.dirUnitRootOf[path]; ok {
+		w.dropSubtreeLocked(owner, path)
+		if owner != path {
+			w.admitLocked(path, true)
+			return
 		}
 	}
-	w.mu.Unlock()
-
-	w.emitChange(path, daemon.FileRemove, nil)
+	if !w.admitLocked(path, false) {
+		return
+	}
+	w.emit(daemon.FileEvent{Path: path, Op: daemon.FileRemove})
 }
 
-func (w *FSWatcher) fireDebounced(path string) {
-	w.mu.Lock()
-	op := w.pending[path]
-	delete(w.timers, path)
-	delete(w.pending, path)
-	_, isDirUnitMember := w.dirUnitRootOf[filepath.Dir(path)]
-	prevHash, seen := w.hashes[path]
-	w.mu.Unlock()
-
-	// A directory-unit member is hashed as part of the daemon's own
-	// aggregate snapshot (dispatchDirectoryUnit), not per-file here: reading
-	// and hashing it in the watcher too is wasted work and, worse, a second
-	// point of contention against a file the game process may still be
-	// writing. Go straight to the root's quiescence scheduling; emitChange
-	// never uses op/data for a directory-unit member anyway.
-	if isDirUnitMember {
-		w.emitChange(path, op, nil)
-		return
-	}
-
-	// osfs.ReadFileShared, not os.ReadFile: this read races the game
-	// process that just wrote the file, and on Windows an os.ReadFile
-	// handle blocks the game's rename-replace of it (no
-	// FILE_SHARE_DELETE), failing the game's own next save.
-	data, err := osfs.ReadFileShared(filepath.Clean(path))
-	if err != nil {
-		return
-	}
-
-	newHash := sha256.Sum256(data)
-	if seen && newHash == prevHash {
-		return
-	}
-
-	w.mu.Lock()
-	w.hashes[path] = newHash
-	w.mu.Unlock()
-
-	w.emitChange(path, op, data)
-}
-
-// emitChange delivers a per-file change for path, unless path is a member of
-// a directory unit — in that case the change is deferred through the
-// directory's per-root quiescence window instead (see AddDirectoryUnit) and
-// no per-file event is ever sent for it.
-func (w *FSWatcher) emitChange(path string, op daemon.FileOp, data []byte) {
-	w.mu.Lock()
-	root, isMember := w.dirUnitRootOf[filepath.Dir(path)]
-	w.mu.Unlock()
-
-	if !isMember {
-		select {
-		case w.events <- daemon.FileEvent{Path: path, Op: op, Data: data}:
-		case <-w.done:
+// A rename drops the watch on path itself, but moving an ancestor
+// leaves the descendant inodes watched. Release them before forgetting
+// their names. On deletion fsnotify may have dropped them already.
+func (w *FSWatcher) dropSubtreeLocked(root, path string) {
+	prefix := path + string(filepath.Separator)
+	w.dirUnits[root] = slices.DeleteFunc(w.dirUnits[root], func(dir string) bool {
+		if dir != path && !strings.HasPrefix(dir, prefix) {
+			return false
 		}
-		return
-	}
-
-	w.scheduleDirectoryUnitEvent(root)
+		delete(w.dirUnitRootOf, dir)
+		if dir != path {
+			err := w.inner.Remove(dir)
+			if err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) && !errors.Is(err, os.ErrNotExist) {
+				w.report(err)
+			}
+		}
+		return true
+	})
 }
 
 // scheduleDirectoryUnitEvent (re)starts the per-root quiescence timer for a
@@ -618,6 +570,14 @@ func (w *FSWatcher) scheduleDirectoryUnitEvent(root string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.scheduleRootLocked(root)
+}
+func (w *FSWatcher) scheduleRootLocked(root string) {
+	if _, ok := w.dirUnitTimers[root]; !ok && len(w.timers)+len(w.dirUnitTimers) >= maxPendingPaths {
+		delete(w.changes, root)
+		w.report(fsnotify.ErrEventOverflow)
+		return
+	}
 	if t, ok := w.dirUnitTimers[root]; ok {
 		if t.Stop() {
 			t.Reset(w.debounce)
@@ -636,15 +596,26 @@ func (w *FSWatcher) scheduleDirectoryUnitEvent(root string) {
 // a later reschedule — see scheduleDirectoryUnitEvent.
 func (w *FSWatcher) fireDirectoryUnitEvent(root string, gen uint64) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.dirUnitGenerations[root] != gen {
-		w.mu.Unlock()
 		return
 	}
 	delete(w.dirUnitTimers, root)
-	w.mu.Unlock()
+	if changes := w.changes[root]; changes != nil {
+		delete(w.changes, root)
+		if len(changes) == 0 {
+			return
+		}
+		if ready := w.ready[root]; ready != nil {
+			for id, edit := range changes {
+				ready[id] = ready[id] || edit
+			}
+			return
+		}
+		w.ready[root] = changes
+	}
 
-	select {
-	case w.events <- daemon.FileEvent{Path: root, Op: daemon.FileModify}:
-	case <-w.done:
+	if !w.emit(daemon.FileEvent{Path: root, Op: daemon.FileModify}) {
+		delete(w.ready, root)
 	}
 }

@@ -20,9 +20,14 @@ else
     [[ -n ${note//[[:space:]]/} ]] || exit 0
 fi
 
-private='https?://|www\.|github[.]|gitlab[.]|[@`<>]|#[0-9]+|[[:alnum:]_.-]+/[[:alpha:]_.-]+|\b[[:xdigit:]]{7,40}\b|\b(commits?|pull requests?|PRs?|refs/tags)\b'
+# A bare word pair can be prose (win/loss). Check for directory names,
+# nested paths and filename punctuation, allowing a sentence-ending period.
+directory='\b(assets|cmd|docs|install|internal|libs|plugins|proto|scripts|src|tests)/'
+path='[[:alnum:]_.-]+/[[:alnum:]_.-]+/|[0-9_.-][[:alnum:]_.-]*/[[:alpha:]_.-]|/[[:alpha:]]+[0-9]|/[[:alpha:]]*([_-]|[.][[:alnum:]_-])'
+private='https?://|www\.|github[.]|gitlab[.]|[@`<>]|#[0-9]+|\b[[:xdigit:]]{7,40}\b|\b(commits?|pull requests?|PRs?|refs/tags)\b'
 shopt -s nocasematch
-if [[ -z ${note//[[:space:]]/} || $note == *$'\n'* || ${#note} -gt 600 || $note =~ $private ]]; then
+if [[ -z ${note//[[:space:]]/} || $note == *$'\n'* || ${#note} -gt 600 ||
+    $note =~ $private || $note =~ $directory || $note =~ $path ]]; then
     echo 'Expected one player-facing line, at most 600 characters, without links, mentions or code references.' >&2
     exit 1
 fi

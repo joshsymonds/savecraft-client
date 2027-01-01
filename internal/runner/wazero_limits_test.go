@@ -127,3 +127,45 @@ func TestWazeroRunner_ContextCancel_AbortsPromptly(t *testing.T) {
 		t.Fatalf("Run took %v after cancel — guest was not unwound", elapsed)
 	}
 }
+
+func TestRejectAmbiguousSnapshot(t *testing.T) {
+	for _, line := range []string{
+		`{"type":"result","sections":{}}`,
+		`{"type":"result","identity":{},"sections":{}}`,
+		`{"type":"result","identity":{"gameId":"g"},"sections":{"a":{"data":[]},"\u0061":{"data":{}}}}`,
+	} {
+		if s, err := (&WazeroRunner{}).parsePluginOutput(strings.NewReader(line), nil); err == nil || s != nil {
+			t.Errorf("accepted partial snapshot %s", line)
+		}
+	}
+}
+
+func TestRejectUnresolvedImportBeforeCommit(t *testing.T) {
+	ctx := t.Context()
+	wr, err := NewWazeroRunner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wr.Close(ctx)
+	// (module (import "x" "y" (func)) (export "_start" (func 0)))
+	wasm := []byte("\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00" +
+		"\x02\x07\x01\x01x\x01y\x00\x00\x07\x0a\x01\x06_start\x00\x00")
+	commit := false
+	err = wr.LoadPluginWithCommit(ctx, "bad", wasm, nil, func() error { commit = true; return nil })
+	if err == nil || !strings.Contains(err.Error(), "instantiate plugin") || commit {
+		t.Fatalf("unresolved import: commit=%v err=%v", commit, err)
+	}
+}
+
+func TestGuestLogDrainsNoise(t *testing.T) {
+	var log guestLog
+	noise := make([]byte, 1<<20)
+	for _, chunk := range [][]byte{noise, []byte("memory allocation"), []byte(" of 999 bytes failed"), noise} {
+		if n, err := log.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("write %d, %v", n, err)
+		}
+	}
+	if !log.oom || len(log.String()) >= len(noise) {
+		t.Fatal("unbounded log or lost allocation marker")
+	}
+}

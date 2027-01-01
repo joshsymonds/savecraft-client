@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -16,69 +16,90 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/joshsymonds/savecraft-client/internal/envfile"
-	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
 	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
-func buildUninstallCommand(cfg svcmgr.Config, appName string) *cobra.Command {
+const osLinux = "linux"
+
+func buildUninstallCommand(cfg svcmgr.Config) *cobra.Command {
+	var noService bool
+	cmd := buildUninstallWithRemover(
+		cfg,
+		func(ctx context.Context, cfg svcmgr.Config, out io.Writer, deregister func(map[string]string)) error {
+			return svcmgr.Uninstall(ctx, cfg, out, deregister, noService)
+		},
+	)
+	if runtime.GOOS == osLinux {
+		cmd.Flags().BoolVar(&noService, "no-service", false,
+			"Confirm a manual installation without a service. Checks for a user unit where systemd is available.")
+	}
+	return cmd
+}
+
+func buildUninstallWithRemover(
+	cfg svcmgr.Config,
+	remove func(context.Context, svcmgr.Config, io.Writer, func(map[string]string)) error,
+) *cobra.Command {
 	return &cobra.Command{
 		Use:   "uninstall",
-		Short: "Completely remove the daemon, its service, and all data",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			paths, err := resolveUninstallPaths(appName)
-			if err != nil {
-				return fmt.Errorf("resolve paths: %w", err)
-			}
-
-			fmt.Println()
-			fmt.Println("  Uninstalling Savecraft Daemon")
-			fmt.Println("  =============================")
-			fmt.Println()
-
-			// Best-effort remote deregistration before local cleanup.
-			deregisterSource(appName)
-
-			if uninstallErr := svcmgr.Uninstall(cfg, paths, os.Stdout); uninstallErr != nil {
-				return fmt.Errorf("uninstall: %w", uninstallErr)
-			}
-
-			fmt.Println()
-			fmt.Println("  Done. All Savecraft files have been removed.")
-			fmt.Println()
-
-			return nil
+		Short: "Remove the daemon service and verified Savecraft files",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+			err := remove(cmd.Context(), cfg, out, func(vars map[string]string) {
+				deregisterSource(cmd.Context(), out, vars)
+			})
+			return uninstallResult(out, err)
 		},
 	}
 }
 
-// deregisterSource reads credentials from the env file and sends a
-// DeregisterSource proto over WebSocket. Failures are logged but never
-// block uninstall.
-func deregisterSource(appName string) {
-	vars, err := envfile.Read(envfile.EnvFilePath(appName))
+func uninstallResult(out io.Writer, err error) error {
+	if errors.Is(err, svcmgr.ErrUnverifiedService) {
+		return &commandError{
+			advice: "Local removal incomplete. Retry under the original login and XDG settings. " +
+				"Check user manager access if systemd is present. Only manual installs support uninstall --no-service.",
+			cause: err,
+		}
+	}
+	if report, ok := errors.AsType[*svcmgr.RemovalReportError](err); ok {
+		return &commandError{advice: report.Error(), cause: err}
+	}
+	if errors.Is(err, svcmgr.ErrMSIUpgradeRequired) {
+		return &commandError{
+			advice: "Automatic removal stopped. This MSI may close unrelated programs. " +
+				"Do not uninstall. Run the latest signed Savecraft installer before retrying removal.",
+			cause: err,
+		}
+	}
+	if errors.Is(err, svcmgr.ErrRemovalPending) {
+		return nil
+	}
 	if err != nil {
+		return &commandError{
+			advice: "Local removal incomplete. Close Savecraft, check file permissions and retry.",
+			cause:  err,
+		}
+	}
+	fmt.Fprintln(out, "Removed verified local files. Custom caches and unrecognized files are preserved.")
+	return nil
+}
+
+func deregisterSource(parent context.Context, out io.Writer, vars map[string]string) {
+	serverURL, token := vars[envServerURL], vars[envAuthToken]
+	if serverURL == "" || token == "" {
+		fmt.Fprintln(out, "Remote deregistration skipped. No saved server and token pair.")
 		return
 	}
-
-	serverURL := vars[envServerURL]
-	authToken := vars[envAuthToken]
-	if serverURL == "" || authToken == "" {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-
-	fmt.Println("  Deregistering from server...")
-	if err := wsDeregister(ctx, serverURL, authToken); err != nil {
-		fmt.Printf("  Warning: could not deregister from server: %v\n", err)
-		fmt.Println("  (The server will clean this up automatically.)")
+	if requireSecureURL(serverURL, os.Getenv("SAVECRAFT_DEV") != "") == nil &&
+		wsDeregister(ctx, serverURL, token) == nil {
+		fmt.Fprintln(out, "Server confirmed source removal.")
 	} else {
-		fmt.Println("  Deregistered successfully.")
+		fmt.Fprintln(out, "Warning: remote removal unconfirmed. Check the source in your account when online.")
 	}
-	fmt.Println()
 }
 
 // wsDeregister connects to /ws/daemon, sends SourceOnline + DeregisterSource,
@@ -127,70 +148,17 @@ func wsDeregister(ctx context.Context, serverURL, authToken string) error {
 		return fmt.Errorf("send deregister: %w", writeErr)
 	}
 
-	// Wait for the server to close the connection (confirms cleanup).
-	_, _, readErr := conn.Read(ctx)
-	if readErr != nil {
-		// Expected: server closes the connection after deregistration.
-		// websocket.CloseError with StatusNormalClosure or StatusGoingAway is success.
+	// SourceOnline can trigger other messages before the removal receipt.
+	for {
+		_, _, readErr := conn.Read(ctx)
+		if readErr == nil {
+			continue
+		}
 		var closeErr websocket.CloseError
-		if errors.As(readErr, &closeErr) {
+		if errors.As(readErr, &closeErr) && closeErr.Code == websocket.StatusNormalClosure &&
+			closeErr.Reason == "source removed" {
 			return nil
 		}
-		// Any other read error also means the connection is closed — acceptable.
-		return nil
-	}
-
-	return nil
-}
-
-func resolveUninstallPaths(appName string) (svcmgr.UninstallPaths, error) {
-	exePath, err := os.Executable()
-	if err != nil {
-		return svcmgr.UninstallPaths{}, fmt.Errorf("get executable path: %w", err)
-	}
-
-	// Plugin cache returns e.g. ~/.local/share/savecraft/plugins — we want the parent.
-	pluginCacheDir := pluginmgr.DefaultCacheDir(appName)
-	dataDir := filepath.Dir(pluginCacheDir)
-
-	paths := svcmgr.UninstallPaths{
-		ConfigDir: envfile.ConfigDir(appName),
-		CacheDir:  cacheDir(appName),
-		DataDir:   dataDir,
-		Binary:    exePath,
-	}
-
-	if runtime.GOOS == "darwin" {
-		home, homeErr := os.UserHomeDir()
-		if homeErr == nil {
-			paths.LogDir = filepath.Join(home, "Library", "Logs", appName)
-		}
-	}
-
-	return paths, nil
-}
-
-// cacheDir returns the XDG cache directory (Linux: ~/.cache/{appName}).
-// This is separate from the plugin data directory.
-func cacheDir(appName string) string {
-	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
-		return filepath.Join(xdg, appName)
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-
-	switch runtime.GOOS {
-	case "darwin":
-		// macOS uses ~/Library/Caches/{AppName} but the daemon doesn't
-		// currently write here — config and plugins are in Application Support.
-		return ""
-	case "windows":
-		// Windows cache is in %LOCALAPPDATA% which is already covered by DataDir.
-		return ""
-	default:
-		return filepath.Join(home, ".cache", appName)
+		return errors.New("server did not confirm source removal")
 	}
 }

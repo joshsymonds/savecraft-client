@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -203,6 +206,9 @@ func TestStartHookDeckIdentity(t *testing.T) {
 		{"same name", both, "Burn", true},
 		{"reversed", reversed, "Burn", true},
 		{"renamed", both + renamed, "Burn Again", true},
+		{"missing summaries", both + fmt.Sprintf(`[UnityCrossThreadLogger]<== StartHook {"Decks":{%s,%s}}`, std, hist), "Burn", true},
+		{"missing standard summary", both + hook(std+","+hist, strings.Replace(histSummary, "Burn", "Burn Again", 1)), "Burn Again", true},
+		{"known precon without summary", hook(std+","+hist, strings.Replace(stdSummary, "Burn", "?=?Loc/Decks/Precon/A", 1)+","+histSummary) + hook(std+","+hist, ""), "Burn", false},
 		{"removed standard", both + hook(hist, histSummary), "Burn", false},
 		{"removed all", both + hook("", ""), "", false},
 		{"partial update", both + `[UnityCrossThreadLogger]<== StartHook {"InventoryInfo":{"Gold":1}}`, "Burn", true},
@@ -245,6 +251,25 @@ func TestStartHookDeckIdentity(t *testing.T) {
 	}
 }
 
+func TestStartHookWithoutInitialSummary(t *testing.T) {
+	const first = `[UnityCrossThreadLogger]<== StartHook {"Decks":{"A":{"MainDeck":[{"cardId":1,"quantity":1}]}}}`
+	const update = `[UnityCrossThreadLogger]<== StartHook {"Decks":{"A":{"MainDeck":[{"cardId":2,"quantity":3}]}}}`
+	for input, want := range map[string]DeckCard{
+		first:                 {ArenaID: 1, Count: 1},
+		first + "\n" + update: {ArenaID: 2, Count: 3},
+	} {
+		sections := buildOutputSections(BuildGameState(DecodeLogString(input)))
+		entry, ok := sections["deck:id:A"].(map[string]any)
+		if !ok {
+			t.Fatal("missing deck:id:A")
+		}
+		deck := entry["data"].(Deck)
+		if deck.Name != "A" || len(deck.Cards) != 1 || deck.Cards[0] != want {
+			t.Errorf("unexpected deck %+v, want ID as name and card %+v", deck, want)
+		}
+	}
+}
+
 func TestDeckWithoutIDUsesLegacyName(t *testing.T) {
 	gs := &GameState{ActiveDecks: &ActiveDecksSection{Decks: []Deck{
 		{Name: "Burn"}, {ID: "A", Name: "Burn"},
@@ -260,16 +285,65 @@ func TestDeckWithoutIDUsesLegacyName(t *testing.T) {
 }
 
 func TestLegacyNameCannotOverwriteDeckID(t *testing.T) {
-	legacy, stable := Deck{Name: "id:A"}, Deck{ID: "A", Name: "Burn"}
+	legacy := Deck{Name: "id:A", Cards: []DeckCard{{ArenaID: 1, Count: 2}}}
+	stable := Deck{ID: "A", Name: "Burn", Cards: []DeckCard{{ArenaID: 2, Count: 4}}}
+	escaped := Deck{Name: "name:id:A"}
+	want := map[string]Deck{"deck:id:A": stable, "deck:name:id:A": legacy, "deck:name:name:id:A": escaped}
+	for _, tc := range []struct {
+		name  string
+		decks []Deck
+		keys  []string
+	}{
+		{"legacy first", []Deck{legacy, stable}, []string{"deck:id:A", "deck:name:id:A"}},
+		{"stable first", []Deck{stable, legacy}, []string{"deck:id:A", "deck:name:id:A"}},
+		{"stable removed", []Deck{legacy}, []string{"deck:name:id:A"}},
+		{"escape prefix", []Deck{legacy, escaped}, []string{"deck:name:id:A", "deck:name:name:id:A"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := &GameState{ActiveDecks: &ActiveDecksSection{Decks: tc.decks}}
+			sections := buildOutputSections(gs)
+			index := sections["player_summary"].(map[string]any)["data"].(map[string]any)["decks"].([]map[string]any)
+			count := buildExtra(gs)["deckCount"]
+			if len(sections) != len(tc.decks)+1 || len(index) != len(tc.decks) || count != len(index) {
+				t.Fatalf("got %d sections, index %v and deckCount %v", len(sections), index, count)
+			}
+			if !slices.Contains(tc.keys, "deck:id:A") && sections["deck:id:A"] != nil {
+				t.Error("historical ID still resolves after deck removal")
+			}
+			for i, key := range tc.keys {
+				if index[i]["section"] != key || index[i]["name"] != want[key].Name || sections[key] == nil {
+					t.Fatalf("missing or incorrect pointer to %s in %v", key, index)
+				}
+				if got := sections[key].(map[string]any)["data"]; !reflect.DeepEqual(got, want[key]) {
+					t.Errorf("%s = %+v, want %+v", key, got, want[key])
+				}
+			}
+		})
+	}
+}
+
+func TestDeckCollisionDoesNotLogIdentifiers(t *testing.T) {
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = stderr
+	defer func() {
+		os.Stderr = original
+		stderr.Close()
+	}()
+
+	legacy, stable := Deck{Name: "id:CANARY"}, Deck{ID: "CANARY", Name: "Burn"}
 	for _, decks := range [][]Deck{{legacy, stable}, {stable, legacy}} {
-		sections := map[string]any{}
-		index := buildDeckSections(&ActiveDecksSection{Decks: decks}, sections)
-		if len(index) != 1 || index[0]["section"] != "deck:id:A" || index[0]["name"] != "Burn" {
-			t.Fatalf("unexpected index %v", index)
-		}
-		if got := sections["deck:id:A"].(map[string]any)["data"].(Deck); got.ID != stable.ID {
-			t.Errorf("stable deck overwritten by %+v", got)
-		}
+		buildDeckSections(&ActiveDecksSection{Decks: decks}, map[string]any{})
+	}
+	output, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(output), "CANARY") {
+		t.Error("deck identifier reached stderr")
 	}
 }
 
@@ -1939,9 +2013,7 @@ func TestBuildOutputSectionsGameWithoutMatch(t *testing.T) {
 }
 
 func TestBuildOutputSectionsSkipsEmptyDeckName(t *testing.T) {
-	// Seen in production (melchior's DraftDodger save 4921d9e0): MTGA can emit
-	// a deck with an empty Name, producing a section literally named "deck:"
-	// and a player_summary entry with section:"deck:". Skip them everywhere.
+	// A filtered deck must leave neither a summary pointer nor an orphan list.
 	gs := &GameState{
 		ActiveDecks: &ActiveDecksSection{
 			Decks: []Deck{
@@ -1954,6 +2026,9 @@ func TestBuildOutputSectionsSkipsEmptyDeckName(t *testing.T) {
 
 	if _, ok := sections["deck:"]; ok {
 		t.Error("did not expect a section literally named 'deck:' (empty deck name)")
+	}
+	if _, ok := sections["deck:id:d-empty"]; ok {
+		t.Error("empty-name deck left an orphan ID section")
 	}
 	if _, ok := sections["deck:id:d-valid"]; !ok {
 		t.Error("expected section 'deck:id:d-valid' to be present")

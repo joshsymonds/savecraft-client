@@ -96,8 +96,10 @@ func TestSupervisorResetsOnSuccess(t *testing.T) {
 	}
 	called = 0
 
-	// Success resets everything.
-	s.onDaemonReachable()
+	// Sustained readiness resets everything.
+	for range 3 {
+		s.onDaemonReachable()
+	}
 
 	if s.consecutiveFailures != 0 {
 		t.Fatalf("expected 0 failures after reset, got %d", s.consecutiveFailures)
@@ -230,7 +232,9 @@ func TestSupervisorToastResetsAfterSuccess(t *testing.T) {
 	}
 
 	// Daemon comes back.
-	s.onDaemonReachable()
+	for range 3 {
+		s.onDaemonReachable()
+	}
 
 	// Three more failures → second toast.
 	for range 3 {
@@ -272,5 +276,102 @@ func TestSupervisorUnresponsiveDaemonThenExit(t *testing.T) {
 	s.onDaemonUnreachable()
 	if !s.restarting() {
 		t.Fatal("did not restart after daemon exit")
+	}
+}
+
+func TestSupervisorStopsCrashLoopUntilReady(t *testing.T) {
+	for _, spawn := range []error{nil, errDaemonRunning, fmt.Errorf("missing")} {
+		calls, warnings := 0, 0
+		s := newSupervisor(func() error { calls++; return spawn })
+		now := time.Unix(100, 0)
+		s.now = func() time.Time { return now }
+		s.toastFunc = func(_, _, _ string) { warnings++ }
+		for range 30 {
+			s.onDaemonUnreachable()
+			now = now.Add(time.Minute)
+		}
+		if calls != 6 || warnings != 1 || s.restarting() {
+			t.Errorf("spawn=%v calls=%d warnings=%d restarting=%v", spawn, calls, warnings, s.restarting())
+		}
+		for range 3 {
+			s.onDaemonReachable()
+		}
+		s.onDaemonUnreachable()
+		if calls != 7 {
+			t.Errorf("did not recover after readiness: %d calls", calls)
+		}
+	}
+}
+
+func TestFinalSpawnGetsAReadinessProbe(t *testing.T) {
+	now := time.Unix(1, 0)
+	s := newSupervisor(func() error { return nil })
+	s.now = func() time.Time { return now }
+	s.toastFunc = func(_, _, _ string) { t.Fatal("premature failure before final readiness check") }
+	for range supervisorLimit {
+		s.onDaemonUnreachable()
+		now = now.Add(time.Minute)
+	}
+	if !s.restarting() {
+		t.Fatal("final spawn should still be starting")
+	}
+	s.onDaemonReachable()
+}
+
+func TestSupervisorFlappingReadiness(t *testing.T) {
+	for _, recovery := range []string{"stable", "manual"} {
+		t.Run(recovery, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			var launched time.Time
+			calls, warnings := 0, 0
+			s := newSupervisor(func() error {
+				launched = now
+				calls++
+				return nil
+			})
+			s.now = func() time.Time { return now }
+			s.toastFunc = func(_, _, _ string) { warnings++ }
+
+			// Each daemon answers at age three seconds and exits at four.
+			for range 60 {
+				if now.Sub(launched) == 3*time.Second {
+					backoff := s.currentBackoff
+					s.onDaemonReachable()
+					if s.currentBackoff != backoff {
+						t.Fatal("one ready sample cleared backoff")
+					}
+					if s.restarting() || s.exhausted() {
+						t.Fatal("ready daemon reported as starting or unavailable")
+					}
+				} else {
+					s.onDaemonUnreachable()
+				}
+				now = now.Add(3 * time.Second)
+			}
+			if calls != 6 || warnings != 1 || !s.exhausted() {
+				t.Fatalf("calls=%d warnings=%d exhausted=%v", calls, warnings, s.exhausted())
+			}
+
+			for range 2 {
+				s.onDaemonReachable()
+				now = now.Add(3 * time.Second)
+			}
+			s.onDaemonUnreachable()
+			if calls != 6 || warnings != 1 || !s.exhausted() {
+				t.Fatal("brief recovery restored retries or repeated the warning")
+			}
+			if recovery == "manual" {
+				s.reset()
+			} else {
+				for range 3 {
+					now = now.Add(3 * time.Second)
+					s.onDaemonReachable()
+				}
+			}
+			s.onDaemonUnreachable()
+			if calls != 7 || !s.restarting() || s.toasted {
+				t.Fatal("recovery did not restore a fresh retry budget")
+			}
+		})
 	}
 }

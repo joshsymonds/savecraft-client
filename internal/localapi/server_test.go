@@ -60,8 +60,8 @@ func TestHandleBoot_Error(t *testing.T) {
 	if resp.State != StateError {
 		t.Errorf("state = %q, want %q", resp.State, StateError)
 	}
-	if resp.Error != "connection refused" {
-		t.Errorf("error = %q, want %q", resp.Error, "connection refused")
+	if resp.Error != "daemon startup failed" {
+		t.Errorf("error = %q, want %q", resp.Error, "daemon startup failed")
 	}
 }
 
@@ -86,7 +86,7 @@ func TestHandleLink_BeforeRegistration(t *testing.T) {
 
 func TestHandleLink_AfterRegistration(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
-	srv.SetRegistered("482913", "https://savecraft.gg/link/482913", "2026-03-03T12:20:00Z")
+	srv.SetRegistered("482913", "https://savecraft.gg/link/482913", "2099-03-03T12:20:00Z")
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/link", nil))
@@ -105,14 +105,14 @@ func TestHandleLink_AfterRegistration(t *testing.T) {
 	if resp.LinkURL != "https://savecraft.gg/link/482913" {
 		t.Errorf("linkUrl = %q, want %q", resp.LinkURL, "https://savecraft.gg/link/482913")
 	}
-	if resp.ExpiresAt != "2026-03-03T12:20:00Z" {
-		t.Errorf("expiresAt = %q, want %q", resp.ExpiresAt, "2026-03-03T12:20:00Z")
+	if resp.ExpiresAt != "2099-03-03T12:20:00Z" {
+		t.Errorf("expiresAt = %q, want %q", resp.ExpiresAt, "2099-03-03T12:20:00Z")
 	}
 }
 
 func TestHandleLink_AlreadyRegistered(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
-	srv.SetState(StateRunning)
+	srv.SetLinked()
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/link", nil))
@@ -164,8 +164,8 @@ func TestHandleLogs_ReturnsEntries(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
 	srv.SetRingBuffer(rb)
 
-	logger.Info("hello")
-	logger.Warn("world")
+	logger.Info("daemon starting")
+	logger.Warn("daemon shutting down")
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/logs", nil))
@@ -181,11 +181,11 @@ func TestHandleLogs_ReturnsEntries(t *testing.T) {
 	if len(resp.Entries) != 2 {
 		t.Fatalf("entries = %d, want 2", len(resp.Entries))
 	}
-	if resp.Entries[0].Message != "hello" {
-		t.Errorf("entries[0].msg = %q, want %q", resp.Entries[0].Message, "hello")
+	if resp.Entries[0].Message != "daemon starting" {
+		t.Errorf("entries[0].msg = %q, want %q", resp.Entries[0].Message, "daemon starting")
 	}
-	if resp.Entries[1].Message != "world" {
-		t.Errorf("entries[1].msg = %q, want %q", resp.Entries[1].Message, "world")
+	if resp.Entries[1].Message != "daemon shutting down" {
+		t.Errorf("entries[1].msg = %q, want %q", resp.Entries[1].Message, "daemon shutting down")
 	}
 }
 
@@ -374,11 +374,13 @@ func TestHandleLink_WrongMethod(t *testing.T) {
 func TestHandleRepair_CallsCallback(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
 	srv.SetRepairFunc(func(_ context.Context) (string, string, string, error) {
-		return "123456", "https://savecraft.gg/link/123456", "2026-03-03T12:20:00Z", nil
+		return "123456", "https://savecraft.gg/link/123456", "2099-03-03T12:20:00Z", nil
 	})
 
 	rec := httptest.NewRecorder()
-	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repair", nil))
+	req := httptest.NewRequest(http.MethodPost, "/repair", nil)
+	req.Header.Set("X-Savecraft-Action", "change-account")
+	srv.mux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -394,8 +396,8 @@ func TestHandleRepair_CallsCallback(t *testing.T) {
 	if resp.LinkURL != "https://savecraft.gg/link/123456" {
 		t.Errorf("linkUrl = %q, want https://savecraft.gg/link/123456", resp.LinkURL)
 	}
-	if resp.ExpiresAt != "2026-03-03T12:20:00Z" {
-		t.Errorf("expiresAt = %q, want 2026-03-03T12:20:00Z", resp.ExpiresAt)
+	if resp.ExpiresAt != "2099-03-03T12:20:00Z" {
+		t.Errorf("expiresAt = %q, want 2099-03-03T12:20:00Z", resp.ExpiresAt)
 	}
 }
 
@@ -406,7 +408,9 @@ func TestHandleRepair_Error(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repair", nil))
+	req := httptest.NewRequest(http.MethodPost, "/repair", nil)
+	req.Header.Set("X-Savecraft-Action", "change-account")
+	srv.mux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rec.Code)
@@ -416,8 +420,8 @@ func TestHandleRepair_Error(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if resp.Error != "unlink failed" {
-		t.Errorf("error = %q, want %q", resp.Error, "unlink failed")
+	if resp.Error != "repair failed" {
+		t.Errorf("error = %q, want %q", resp.Error, "repair failed")
 	}
 }
 
@@ -425,7 +429,9 @@ func TestHandleRepair_NoCallback(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
 
 	rec := httptest.NewRecorder()
-	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repair", nil))
+	req := httptest.NewRequest(http.MethodPost, "/repair", nil)
+	req.Header.Set("X-Savecraft-Action", "change-account")
+	srv.mux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
@@ -540,7 +546,7 @@ func TestHandleUpdatePlugins_WrongMethod(t *testing.T) {
 func TestHandleBoot_PendingVersion(t *testing.T) {
 	srv := NewServer("localhost:0", nil)
 	srv.SetState(StateRunning)
-	srv.SetPendingVersionFunc(func() string { return "1.2.3" })
+	srv.SetUpdateStatusFunc(func() (string, string) { return "1.2.3", "" })
 
 	rec := httptest.NewRecorder()
 	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boot", nil))
@@ -597,4 +603,81 @@ func TestServer_ConcurrentStateAccess(t *testing.T) {
 	}
 
 	<-done
+}
+
+func TestPendingAndExpiredAreNotLinked(t *testing.T) {
+	srv := NewServer("localhost:0", nil)
+	srv.SetState(StateRunning)
+	check := func() {
+		rec := httptest.NewRecorder()
+		srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/link", nil))
+		if rec.Code != 503 {
+			t.Errorf("expected pending 503, got %d", rec.Code)
+		}
+	}
+	check()
+	srv.SetRegistered("old", "https://example.invalid/old", time.Now().Add(-time.Hour).Format(time.RFC3339))
+	check()
+}
+
+func TestConfirmationRetiresCodeAndPreventsAutomaticRepair(t *testing.T) {
+	srv := NewServer("localhost:0", nil)
+	srv.SetState(StateRunning)
+	ts := httptest.NewServer(srv.mux)
+	defer ts.Close()
+	c := NewClient(ts.URL)
+	check := func(state State, linked bool, status int) {
+		t.Helper()
+		boot, err := c.Boot(t.Context())
+		if err != nil || boot.State != state || boot.Linked != linked {
+			t.Fatalf("boot: %+v %v", boot, err)
+		}
+		resp, code, err := c.Link(t.Context())
+		if err != nil || code != status {
+			t.Fatalf("link: %d %v", code, err)
+		}
+		if status != 200 && (resp.LinkCode != "" || resp.LinkURL != "" || resp.ExpiresAt != "") {
+			t.Error("stale link data")
+		}
+	}
+	check(StateRunning, false, 503)
+	expiry := time.Now().Add(time.Hour).Format(time.RFC3339)
+	srv.SetRegistered("123456", "https://example.invalid/123456", expiry)
+	check(StateRegistered, false, 200)
+	srv.SetLinked()
+	srv.SetLinked()
+	check(StateRunning, true, 404)
+	srv.SetRepairFunc(func(context.Context) (string, string, string, error) {
+		srv.SetRegistered("654321", "https://example.invalid/654321", expiry)
+		return "654321", "https://example.invalid/654321", expiry, nil
+	})
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/repair", nil))
+	if rec.Code != 400 {
+		t.Error("bare repair request accepted")
+	}
+	check(StateRunning, true, 404)
+	resp, err := c.Repair(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.LinkCode != "654321" || resp.LinkURL != "https://example.invalid/654321" || resp.ExpiresAt != expiry {
+		t.Fatalf("unexpected repair response: %+v", resp)
+	}
+	check(StateRegistered, false, 200)
+}
+
+func TestBootReportsDeliveryWithoutChangingLifecycle(t *testing.T) {
+	srv := NewServer("localhost:0", nil)
+	srv.SetState(StateRunning)
+	srv.SetDeliveryStatusFunc(func() string { return "Retrying uploads" })
+	rec := httptest.NewRecorder()
+	srv.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boot", nil))
+	var resp BootResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.State != StateRunning || resp.DeliveryStatus != "Retrying uploads" || resp.Error != "" {
+		t.Fatalf("boot %+v", resp)
+	}
 }

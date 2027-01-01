@@ -2,7 +2,6 @@
 package daemon
 
 import (
-	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -29,8 +28,10 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
 	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
 	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
+	"github.com/joshsymonds/savecraft-client/internal/wsconn"
 )
 
 const pluginUpdateInterval = 24 * time.Hour
@@ -41,6 +42,9 @@ const heartbeatInterval = 30 * time.Second
 // parse yields an empty saveName ("identity unknown") and no prior name has
 // been seen for the file path.
 const unknownSaveName = "Unknown Player"
+
+// ErrPluginResultTooLarge identifies the runner line limit, separate from section data limits.
+var ErrPluginResultTooLarge = errors.New("plugin result exceeds 2097152 byte limit (2 MiB)")
 
 const pluginDownloadFailedMessage = "plugin download failed"
 
@@ -102,8 +106,8 @@ func (e *PluginError) Error() string { return e.Message }
 // --- Events and results ---
 
 // FileEvent represents a filesystem change notification.
-// Data optionally carries the file contents already read by the watcher
-// (for SHA-256 dedup). When non-nil the daemon skips a second ReadFile call.
+// Native watcher events carry only a path and operation. Data supports
+// callers already holding a payload and is never placed in the work queue.
 type FileEvent struct {
 	Path string
 	Op   FileOp
@@ -124,6 +128,7 @@ const (
 
 // Config holds all daemon configuration.
 type Config struct {
+	ConfigDir      string `json:"-"`
 	ServerURL      string
 	AuthToken      string `json:"-"`
 	SourceID       string
@@ -174,7 +179,7 @@ type Runner interface {
 type WSClient interface {
 	Start(ctx context.Context)
 	Send(msg []byte) error
-	Messages() <-chan []byte
+	Messages() <-chan wsconn.Frame
 	Connected() <-chan struct{}
 	ForceReconnect()
 	Close() error
@@ -185,7 +190,7 @@ type WSClient interface {
 type FS interface {
 	Stat(path string) (fs.FileInfo, error)
 	ReadDir(path string) ([]fs.DirEntry, error)
-	ReadFile(path string) ([]byte, error)
+	ReadSave(ctx context.Context, path string, dst []byte, allowed func(string) bool) error
 	// EvalSymlinks resolves symlinks in path (like filepath.EvalSymlinks).
 	// Used by the save-path allowlist so a symlinked save dir cannot escape
 	// the allowed roots.
@@ -215,11 +220,11 @@ type UpdateInfo struct {
 }
 
 // CheckResult holds the result of checking for updates.
-// Daemon is always populated when an update is available.
-// Tray is populated when a tray binary update is available in the manifest.
+// Either component may be absent.
 type CheckResult struct {
-	Daemon *UpdateInfo
-	Tray   *UpdateInfo
+	trayFailure *TrayCheckError
+	Daemon      *UpdateInfo
+	Tray        *UpdateInfo
 }
 
 // DiscoveredGame represents a game whose save directory was found on disk.
@@ -237,40 +242,66 @@ type DiscoveredGame struct {
 
 // LinkCallbacks lets the boot flow receive link state changes from the daemon.
 type LinkCallbacks struct {
+	// OnReady runs after local initialization, before processing any server messages.
+	OnReady    func()
+	OnPending  func()
 	OnLinked   func()
 	OnLinkCode func(code string, expiresAt time.Time)
 }
 
 // Daemon coordinates file watching, plugin execution, and server communication.
 type Daemon struct {
-	cfg     Config
-	fs      FS
-	watcher Watcher
-	runner  Runner
-	ws      WSClient
-	plugins PluginManager
-	updater Updater
-	log     *slog.Logger
+	compressionMu sync.Mutex
+	compressor    *gzip.Writer
+	compressed    bytes.Buffer
+	cfg           Config
+	fs            FS
+	watcher       Watcher
+	runner        Runner
+	ws            WSClient
+	plugins       PluginManager
+	updater       Updater
+	log           *slog.Logger
 
 	// exitFunc is called after a successful self-update to terminate
-	// the process. Defaults to os.Exit; overridden in tests.
-	exitFunc func(int)
+	// the daemon loop via its shutdown callback.
+	exitFunc       func(int)
+	gracefulUpdate bool
 
 	// restartFunc is called before exitFunc to spawn the new daemon binary.
-	// On Windows, this spawns a new process; on Linux, systemd handles restart.
+	// The replacement waits for the old listener and instance lock to close.
 	// Defaults to a no-op; set by the boot flow in cmd/savecraftd.
 	restartFunc func(daemonPath, trayPath string) error
+	readyFunc   func() error
+
+	// Serialize API and event-loop activations through generation changes
+	// and reporting, so an older result cannot follow a newer one.
+	pluginGate     chan struct{}
+	pluginQueue    *pluginQueue
+	discoveryQueue *pluginQueue
+	paths          []*pathCommand
+	cancelPath     context.CancelFunc
+	prepared       chan func(context.Context) // worker completions committed on the control loop
+	readiness      pluginEnrollment           // owned by the control loop
+	pluginContexts pluginUpdateContexts
+	stopPlugins    context.CancelFunc
 
 	// mu protects watchedDirs, cfg.Games, and link state from concurrent access.
 	mu                sync.RWMutex
 	pluginGenerations map[string]uint64
+	unready           map[string]bool
 
-	// Maps watched directory -> game ID.
-	watchedDirs map[string]string
+	// Each native root can serve several games with disjoint save filters.
+	watchedDirs map[string]map[string]bool
+	monitoring  map[string]monitorState
+	scanMu      sync.Mutex
+	sweeps      *scanQueue
+	work        *fileQueue
 
 	// configDir is the directory for persisting config cache.
 	// Defaults to os.UserConfigDir()/savecraft; empty disables caching.
-	configDir string
+	configDir    string
+	cachedSource string // last successful cache write for the current enrollment
 
 	// allowedSaveRoots is the locally-computed allowlist of directory roots
 	// the daemon may read/enumerate for saves. The server is trusted for
@@ -288,14 +319,33 @@ type Daemon struct {
 	// pushes SourceLinked (if linked) or RefreshLinkCodeResult (if not)
 	// after the daemon sends SourceOnline.
 	linked     bool
+	linkSocket uint64
 	linkCode   string
 	linkExpiry time.Time
 	linkCB     LinkCallbacks
 
-	// pendingLinkCode receives the result of an UnlinkSource or RefreshLinkCode
-	// request, allowing synchronous callers (like the repair endpoint) to block
-	// until the server responds.
-	pendingLinkCode chan linkCodeResult
+	// Reconnect clears authorization to unlink until fresh confirmation.
+	// Keep the delivery baseline until the source changes account state.
+	sessionLinked bool
+	sessionUser   string // In memory only. Legacy confirmations omit the account ID.
+	// A re-pair can retire unresolved configurations without replacing the socket.
+	enrollmentGeneration uint64
+
+	// A source-scoped cache can restore monitoring before the account is
+	// known. Delivery waits for a fresh enrollment after an account change.
+	linkPending      bool
+	configPending    bool
+	configQueued     bool // A linked account is replacing its confirmed configuration.
+	configBeforeLink bool
+	deferredScan     bool
+
+	// Only an explicit re-pair has a waiter. Signal state changes without
+	// retaining a second copy of a code that can outlive confirmation.
+	pendingLinkCode chan struct{}
+	// Outlives the HTTP waiter if repair times out. Ignore confirmations
+	// from the old account until a code arrives or we announce again.
+	awaitingUnlink bool
+	reconnecting   atomic.Bool
 
 	// pluginUpdateResetCh signals the event loop to reset the plugin update ticker.
 	// Sent by UpdatePlugins (local API callback) and handlePluginAvailable.
@@ -307,31 +357,41 @@ type Daemon struct {
 
 	// Delivery state is protected by mu. Only confirmed snapshots are
 	// eligible for input deduplication and section deltas.
-	lastPushedSectionHashes map[string]*sectionHashCache
-	scans                   map[string]*saveScan
-	pending                 map[string]*pendingSave
-	attempts                map[string]*pendingSave
-	lastMillis              map[string]int64
-	lastSnapshot            map[saveKey]int64
-	pushMu                  sync.Mutex
-	now                     func() time.Time
+	lastPushedSectionHashes map[gamePath]*sectionHashCache
+	// Retain one validated conversion, never one full payload per path.
+	convertedFor      *sectionHashCache
+	convertedSections map[string]convertedSection
+	scans             map[gamePath]*saveScan
+	pending           map[gamePath]*pendingSave
+	attempts          map[string]*pendingSave
+	owners            map[saveKey]*saveScan
+	lastSnapshot      map[saveKey]int64
+	revisions         map[string]cachedRevision
+	retiredMillis     int64 // keep ordering across invalidations without retaining historical identities
+	ownedSave         map[gamePath]saveKey
+	removedSaves      map[saveKey]string // rejected basename, for config exclusions
+	sequence          uint64
+	pushMu            sync.Mutex
+	writing           chan struct{} // closed after the admitted scan write returns
+	publishing        string        // game whose cache promotion currently fences scan writes
+	now               func() time.Time
 
 	// lastKnownSaveNames caches the most recently observed non-empty save
-	// identity name for each file path, keyed by file path. The plugin
+	// identity name for each game and file path. The plugin
 	// contract treats an empty identity.saveName as "identity unknown" (for
 	// example a boot-only MTGA Player.log with no login event yet), not as
 	// "no identity" — every real save, including game-scoped saves like a
 	// D2R shared stash, carries a non-empty conventional name. resolveIdentity
 	// substitutes the last-known name for the path so a boot-only re-parse
-	// deltas against the same save (via lastPushedSectionHashes) instead of
+	// updates the same logical save instead of
 	// forking a new save under the "Unknown Player" fallback. Only names
 	// produced by a parse's own saveName are recorded here — a substituted
 	// or fallback name must never overwrite a real remembered name.
-	lastKnownSaveNames map[string]string
+	lastKnownSaveNames map[gamePath]string
 
 	// parseFailures remembers failures that were successfully delivered, keyed
-	// by path, so unchanged failures do not repeat on rescans.
-	parseFailures map[string]parseFailure
+	// by game and path, so unchanged failures do not repeat on rescans.
+	parseFailures map[gamePath]parseFailure
 
 	// regexPatterns caches compiled file-pattern regular expressions.
 	regexPatterns regexPatternCache
@@ -339,18 +399,17 @@ type Daemon struct {
 	// hasAnnounced is set after the first announceOnline completes.
 	// On subsequent calls (reconnects), discovery and scan messages are
 	// suppressed when nothing has changed.
-	hasAnnounced bool
+	hasAnnounced  bool
+	discoverySent bool // owned by the discovery worker
 
-	// pendingUpdate holds a detected-but-not-yet-applied self-update.
-	// Set by checkSelfUpdate, consumed by ApplyPendingUpdate or the
-	// auto-apply timer. Protected by mu.
+	// Pending components and the most recent failure are protected by mu.
 	pendingUpdate *CheckResult
-
-	// updateInFlight is set while applyDaemonUpdate is downloading and
-	// installing. A reconnect storm delivers several sourceUpdateAvailable
-	// pushes seconds apart (and the 6h poll can land in the same window);
-	// concurrent applies race on one daemon-update.tmp and fail each other.
-	updateInFlight atomic.Bool
+	updateFailure string
+	update        updateFlight
+	recovered     UpdateRecovery
+	handoff       UpdateRecovery
+	retryAfter    time.Time
+	retryVersion  string
 
 	// autoApplyTimer fires after the grace period to auto-apply a pending
 	// update if the user hasn't manually restarted. Nil when no update pending.
@@ -361,16 +420,11 @@ type Daemon struct {
 	powerResumeCh <-chan struct{}
 }
 
-type linkCodeResult struct {
-	Code      string
-	ExpiresAt time.Time
-}
-
 type parseFailure struct {
 	gameID      string
 	contentHash [32]byte
 	errorType   pb.ParseErrorType
-	message     string
+	messageHash [32]byte
 }
 
 type regexPatternCache struct {
@@ -392,7 +446,7 @@ func (c *regexPatternCache) matches(pattern, name string) bool {
 	entry.once.Do(func() {
 		compiled, err := regexp.Compile(strings.TrimPrefix(pattern, "regex:"))
 		if err != nil {
-			slog.Default().Warn("invalid regex file pattern", "pattern", pattern, "error", err)
+			slog.Default().Warn("invalid regex file pattern")
 			return
 		}
 		entry.re = compiled
@@ -414,8 +468,17 @@ func New(
 ) *Daemon {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
+	} else {
+		log = slog.New(localapi.NewDiagnosticHandler(log.Handler(), cfg.Version))
 	}
+	if cfg.ConfigDir == "" {
+		cfg.ConfigDir = defaultConfigDir()
+	}
+	pluginContexts, stopPlugins := newPluginUpdateContexts()
 	return &Daemon{
+		pluginContexts:          pluginContexts,
+		stopPlugins:             stopPlugins,
+		pluginGate:              make(chan struct{}, 1),
 		cfg:                     cfg,
 		fs:                      fsys,
 		watcher:                 watcher,
@@ -424,22 +487,26 @@ func New(
 		plugins:                 plugins,
 		updater:                 updater,
 		log:                     log,
-		exitFunc:                os.Exit,
+		exitFunc:                func(int) {},
 		restartFunc:             func(string, string) error { return nil },
-		watchedDirs:             make(map[string]string),
+		watchedDirs:             make(map[string]map[string]bool),
+		monitoring:              make(map[string]monitorState),
 		allowedSaveRoots:        defaultSaveRoots(),
-		configDir:               defaultConfigDir(),
-		pendingLinkCode:         make(chan linkCodeResult, 1),
+		configDir:               cfg.ConfigDir,
 		pluginUpdateResetCh:     make(chan struct{}, 1),
-		lastPushedSectionHashes: make(map[string]*sectionHashCache),
-		lastKnownSaveNames:      make(map[string]string),
-		parseFailures:           make(map[string]parseFailure),
+		lastPushedSectionHashes: make(map[gamePath]*sectionHashCache),
+		lastKnownSaveNames:      make(map[gamePath]string),
+		parseFailures:           make(map[gamePath]parseFailure),
 		pluginGenerations:       make(map[string]uint64),
-		scans:                   make(map[string]*saveScan),
-		pending:                 make(map[string]*pendingSave),
+		unready:                 make(map[string]bool),
+		scans:                   make(map[gamePath]*saveScan),
+		pending:                 make(map[gamePath]*pendingSave),
 		attempts:                make(map[string]*pendingSave),
-		lastMillis:              make(map[string]int64),
+		owners:                  make(map[saveKey]*saveScan),
 		lastSnapshot:            make(map[saveKey]int64),
+		revisions:               loadRevisions(cfg),
+		ownedSave:               make(map[gamePath]saveKey),
+		removedSaves:            make(map[saveKey]string),
 		now:                     time.Now,
 	}
 }
@@ -457,71 +524,33 @@ func (d *Daemon) SetPowerResumeCh(ch <-chan struct{}) {
 	d.powerResumeCh = ch
 }
 
-// SetRestartFunc sets the function called to restart the daemon after a
-// self-update. On Windows this spawns a new process before exit; on Linux
-// systemd handles restart so the default no-op suffices.
-func (d *Daemon) SetRestartFunc(fn func(daemonPath, trayPath string) error) {
-	d.restartFunc = fn
-}
-
-// PendingVersion returns the version string of a detected-but-not-applied
-// update, or "" if none is pending.
-func (d *Daemon) PendingVersion() string {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.pendingUpdate != nil && d.pendingUpdate.Daemon != nil {
-		return d.pendingUpdate.Daemon.Version
-	}
-	return ""
-}
-
-// StorePendingUpdate stores a check result for deferred application.
-// Exported for testability; normally called internally by checkSelfUpdate.
-func (d *Daemon) StorePendingUpdate(result *CheckResult) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.pendingUpdate = result
-}
-
-// ApplyPendingUpdate consumes and applies a stored pending update.
-// If no update is pending, this is a no-op. Called by the local API
-// restart handler or by the auto-apply timer.
-func (d *Daemon) ApplyPendingUpdate(ctx context.Context) {
-	d.mu.Lock()
-	result := d.pendingUpdate
-	d.pendingUpdate = nil
-	if d.autoApplyTimer != nil {
-		d.autoApplyTimer.Stop()
-		d.autoApplyTimer = nil
-	}
-	d.mu.Unlock()
-
-	if result == nil || result.Daemon == nil {
-		return
-	}
-
-	d.applyDaemonUpdate(ctx, result)
-}
-
 // UpdatePlugins triggers an immediate plugin update check and returns
 // the list of updated game IDs. Only a changed parser resets the periodic timer.
 // Called by the local API endpoint handler.
 func (d *Daemon) UpdatePlugins(ctx context.Context) ([]string, error) {
+	ctx, activationCtx, cancel := d.pluginContexts(ctx)
+	defer cancel()
+	if !d.acquirePlugins(ctx) {
+		return nil, fmt.Errorf("waiting for plugin updates: %w", ctx.Err())
+	}
+	defer d.releasePlugins()
 	if d.plugins == nil {
 		return nil, fmt.Errorf("plugin manager not configured")
 	}
 
-	updated, err := d.plugins.CheckForUpdates(ctx)
+	txn, published := d.pluginTransaction(ctx)
+	updated, err := d.checkEnrolledPlugins(txn, activationCtx)
 	var gameIDs []string
 	for _, update := range updated {
-		d.pluginActivated(ctx, update)
+		d.pluginActivated(activationCtx, update, published)
 		gameIDs = append(gameIDs, update.GameID)
 	}
 	if len(updated) != 0 {
 		d.resetPluginTimer()
 	}
 	if err != nil {
-		return gameIDs, fmt.Errorf("check for updates: %w", err)
+		d.reportPluginFailures(ctx, err)
+		return gameIDs, err
 	}
 	return gameIDs, nil
 }
@@ -531,34 +560,6 @@ func (d *Daemon) resetPluginTimer() {
 	case d.pluginUpdateResetCh <- struct{}{}:
 	default:
 	}
-}
-
-func (d *Daemon) pluginActivated(ctx context.Context, update pluginmgr.Activation) {
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginUpdated{PluginUpdated: &pb.PluginUpdated{
-		GameId:  update.GameID,
-		Version: update.Version,
-	}}})
-	d.mu.RLock()
-	gameCfg, ok := d.cfg.Games[update.GameID]
-	d.mu.RUnlock()
-	if ok {
-		d.pluginChanged(ctx, update.GameID, gameCfg)
-	}
-}
-
-// gameName returns the display name for a game, falling back to the raw gameID.
-func (d *Daemon) gameName(ctx context.Context, gameID string) string {
-	if d.plugins == nil {
-		return gameID
-	}
-	manifests, err := d.plugins.Manifests(ctx)
-	if err != nil {
-		return gameID
-	}
-	if info, ok := manifests[gameID]; ok && info.Name != "" {
-		return info.Name
-	}
-	return gameID
 }
 
 // pluginUnitInfo returns gameID's plugin manifest entry, carrying the
@@ -579,12 +580,6 @@ func (d *Daemon) pluginUnitInfo(ctx context.Context, gameID string) (pluginmgr.P
 	return info, ok
 }
 
-// isDirectoryUnit reports whether info (as returned by pluginUnitInfo)
-// describes a directory-unit save plugin.
-func isDirectoryUnit(info pluginmgr.PluginInfo, ok bool) bool {
-	return ok && info.Unit == unitDirectory
-}
-
 // SetLinkCallbacks registers callbacks for link state changes.
 // Must be called before Run.
 func (d *Daemon) SetLinkCallbacks(cb LinkCallbacks) {
@@ -598,22 +593,122 @@ func (d *Daemon) SetInitialLinkCode(code string, expiresAt time.Time) {
 	d.linkExpiry = expiresAt
 }
 
+// Keep recovery off the request path and coalesce overlapping reconnects.
+func (d *Daemon) reconnect() {
+	if !d.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer d.reconnecting.Store(false)
+		d.ws.ForceReconnect()
+	}()
+}
+
+func (d *Daemon) connected() bool {
+	return !d.reconnecting.Load() && d.ws.IsConnected()
+}
+
 // RequestUnlink sends UnlinkSource over WS and blocks until the server
 // responds with a new link code. Used by the repair endpoint.
 func (d *Daemon) RequestUnlink(ctx context.Context) (string, time.Time, error) {
-	// Drain any stale result.
-	select {
-	case <-d.pendingLinkCode:
-	default:
+	if !d.connected() {
+		return "", time.Time{}, errors.New("offline — reconnect before changing accounts")
 	}
+	if err := ctx.Err(); err != nil {
+		return "", time.Time{}, fmt.Errorf("request account change: %w", err)
+	}
+	d.lockDelivery()
+	if err := ctx.Err(); err != nil {
+		d.mu.Unlock()
+		return "", time.Time{}, fmt.Errorf("request account change: %w", err)
+	}
+	if !d.linked || d.linkSocket != d.socketSession() || d.pendingLinkCode != nil {
+		d.mu.Unlock()
+		return "", time.Time{}, errors.New("wait for account confirmation before changing accounts")
+	}
+	// Only the socket that confirmed this account may receive the unlink.
+	ctx = context.WithValue(ctx, commandSession{}, d.linkSocket)
+	done := make(chan struct{})
+	d.pendingLinkCode = done
+	d.enrollmentGeneration++
+	d.resetSession()
+	d.sessionLinked, d.sessionUser = false, ""
+	d.awaitingUnlink = true
+	d.awaitConfirmation()
+	d.mu.Unlock()
 
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_UnlinkSource{UnlinkSource: &pb.UnlinkSource{}}})
+	err := d.sendMessageReturningError(
+		ctx,
+		&pb.Message{Payload: &pb.Message_UnlinkSource{UnlinkSource: &pb.UnlinkSource{}}},
+	)
+	if err == nil {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-done:
+		}
+	}
+	d.mu.Lock()
+	d.pendingLinkCode = nil
+	code, expiry := d.linkCode, d.linkExpiry
+	d.mu.Unlock()
+	if err != nil {
+		// The request may have reached the server. Ask for authoritative
+		// state on reconnect without ever replaying an unlink.
+		d.reconnect()
+		return "", time.Time{}, fmt.Errorf("unlink: %w", err)
+	}
+	if code == "" || !expiry.After(time.Now()) {
+		d.reconnect()
+		return "", time.Time{}, errors.New("no active re-pair code")
+	}
+	return code, expiry, nil
+}
 
-	select {
-	case <-ctx.Done():
-		return "", time.Time{}, fmt.Errorf("unlink: %w", ctx.Err())
-	case result := <-d.pendingLinkCode:
-		return result.Code, result.ExpiresAt, nil
+// Messages and Connected can arrive in either order. Enter the socket's
+// pending state once, before accepting its first response. A later Connected
+// for that same socket must not undo confirmation.
+func (d *Daemon) beginLinkSession(session uint64, announced bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.beginLinkSessionLocked(session, announced)
+}
+
+func (d *Daemon) beginLinkSessionLocked(session uint64, announced bool) {
+	if d.linkSocket == session && (session != 0 || !announced) {
+		return
+	}
+	d.linkPending = d.linkPending || d.sessionLinked || d.awaitingUnlink || !d.linkExpiry.IsZero()
+	// A config received without its account response cannot authorize the
+	// next socket, even if that socket confirms the previous account.
+	d.configPending = d.waitingForConfig() || d.configBeforeLink
+	d.configQueued = false
+	d.configBeforeLink = false
+	d.linkSocket = session
+	d.awaitingUnlink = false
+	d.awaitConfirmation()
+}
+
+// awaitConfirmation requires d.mu. Only a fresh SourceLinked can authorize
+// another account change. Keep any active registration code until confirmation.
+func (d *Daemon) awaitConfirmation() {
+	if !d.linked {
+		return
+	}
+	d.linked = false
+	if d.linkCB.OnPending != nil {
+		d.linkCB.OnPending()
+	}
+}
+
+// wakeRepair requires d.mu.
+func (d *Daemon) wakeRepair() {
+	if d.pendingLinkCode != nil {
+		select {
+		case <-d.pendingLinkCode:
+		default:
+			close(d.pendingLinkCode)
+		}
 	}
 }
 
@@ -621,16 +716,40 @@ func (d *Daemon) loadCachedConfig(ctx context.Context) {
 	if len(d.cfg.Games) > 0 {
 		return
 	}
-	if cached := loadConfigCache(d.configDir); len(cached) > 0 {
+	// Even on a cache miss the first config can precede account confirmation.
+	cached := loadConfigCache(d.configDir, d.cfg.SourceUUID)
+	if cached != nil {
+		d.cachedSource = d.cfg.SourceUUID
+		// The allowed roots or symlink targets may have changed since the last run.
+		for id, game := range cached {
+			if !game.Enabled {
+				cached[id] = GameConfig{}
+				continue
+			}
+			if !d.saveRootAllowed(game.SavePath) {
+				delete(cached, id)
+				d.cachedSource = ""
+			}
+		}
 		d.log.InfoContext(ctx, "loaded config from cache", slog.Int("game_count", len(cached)))
+	}
+	d.mu.Lock()
+	if cached != nil {
 		d.cfg.Games = cached
 	}
+	d.linkPending, d.configPending = true, true
+	d.mu.Unlock()
 }
 
 // Run connects to the server and enters the main event loop.
 // It blocks until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) (runErr error) {
+	stop := context.AfterFunc(ctx, d.stopPlugins)
+	defer stop()
+	defer d.stopPlugins()
+	d.mu.Lock()
 	d.startTime = time.Now()
+	d.mu.Unlock()
 	d.loadCachedConfig(ctx)
 
 	d.log.InfoContext(ctx, "daemon starting",
@@ -651,72 +770,146 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 		}
 	}()
 
+	if d.readyFunc != nil {
+		if err := d.readyFunc(); err != nil {
+			return fmt.Errorf("startup readiness: %w", err)
+		}
+	}
+	if ctx.Err() == nil && d.linkCB.OnReady != nil {
+		d.linkCB.OnReady()
+	}
 	return d.eventLoop(ctx)
+}
+
+type eventLoopState struct {
+	*Daemon
+	failures                     <-chan error
+	updateTicker                 *time.Ticker
+	updateCh, selfUpdateCh       <-chan time.Time
+	retryTicker, heartbeatTicker *time.Ticker
+	announced                    uint64
 }
 
 func (d *Daemon) eventLoop(ctx context.Context) error {
 	// Always create the plugin update ticker — the reset channel may fire
 	// even when plugins are nil (the handler guards against that).
-	updateTicker := time.NewTicker(pluginUpdateInterval)
-	defer updateTicker.Stop()
-	var updateCh <-chan time.Time
+	loop := eventLoopState{Daemon: d, updateTicker: time.NewTicker(pluginUpdateInterval)}
+	defer loop.updateTicker.Stop()
 	if d.plugins != nil {
-		updateCh = updateTicker.C
+		loop.updateCh = loop.updateTicker.C
 	}
-
-	var selfUpdateTicker *time.Ticker
-	var selfUpdateCh <-chan time.Time
 	if d.updater != nil {
-		selfUpdateTicker = time.NewTicker(selfUpdateInterval)
-		selfUpdateCh = selfUpdateTicker.C
+		selfUpdateTicker := time.NewTicker(selfUpdateInterval)
+		loop.selfUpdateCh = selfUpdateTicker.C
 		defer selfUpdateTicker.Stop()
 	}
 
-	retryTicker := time.NewTicker(time.Second)
-	defer retryTicker.Stop()
-	heartbeatTicker := time.NewTicker(heartbeatInterval)
-	defer heartbeatTicker.Stop()
+	d.prepared = make(chan func(context.Context))
+	d.pluginQueue = startPluginWorker(ctx)
+	// Discovery can block in filesystem calls. Keep one coalescing worker
+	// separate from readiness and let it exit after shutdown like sweeps.
+	d.discoveryQueue = startPluginWorker(ctx)
+	worker := d.startFileWorker(ctx)
+	d.startSweeps(ctx)
+	if source, ok := d.watcher.(interface{ Errors() <-chan error }); ok {
+		loop.failures = source.Errors()
+	}
+	loop.retryTicker = time.NewTicker(time.Second)
+	defer loop.retryTicker.Stop()
+	loop.heartbeatTicker = time.NewTicker(heartbeatInterval)
+	defer loop.heartbeatTicker.Stop()
 
+	loop.dispatch(ctx, d.pluginQueue)
+	<-d.pluginQueue.done
+	<-worker.done
+	d.waitForUpdates()
+	d.sendShutdown(ctx)
+	return nil
+}
+
+func (d *eventLoopState) dispatch(ctx context.Context, plugins *pluginQueue) {
 	for {
 		select {
 		case <-ctx.Done():
-			d.sendShutdown(ctx)
-			return nil
+			return
+		case err, open := <-d.failures:
+			d.watchResult(ctx, err, open)
 		case ev := <-d.watcher.Events():
 			d.handleFileEvent(ctx, ev)
-		case msg := <-d.ws.Messages():
-			d.handleCommand(ctx, msg)
+		case frame := <-d.ws.Messages():
+			d.receive(ctx, frame)
+		case finish := <-d.prepared:
+			finish(ctx)
 		case gameID := <-d.pluginReloadCh:
-			d.handlePluginReload(ctx, gameID)
-		case <-updateCh:
-			d.checkPluginUpdates(ctx)
-		case <-selfUpdateCh:
-			d.checkSelfUpdate(ctx)
-		case <-retryTicker.C:
+			plugins.enqueue(pluginJob{"reload", gameID}, func() { d.handlePluginReload(ctx, gameID) })
+		case <-d.updateCh:
+			plugins.enqueue(pluginJob{kind: "poll"}, func() { d.checkPluginUpdates(ctx) })
+		case <-d.selfUpdateCh:
+			d.startCheck(ctx, nil)
+		case <-d.retryTicker.C:
 			d.retrySaves(ctx)
-		case <-heartbeatTicker.C:
+		case <-d.heartbeatTicker.C:
 			d.sendHeartbeat(ctx)
 		case <-d.pluginUpdateResetCh:
-			updateTicker.Reset(pluginUpdateInterval)
+			d.updateTicker.Reset(pluginUpdateInterval)
 		case <-d.ws.Connected():
-			d.log.InfoContext(ctx, "websocket connected, announcing online")
-			d.announceOnline(ctx)
+			d.connected(ctx)
 		case <-d.powerResumeCh:
 			d.log.InfoContext(ctx, "power resume detected, forcing websocket reconnect")
-			d.ws.ForceReconnect()
+			d.reconnect()
 		}
 	}
+}
+
+func (d *eventLoopState) watchResult(ctx context.Context, err error, open bool) {
+	if !open {
+		d.failures = nil
+		return
+	}
+	d.watchFailure(ctx, err)
+}
+
+// Connected and Messages can both be ready. Announce a socket once,
+// before accepting its first command, whichever case wins the select.
+func (d *eventLoopState) announce(ctx context.Context, session uint64) {
+	if session != 0 && session == d.announced {
+		return
+	}
+	d.announced = session
+	d.announceOnline(ctx)
+}
+
+func (d *eventLoopState) connected(ctx context.Context) {
+	if socket, ok := d.ws.(interface{ Session() uint64 }); !ok {
+		d.announce(ctx, 0)
+	} else if session := socket.Session(); session != 0 {
+		d.announce(ctx, session)
+	}
+}
+
+func (d *eventLoopState) receive(ctx context.Context, frame wsconn.Frame) {
+	if frame.Session != d.socketSession() {
+		return
+	}
+	if frame.Session != 0 {
+		d.announce(ctx, frame.Session)
+	}
+	d.handleFrame(ctx, frame)
 }
 
 // announceOnline sends the sourceOnline event and full game state.
 // Called on initial connect and after each reconnect.
 func (d *Daemon) announceOnline(ctx context.Context) {
 	reconnect := d.hasAnnounced
+	d.retirePaths()
+	session := d.socketSession()
+	ctx = context.WithValue(ctx, commandSession{}, session)
 	d.resetPending("")
+	d.beginLinkSession(session, reconnect)
 
 	hostname, err := os.Hostname()
 	if err != nil {
-		d.log.WarnContext(ctx, "failed to get hostname", slog.String("error", err.Error()))
+		d.log.WarnContext(ctx, "failed to get hostname", slog.Any("error", err))
 	}
 	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_SourceOnline{SourceOnline: &pb.SourceOnline{
 		Version:   d.cfg.Version,
@@ -729,123 +922,27 @@ func (d *Daemon) announceOnline(ctx context.Context) {
 	}}})
 
 	if !reconnect {
-		d.discoverGames(ctx)
+		d.reportRecoveredStart(ctx)
 	}
-
-	for gameID, gameCfg := range d.cfg.Games {
-		if !gameCfg.Enabled {
-			d.log.DebugContext(ctx, "skipping disabled game", slog.String("game_id", gameID))
-			continue
-		}
-		if !reconnect {
-			d.log.InfoContext(ctx, "initializing game",
-				slog.String("game", d.gameName(ctx, gameID)),
-				slog.String("game_id", gameID),
-				slog.String("save_path", gameCfg.SavePath),
-			)
-		}
-		if !d.ensurePluginReady(ctx, gameID) {
-			continue
-		}
-		d.scanGame(ctx, gameID, gameCfg, reconnect)
-	}
-
+	d.requestDiscovery(ctx, true)
+	d.prepareEnrollment(ctx, session, nil, nil, reconnect)
 	d.hasAnnounced = true
 }
 
-// autoApplyGracePeriod is how long after detecting an update the daemon waits
-// before auto-applying. Gives the tray time to show the update badge.
-// Variable (not const) so tests can shorten it.
-var autoApplyGracePeriod = 15 * time.Minute //nolint:gochecknoglobals // test injection point
-
-func (d *Daemon) checkSelfUpdate(ctx context.Context) {
-	if d.updater == nil {
-		return
-	}
-	result, err := d.updater.Check(ctx, d.cfg.Version, runtime.GOOS+"-"+runtime.GOARCH)
-	if err != nil {
-		return
-	}
-	if result == nil || result.Daemon == nil {
-		return
-	}
-	d.log.InfoContext(ctx, "daemon update available", slog.String("new_version", result.Daemon.Version))
-
-	d.mu.Lock()
-	d.pendingUpdate = result
-	// Cancel any previous auto-apply timer before starting a new one.
-	if d.autoApplyTimer != nil {
-		d.autoApplyTimer.Stop()
-	}
-	d.autoApplyTimer = time.AfterFunc(autoApplyGracePeriod, func() {
-		if ctx.Err() != nil {
-			return
-		}
-		d.ApplyPendingUpdate(ctx)
-	})
-	d.mu.Unlock()
-}
-
-func (d *Daemon) applyDaemonUpdate(ctx context.Context, result *CheckResult) {
-	if d.updater == nil || result.Daemon == nil {
-		return
-	}
-	if !d.updateInFlight.CompareAndSwap(false, true) {
-		d.log.InfoContext(ctx, "daemon update already in progress; ignoring duplicate request",
-			slog.String("version", result.Daemon.Version))
-		return
-	}
-	defer d.updateInFlight.Store(false)
-	d.sendMessage(
-		ctx,
-		&pb.Message{Payload: &pb.Message_SourceUpdateStarted{SourceUpdateStarted: &pb.SourceUpdateStarted{
-			Version: result.Daemon.Version,
-		}}},
-	)
-	if err := d.updater.Apply(ctx, result.Daemon, d.cfg.BinaryPath); err != nil {
-		d.sendMessage(
-			ctx,
-			&pb.Message{Payload: &pb.Message_SourceUpdateFailed{SourceUpdateFailed: &pb.SourceUpdateFailed{
-				Version: result.Daemon.Version,
-				Message: err.Error(),
-			}}},
-		)
-		return
-	}
-
-	// Update tray binary (best-effort, don't block daemon update).
-	if result.Tray != nil && d.cfg.TrayBinaryPath != "" {
-		if trayErr := d.updater.Apply(ctx, result.Tray, d.cfg.TrayBinaryPath); trayErr != nil {
-			d.log.WarnContext(ctx, "tray update failed", slog.String("error", trayErr.Error()))
-		}
-	}
-
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_SourceOffline{SourceOffline: &pb.SourceOffline{
-		Timestamp: timestamppb.Now(),
-	}}})
-
-	// On Windows, spawn the new binary before exiting.
-	// On Linux, systemd Restart=always handles restart after exit.
-	if restartErr := d.restartFunc(d.cfg.BinaryPath, d.cfg.TrayBinaryPath); restartErr != nil {
-		d.log.ErrorContext(ctx, "restart failed", slog.String("error", restartErr.Error()))
-	}
-
-	d.exitFunc(0)
-}
-
 func (d *Daemon) checkPluginUpdates(ctx context.Context) {
-	updated, err := d.plugins.CheckForUpdates(ctx)
+	if !d.acquirePlugins(ctx) {
+		return
+	}
+	defer d.releasePlugins()
+	txn, published := d.pluginTransaction(ctx)
+	updated, err := d.checkEnrolledPlugins(txn, ctx)
 	for _, update := range updated {
 		d.log.InfoContext(ctx, "plugin updated", slog.String("game_id", update.GameID),
 			slog.String("version", update.Version))
-		d.pluginActivated(ctx, update)
+		d.pluginActivated(ctx, update, published)
 	}
 	if err != nil {
-		d.sendMessage(ctx, &pb.Message{
-			Payload: &pb.Message_PluginUpdateCheckFailed{PluginUpdateCheckFailed: &pb.PluginUpdateCheckFailed{
-				Message: err.Error(),
-			}},
-		})
+		d.reportPluginFailures(ctx, err)
 	}
 }
 
@@ -853,61 +950,41 @@ func (d *Daemon) checkPluginUpdates(ctx context.Context) {
 // file change. It reloads the plugin via EnsurePlugin (which re-reads from
 // the local dir) and re-parses all tracked saves for the game.
 func (d *Daemon) handlePluginReload(ctx context.Context, gameID string) {
+	if !d.acquirePlugins(ctx) {
+		return
+	}
+	defer d.releasePlugins()
 	d.log.InfoContext(ctx, "local plugin changed, reloading",
 		slog.String("game_id", gameID),
 	)
 
-	if !d.ensurePluginReady(ctx, gameID) {
+	txn, published := d.pluginTransaction(ctx)
+	if !d.loadPlugin(txn, gameID, false) {
 		return
 	}
 
-	d.pluginActivated(ctx, pluginmgr.Activation{GameID: gameID})
-}
-
-// pluginChanged invalidates all state derived from a changed plugin, then
-// reparses the game's tracked saves so the next push is a complete snapshot.
-// For a directory-unit game this must branch to rescanQuietDirectoryUnit
-// (mirroring scanGame's own branch) rather than falling through to
-// rescanQuiet: rescanQuiet's ReadDir+filterSaveFiles path would dispatch raw
-// member files under file identities to a plugin that expects a single
-// tar-archived directory identity.
-func (d *Daemon) pluginChanged(ctx context.Context, gameID string, cfg GameConfig) {
-	d.mu.Lock()
-	d.pluginGenerations[gameID]++
-	for path, cache := range d.lastPushedSectionHashes {
-		if cache.gameID == gameID {
-			delete(d.lastPushedSectionHashes, path)
-		}
-	}
-	for path, failure := range d.parseFailures {
-		if failure.gameID == gameID {
-			delete(d.parseFailures, path)
-		}
-	}
-	for path, scan := range d.scans {
-		if scan.gameID == gameID {
-			delete(d.scans, path)
-		}
-	}
-	for path, p := range d.pending {
-		if p.scan.gameID == gameID {
-			d.forgetPending(path)
-		}
-	}
-	d.mu.Unlock()
-
-	if info, ok := d.pluginUnitInfo(ctx, gameID); isDirectoryUnit(info, ok) {
-		d.rescanQuietDirectoryUnit(ctx, gameID, cfg, info)
-		return
-	}
-	d.rescanQuiet(ctx, gameID, cfg)
+	d.pluginActivated(ctx, pluginmgr.Activation{GameID: gameID}, published)
 }
 
 // ensurePluginReady downloads/verifies the plugin for gameID if a
 // PluginManager is configured. Returns true if the plugin is ready.
-func (d *Daemon) ensurePluginReady(
-	ctx context.Context, gameID string,
-) bool {
+func (d *Daemon) ensurePluginReady(ctx context.Context, gameID string) bool {
+	if !d.acquirePlugins(ctx) {
+		return false
+	}
+	defer d.releasePlugins()
+	txn, published := d.pluginTransaction(ctx)
+	ready := d.loadPlugin(txn, gameID, true)
+	if update, changed := published[gameID]; changed {
+		d.announcePlugin(ctx, update)
+		d.resetPluginTimer()
+	}
+	return ready
+}
+
+// Caller holds pluginGate. A retained parser is ready to scan but
+// cannot satisfy a request to reload the rejected upgrade.
+func (d *Daemon) loadPlugin(ctx context.Context, gameID string, allowRetained bool) bool {
 	if d.plugins == nil {
 		return true
 	}
@@ -917,102 +994,85 @@ func (d *Daemon) ensurePluginReady(
 			ctx,
 			pluginDownloadFailedMessage,
 			slog.String("game_id", gameID),
-			slog.String("error", ensureErr.Error()),
+			slog.Any("error", ensureErr),
 		)
-		d.sendMessage(
-			ctx,
-			&pb.Message{Payload: &pb.Message_PluginDownloadFailed{PluginDownloadFailed: &pb.PluginDownloadFailed{
-				GameId:  gameID,
-				Message: ensureErr.Error(),
-			}}},
-		)
-		return false
+		message := pluginDownloadFailedMessage
+		var retained *pluginmgr.RetainedError
+		if errors.As(ensureErr, &retained) {
+			message = retained.Error()
+		}
+		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginDownloadFailed{
+			PluginDownloadFailed: &pb.PluginDownloadFailed{GameId: gameID, Message: message},
+		}})
+		return allowRetained && retained != nil
 	}
 	return true
 }
 
-// tryDiscoverCandidates expands a path template into candidates and returns
-// the first candidate that has valid directories with at least one matching
-// save file. Returns ("", 0) if no candidate has matching saves.
+// Count matching saves in the first populated candidate. A directory
+// unit contributes one save regardless of how many members match.
 func (d *Daemon) tryDiscoverCandidates(
-	pathTemplate string, info pluginmgr.PluginInfo,
+	ctx context.Context, pathTemplate string, info pluginmgr.PluginInfo,
 ) (string, int) {
 	for _, expanded := range expandPaths(pathTemplate) {
-		dirs := resolveGlob(d.fs, expanded, info.ExcludeDirs)
-		anyValid := false
-		totalMatching := 0
-		for _, dir := range dirs {
-			stat, statErr := d.fs.Stat(dir)
-			if statErr != nil || !stat.IsDir() {
-				continue
-			}
-			anyValid = true
-			entries, readErr := d.fs.ReadDir(dir)
-			if readErr != nil {
-				continue
-			}
-			totalMatching += len(d.filterSaveFiles(entries, info.FileExtensions, info.FilePatterns, nil))
-		}
-		if anyValid && totalMatching > 0 {
-			return expanded, totalMatching
-		}
-	}
-	return "", 0
-}
-
-// tryDiscoverDirectoryUnitCandidates is tryDiscoverCandidates' counterpart
-// for directory-unit plugins: each resolved directory that exists and
-// contains at least one Members match is one save (see the SaveCount
-// semantics in scanGame), rather than counting individual matching files.
-func (d *Daemon) tryDiscoverDirectoryUnitCandidates(
-	pathTemplate string, info pluginmgr.PluginInfo,
-) (string, int) {
-	for _, expanded := range expandPaths(pathTemplate) {
-		dirs := resolveGlob(d.fs, expanded, info.ExcludeDirs)
-		anyValid := false
+		dirs := d.expandGlob(ctx.Err, expanded, info.ExcludeDirs, func(error) {})
 		matching := 0
 		for _, dir := range dirs {
-			stat, statErr := d.fs.Stat(dir)
-			if statErr != nil || !stat.IsDir() {
-				continue
+			if ctx.Err() != nil {
+				return "", 0
 			}
-			anyValid = true
-			if len(d.directoryUnitMembers(dir, info.Members, info.ExcludeDirs)) > 0 {
-				matching++
-			}
+			matching += d.discoveredSaveCount(ctx, dir, info)
 		}
-		if anyValid && matching > 0 {
+		if matching > 0 {
 			return expanded, matching
 		}
 	}
 	return "", 0
 }
 
-func (d *Daemon) discoverGames(ctx context.Context) {
+func (d *Daemon) discoveredSaveCount(ctx context.Context, dir string, info pluginmgr.PluginInfo) int {
+	if !d.saveRootAllowed(dir) || ctx.Err() != nil {
+		return 0
+	}
+	stat, err := d.fs.Stat(dir)
+	if err != nil || !stat.IsDir() || ctx.Err() != nil {
+		return 0
+	}
+	if info.Unit == unitDirectory {
+		if len(d.directoryUnitMembers(ctx, dir, info.Members, info.ExcludeDirs)) > 0 {
+			return 1
+		}
+		return 0
+	}
+	entries, err := d.fs.ReadDir(dir)
+	if err != nil || ctx.Err() != nil {
+		return 0
+	}
+	return len(d.filterSaveFiles(entries, info.FileExtensions, info.FilePatterns, nil))
+}
+
+func (d *Daemon) discoverGames(ctx context.Context) bool {
 	if d.plugins == nil {
-		return
+		return false
 	}
 
 	manifests, err := d.plugins.Manifests(ctx)
 	if err != nil {
-		d.log.WarnContext(ctx, "failed to fetch plugin manifests", slog.String("error", err.Error()))
-		return
+		d.log.WarnContext(ctx, "failed to fetch plugin manifests", slog.Any("error", err))
+		return false
 	}
 
 	var discovered []DiscoveredGame
 	for gameID, info := range manifests {
+		if ctx.Err() != nil {
+			return false
+		}
 		pathTemplate, ok := info.DefaultPaths[runtime.GOOS]
 		if !ok || pathTemplate == "" {
 			continue
 		}
 
-		var bestExpanded string
-		var bestMatching int
-		if info.Unit == unitDirectory {
-			bestExpanded, bestMatching = d.tryDiscoverDirectoryUnitCandidates(pathTemplate, info)
-		} else {
-			bestExpanded, bestMatching = d.tryDiscoverCandidates(pathTemplate, info)
-		}
+		bestExpanded, bestMatching := d.tryDiscoverCandidates(ctx, pathTemplate, info)
 		if bestExpanded == "" {
 			continue
 		}
@@ -1046,104 +1106,19 @@ func (d *Daemon) discoverGames(ctx context.Context) {
 			ExcludeDirs:    game.ExcludeDirs,
 		}
 	}
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GamesDiscovered{GamesDiscovered: &pb.GamesDiscovered{
-		Games: pbGames,
-	}}})
-}
-
-// Keep the connection alive even when hashing an entire library takes
-// longer than the event loop heartbeat interval.
-func (d *Daemon) scanProgress(ctx context.Context) func() bool {
-	next := d.now().Add(heartbeatInterval)
-	return func() bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		if now := d.now(); !now.Before(next) {
-			d.sendHeartbeat(ctx)
-			next = now.Add(heartbeatInterval)
-		}
-		return true
-	}
-}
-
-// rescanQuiet re-parses files for an already-watched game without sending
-// discovery/scan/watch messages. Returns true if handled (dir was already
-// watched), false if the caller should fall through to a full scan.
-func (d *Daemon) rescanQuiet(
-	ctx context.Context, gameID string, cfg GameConfig,
-) bool {
-	dirs := resolveGlob(d.fs, cfg.SavePath, cfg.ExcludeDirs)
-
-	// Check if any resolved path is already watched.
-	d.mu.RLock()
-	anyWatched := false
-	for _, dir := range dirs {
-		if _, ok := d.watchedDirs[dir]; ok {
-			anyWatched = true
-			break
-		}
-	}
-	d.mu.RUnlock()
-
-	if !anyWatched {
+	if ctx.Err() != nil {
 		return false
 	}
-	progress := d.scanProgress(ctx)
-
-	for _, dir := range dirs {
-		entries, err := d.fs.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		matchingFiles := d.filterSaveFiles(entries, cfg.FileExtensions, cfg.FilePatterns, cfg.ExcludeSaves)
-		for _, fileName := range matchingFiles {
-			if !progress() {
-				return true
-			}
-			fullPath := filepath.Join(dir, fileName)
-			d.parseAndPush(ctx, gameID, fullPath, fileName, nil, true)
-		}
+	err = d.sendMessageReturningError(
+		ctx,
+		&pb.Message{Payload: &pb.Message_GamesDiscovered{GamesDiscovered: &pb.GamesDiscovered{
+			Games: pbGames,
+		}}},
+	)
+	if err != nil {
+		d.log.WarnContext(ctx, "failed to send discovery", slog.Any("error", err))
 	}
-	return true
-}
-
-// rescanQuietDirectoryUnit is rescanQuiet's counterpart for directory-unit
-// games: re-dispatches each already-watched save directory. The aggregate
-// dedup in dispatchDirectoryUnit suppresses any directory whose member
-// snapshot did not change, so a reconnect that finds nothing changed pushes
-// nothing.
-func (d *Daemon) rescanQuietDirectoryUnit(
-	ctx context.Context, gameID string, cfg GameConfig, info pluginmgr.PluginInfo,
-) bool {
-	dirs := resolveGlob(d.fs, cfg.SavePath, cfg.ExcludeDirs)
-
-	d.mu.RLock()
-	anyWatched := false
-	for _, dir := range dirs {
-		if _, ok := d.watchedDirs[dir]; ok {
-			anyWatched = true
-			break
-		}
-	}
-	d.mu.RUnlock()
-
-	if !anyWatched {
-		return false
-	}
-	progress := d.scanProgress(ctx)
-
-	for _, dir := range dirs {
-		if !progress() {
-			return true
-		}
-		if stat, statErr := d.fs.Stat(dir); statErr != nil || !stat.IsDir() {
-			continue
-		}
-		relPaths := d.directoryUnitMembers(dir, info.Members, cfg.ExcludeDirs)
-		d.dispatchDirectoryUnit(ctx, gameID, dir, relPaths, true)
-	}
-	return true
+	return err == nil
 }
 
 // matchesMember reports whether rel (a slash-separated file path relative to
@@ -1166,8 +1141,7 @@ func matchesMember(rel string, members []string) bool {
 	return false
 }
 
-// directoryUnitMembers returns nil for an incomplete traversal and a
-// non-nil empty slice for a complete traversal with no matching files.
+// directoryUnitMembers ignores incomplete directories during discovery.
 // It walks dir (respecting excludeDirs, matching the
 // daemon's existing case-insensitive exclude semantics) and returns the
 // sorted, slash-separated paths — relative to dir — of every file matching
@@ -1180,49 +1154,50 @@ func matchesMember(rel string, members []string) bool {
 // read and tar whatever it happens to point at, including a target outside
 // the save directory, silently pulling arbitrary host filesystem content
 // into a save's tar snapshot.
-func (d *Daemon) directoryUnitMembers(dir string, members, excludeDirs []string) []string {
-	matches := []string{}
-	var failed bool
-	var walk func(prefix string)
-	walk = func(prefix string) {
-		full := filepath.Join(dir, prefix)
-		entries, err := d.fs.ReadDir(full)
+func (d *Daemon) directoryUnitMembers(ctx context.Context, dir string, members, excludeDirs []string) []string {
+	matches, err := d.listMembers(ctx, dir, members, excludeDirs)
+	if err != nil {
+		return nil
+	}
+	return matches
+}
+
+func (d *Daemon) listMembers(ctx context.Context, dir string, members, excludeDirs []string) ([]string, error) {
+	var matches []string
+	pending := []string{""}
+	for len(pending) > 0 && ctx.Err() == nil {
+		last := len(pending) - 1
+		prefix := pending[last]
+		pending = pending[:last]
+		entries, err := d.fs.ReadDir(filepath.Join(dir, prefix))
 		if err != nil {
-			failed = true
-			return
+			return nil, &operationError{"list directory members", err}
 		}
 		for _, entry := range entries {
-			if entry.Type()&fs.ModeSymlink != 0 {
-				continue
+			if ctx.Err() != nil {
+				break
 			}
 			name := entry.Name()
-			rel := filepath.ToSlash(filepath.Join(prefix, name))
-			if entry.IsDir() {
-				if isExcludedDir(name, excludeDirs) {
-					continue
-				}
-				walk(filepath.Join(prefix, name))
-				continue
+			child := filepath.Join(prefix, name)
+			rel := filepath.ToSlash(child)
+			if entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 &&
+				!isExcludedDir(name, excludeDirs) && memberSubtree(rel, members) {
+				pending = append(pending, child)
 			}
-			if matchesMember(rel, members) {
+			if entry.Type().IsRegular() && matchesMember(rel, members) {
 				matches = append(matches, rel)
 			}
 		}
 	}
-	walk("")
-	if failed {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("listing directory members: %w", err)
 	}
 	sort.Strings(matches)
-	return matches
+	return matches, nil
 }
 
-// dirUnitMemberSizeCap rejects any single directory-unit member whose
-// content exceeds this many bytes: skipped with a logged warning rather than
-// aborting the whole snapshot. Mirrors the plugin-side parser's own
-// per-member cap (MAX_MEMBER_SIZE in
-// plugins/palworld/parser/src/tarball.rs) so an oversized member is dropped
-// on the producer side instead of merely failing the parser's bounded read.
+// Reject the complete unit if any member exceeds the parser's own
+// MAX_MEMBER_SIZE. A partial world cannot be an authoritative snapshot.
 const dirUnitMemberSizeCap = 64 * 1024 * 1024
 
 // dirUnitTotalSizeCap aborts building a directory unit's snapshot once the
@@ -1230,90 +1205,6 @@ const dirUnitMemberSizeCap = 64 * 1024 * 1024
 // Mirrors the parser's own aggregate cap (MAX_TOTAL_SIZE in
 // plugins/palworld/parser/src/tarball.rs).
 const dirUnitTotalSizeCap = 128 * 1024 * 1024
-
-// dirUnitMember is one successfully read directory-unit member: its path
-// relative to the save directory, its content, and the content's SHA-256.
-type dirUnitMember struct {
-	rel  string
-	data []byte
-	hash [32]byte
-}
-
-// readDirectoryUnitMembers reads and hashes each of relPaths (as returned by
-// directoryUnitMembers) under dir, retaining the bytes it reads so a
-// subsequent tar assembly (tarFromDirUnitMembers) never has to read a member
-// twice. It applies the two producer-side size caps mirrored from the
-// plugin parser (dirUnitMemberSizeCap, dirUnitTotalSizeCap) and tolerates
-// individual read failures: a directory unit is read live, racing the game
-// process that may still be writing one of its members, so a single
-// unreadable member is skipped with a logged warning rather than aborting
-// the whole snapshot. It aborts (returns an error) only when either the
-// running total exceeds dirUnitTotalSizeCap, or every candidate member
-// failed to read — a live race explains one bad member, never all of them.
-func (d *Daemon) readDirectoryUnitMembers(
-	ctx context.Context, dir string, relPaths []string,
-) ([]dirUnitMember, error) {
-	members := make([]dirUnitMember, 0, len(relPaths))
-	var total int64
-	for _, rel := range relPaths {
-		data, readErr := d.fs.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
-		if readErr != nil {
-			d.log.WarnContext(ctx, "directory-unit member unreadable, skipping",
-				slog.String("path", dir),
-				slog.String("member", rel),
-				slog.String("error", readErr.Error()),
-			)
-			continue
-		}
-		if int64(len(data)) > dirUnitMemberSizeCap {
-			d.log.WarnContext(ctx, "directory-unit member exceeds size cap, skipping",
-				slog.String("path", dir),
-				slog.String("member", rel),
-				slog.Int("size", len(data)),
-				slog.Int("cap", dirUnitMemberSizeCap),
-			)
-			continue
-		}
-		total += int64(len(data))
-		if total > dirUnitTotalSizeCap {
-			return nil, fmt.Errorf(
-				"directory unit %s exceeds total size cap of %d bytes", dir, dirUnitTotalSizeCap,
-			)
-		}
-		members = append(members, dirUnitMember{rel: rel, data: data, hash: sha256.Sum256(data)})
-	}
-	if len(relPaths) > 0 && len(members) == 0 {
-		return nil, fmt.Errorf("directory unit %s: no members could be read", dir)
-	}
-	return members, nil
-}
-
-// tarFromDirUnitMembers archives members into a POSIX ustar archive, one
-// entry per member named by its path relative to the save directory. members
-// must already be in deterministic sorted order — directoryUnitMembers sorts
-// the relative paths it returns, and readDirectoryUnitMembers preserves that
-// order.
-func tarFromDirUnitMembers(members []dirUnitMember) ([]byte, error) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	for _, member := range members {
-		hdr := &tar.Header{
-			Name: member.rel,
-			Mode: dirUnitTarFileMode,
-			Size: int64(len(member.data)),
-		}
-		if headerErr := tw.WriteHeader(hdr); headerErr != nil {
-			return nil, fmt.Errorf("tar header %s: %w", member.rel, headerErr)
-		}
-		if _, writeErr := tw.Write(member.data); writeErr != nil {
-			return nil, fmt.Errorf("tar write %s: %w", member.rel, writeErr)
-		}
-	}
-	if closeErr := tw.Close(); closeErr != nil {
-		return nil, fmt.Errorf("tar close: %w", closeErr)
-	}
-	return buf.Bytes(), nil
-}
 
 // aggregateHash reduces a directory unit's per-member content hashes to a
 // single SHA-256 over their deterministic serialization: each sorted
@@ -1346,437 +1237,26 @@ func aggregateHash(memberHashes map[string][32]byte) [32]byte {
 	return sha256.Sum256(buf.Bytes())
 }
 
-// Compare the member set and contents before building a tar. Only a full
-// read can establish membership. A partial archive could erase stored data.
-func (d *Daemon) dispatchDirectoryUnit(
-	ctx context.Context, gameID, dir string, relPaths []string, quiet bool,
-) {
-	d.mu.RLock()
-	excluded := isExcludedSave(filepath.Base(dir), d.cfg.Games[gameID].ExcludeSaves)
-	d.mu.RUnlock()
-	if excluded {
-		return
-	}
-	scan := d.beginScan(gameID, dir, true)
-	defer d.endScan(scan)
-	if relPaths == nil {
-		d.failedScan(scan)
-		return
-	}
-	if len(relPaths) == 0 {
-		d.mu.Lock()
-		if d.current(scan) {
-			d.forgetSave(dir)
-		}
-		d.mu.Unlock()
-		return
-	}
-	if d.skipRead(scan, relPaths, quiet) {
-		return
-	}
-	members, err := d.readDirectoryUnitMembers(ctx, dir, relPaths)
-	if err == nil && len(members) != len(relPaths) {
-		err = errors.New("incomplete directory unit")
-	}
-	if err != nil {
-		d.failedScan(scan)
-		d.log.ErrorContext(ctx, "failed to build directory-unit archive",
-			slog.String("game_id", gameID),
-			slog.String("path", dir),
-			slog.String("error", err.Error()),
-		)
-		return
-	}
-
-	memberHashes := make(map[string][32]byte, len(members))
-	for _, member := range members {
-		memberHashes[member.rel] = member.hash
-	}
-	if !d.verifyRead(scan, relPaths) || !d.prepareInput(scan, aggregateHash(memberHashes)) {
-		return
-	}
-
-	tarBytes, tarErr := tarFromDirUnitMembers(members)
-	if tarErr != nil {
-		d.failedScan(scan)
-		d.log.ErrorContext(ctx, "failed to build directory-unit archive",
-			slog.String("game_id", gameID),
-			slog.String("path", dir),
-			slog.String("error", tarErr.Error()),
-		)
-		return
-	}
-
-	d.runScan(ctx, scan, filepath.Base(dir), tarBytes, quiet)
-}
-
-func (d *Daemon) scanGame(
-	ctx context.Context, gameID string, cfg GameConfig, quiet bool,
-) {
-	if info, ok := d.pluginUnitInfo(ctx, gameID); isDirectoryUnit(info, ok) {
-		d.scanDirectoryUnitGame(ctx, gameID, cfg, info, quiet)
-		return
-	}
-
-	// On reconnect (quiet=true), skip straight to re-parsing files.
-	// The hash cache in pushState handles dedup; discovery/scan/watch
-	// messages are suppressed because we already sent them.
-	if quiet && d.rescanQuiet(ctx, gameID, cfg) {
-		return
-	}
-
-	displayName := d.gameName(ctx, gameID)
-	dirs := resolveGlob(d.fs, cfg.SavePath, cfg.ExcludeDirs)
-
-	d.log.InfoContext(
-		ctx,
-		"scanning game directory",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.String("path", cfg.SavePath),
-	)
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ScanStarted{ScanStarted: &pb.ScanStarted{
-		GameId: gameID,
-		Path:   cfg.SavePath,
-	}}})
-
-	allDirFiles, allMatchingFiles, validDirs := d.collectSaveFiles(
-		dirs, cfg.FileExtensions, cfg.FilePatterns, cfg.ExcludeSaves,
-	)
-
-	if validDirs == 0 {
-		d.log.WarnContext(
-			ctx,
-			"game directory not found",
-			slog.String("game_id", gameID),
-			slog.String("path", cfg.SavePath),
-		)
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameNotFound{GameNotFound: &pb.GameNotFound{
-			GameId:       gameID,
-			PathsChecked: dirs,
-		}}})
-		return
-	}
-
-	d.log.InfoContext(ctx, "save files found",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.Int("count", len(allMatchingFiles)),
-		slog.String("path", cfg.SavePath),
-	)
-
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ScanCompleted{ScanCompleted: &pb.ScanCompleted{
-		GameId:     gameID,
-		Path:       cfg.SavePath,
-		FilesFound: int32(len(allMatchingFiles)), // #nosec G115 -- bounded by filesystem limits
-		FileNames:  allMatchingFiles,
-	}}})
-
-	if len(allMatchingFiles) == 0 {
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameNotFound{GameNotFound: &pb.GameNotFound{
-			GameId:       gameID,
-			PathsChecked: dirs,
-		}}})
-		return
-	}
-
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameDetected{GameDetected: &pb.GameDetected{
-		GameId:    gameID,
-		Path:      cfg.SavePath,
-		SaveCount: int32(len(allMatchingFiles)), // #nosec G115 -- bounded by filesystem limits
-	}}})
-
-	// Watch each resolved directory that has matching files.
-	for _, df := range allDirFiles {
-		if watchErr := d.watcher.Add(df.dir); watchErr != nil {
-			continue
-		}
-		d.mu.Lock()
-		d.watchedDirs[df.dir] = gameID
-		d.mu.Unlock()
-	}
-
-	d.log.InfoContext(
-		ctx,
-		"watching game",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.String("path", cfg.SavePath),
-		slog.Int("file_count", len(allMatchingFiles)),
-	)
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_Watching{Watching: &pb.Watching{
-		GameId:         gameID,
-		Path:           cfg.SavePath,
-		FilesMonitored: int32(len(allMatchingFiles)), // #nosec G115 -- bounded by filesystem limits
-	}}})
-
-	for _, df := range allDirFiles {
-		for _, fileName := range df.files {
-			fullPath := filepath.Join(df.dir, fileName)
-			d.parseAndPush(ctx, gameID, fullPath, fileName, nil, false)
-		}
-	}
-}
-
-// scanDirectoryUnitGame is scanGame's counterpart for directory-unit
-// plugins. Each resolved default_paths directory containing at least one
-// Members match is itself one save (SaveCount counts directories, never
-// member files — see aggregateHash/dispatchDirectoryUnit for how a save's
-// contents are archived and deduplicated). Every such directory is watched
-// recursively (watcher.AddDirectoryUnit) so a nested member write (e.g.
-// under Players/) is coalesced into a single event addressed to the save
-// root, which handleFileEvent then routes back to this same dispatch path.
-func (d *Daemon) scanDirectoryUnitGame(
-	ctx context.Context, gameID string, cfg GameConfig, info pluginmgr.PluginInfo, quiet bool,
-) {
-	if quiet && d.rescanQuietDirectoryUnit(ctx, gameID, cfg, info) {
-		return
-	}
-
-	displayName := d.gameName(ctx, gameID)
-	dirs := resolveGlob(d.fs, cfg.SavePath, cfg.ExcludeDirs)
-
-	d.log.InfoContext(
-		ctx,
-		"scanning game directory",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.String("path", cfg.SavePath),
-	)
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ScanStarted{ScanStarted: &pb.ScanStarted{
-		GameId: gameID,
-		Path:   cfg.SavePath,
-	}}})
-
-	validDirs, saveDirs, saveDirMembers := d.resolveDirectoryUnitSaveDirs(dirs, info.Members, cfg.ExcludeDirs)
-
-	if validDirs == 0 {
-		d.log.WarnContext(
-			ctx,
-			"game directory not found",
-			slog.String("game_id", gameID),
-			slog.String("path", cfg.SavePath),
-		)
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameNotFound{GameNotFound: &pb.GameNotFound{
-			GameId:       gameID,
-			PathsChecked: dirs,
-		}}})
-		return
-	}
-
-	saveNames := make([]string, len(saveDirs))
-	for i, dir := range saveDirs {
-		saveNames[i] = filepath.Base(dir)
-	}
-
-	d.log.InfoContext(ctx, "save directories found",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.Int("count", len(saveDirs)),
-		slog.String("path", cfg.SavePath),
-	)
-
-	// A directory-unit save counts as exactly one save/file, regardless of
-	// how many member files it contains.
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ScanCompleted{ScanCompleted: &pb.ScanCompleted{
-		GameId:     gameID,
-		Path:       cfg.SavePath,
-		FilesFound: int32(len(saveDirs)), // #nosec G115 -- bounded by filesystem limits
-		FileNames:  saveNames,
-	}}})
-
-	if len(saveDirs) == 0 {
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameNotFound{GameNotFound: &pb.GameNotFound{
-			GameId:       gameID,
-			PathsChecked: dirs,
-		}}})
-		return
-	}
-
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_GameDetected{GameDetected: &pb.GameDetected{
-		GameId:    gameID,
-		Path:      cfg.SavePath,
-		SaveCount: int32(len(saveDirs)), // #nosec G115 -- bounded by filesystem limits
-	}}})
-
-	d.watchAndDispatchDirectoryUnits(ctx, gameID, displayName, cfg, saveDirs, saveDirMembers)
-}
-
-// resolveDirectoryUnitSaveDirs classifies the resolved candidate
-// directories: validDirs counts every one that exists, and saveDirs is the
-// subset that additionally contains at least one Members match — the
-// directories that are actually saves (see scanDirectoryUnitGame). It also
-// returns the member listing (directoryUnitMembers) it already walked for
-// each saveDir, keyed by directory, so watchAndDispatchDirectoryUnits can
-// thread it straight into dispatchDirectoryUnit instead of walking dir a
-// second time.
-func (d *Daemon) resolveDirectoryUnitSaveDirs(
-	dirs, members, excludeDirs []string,
-) (validDirs int, saveDirs []string, saveDirMembers map[string][]string) {
-	saveDirMembers = make(map[string][]string)
-	for _, dir := range dirs {
-		stat, statErr := d.fs.Stat(dir)
-		if statErr != nil || !stat.IsDir() {
-			continue
-		}
-		validDirs++
-		relPaths := d.directoryUnitMembers(dir, members, excludeDirs)
-		if len(relPaths) > 0 {
-			saveDirs = append(saveDirs, dir)
-			saveDirMembers[dir] = relPaths
-		}
-	}
-	return validDirs, saveDirs, saveDirMembers
-}
-
-// watchAndDispatchDirectoryUnits recursively watches every resolved save
-// directory (see watcher.AddDirectoryUnit) and dispatches its initial member
-// snapshot through the shared parseAndPush pipeline. saveDirMembers is the
-// per-directory member listing resolveDirectoryUnitSaveDirs already walked;
-// reusing it here avoids a redundant directoryUnitMembers walk immediately
-// after resolution.
-func (d *Daemon) watchAndDispatchDirectoryUnits(
-	ctx context.Context, gameID, displayName string, cfg GameConfig,
-	saveDirs []string, saveDirMembers map[string][]string,
-) {
-	for _, dir := range saveDirs {
-		if watchErr := d.watcher.AddDirectoryUnit(dir, cfg.ExcludeDirs); watchErr != nil {
-			continue
-		}
-		d.mu.Lock()
-		d.watchedDirs[dir] = gameID
-		d.mu.Unlock()
-	}
-
-	d.log.InfoContext(
-		ctx,
-		"watching game",
-		slog.String("game", displayName),
-		slog.String("game_id", gameID),
-		slog.String("path", cfg.SavePath),
-		slog.Int("save_count", len(saveDirs)),
-	)
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_Watching{Watching: &pb.Watching{
-		GameId:         gameID,
-		Path:           cfg.SavePath,
-		FilesMonitored: int32(len(saveDirs)), // #nosec G115 -- bounded by filesystem limits
-	}}})
-
-	for _, dir := range saveDirs {
-		d.dispatchDirectoryUnit(ctx, gameID, dir, saveDirMembers[dir], false)
-	}
-}
-
-// dirFiles pairs a directory path with the save file names found inside it.
-type dirFiles struct {
-	dir   string
-	files []string
-}
-
-// collectSaveFiles scans each directory for files matching the given extensions and patterns.
-// Returns the per-directory results, a flat list of all matching file names,
-// and the count of valid directories examined.
-func (d *Daemon) collectSaveFiles(dirs, extensions, patterns, excludeSaves []string) ([]dirFiles, []string, int) {
-	var result []dirFiles
-	var allFiles []string
-	validDirs := 0
-
-	for _, dir := range dirs {
-		info, err := d.fs.Stat(dir)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		validDirs++
-
-		entries, err := d.fs.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-
-		matching := d.filterSaveFiles(entries, extensions, patterns, excludeSaves)
-		if len(matching) > 0 {
-			result = append(result, dirFiles{dir: dir, files: matching})
-			allFiles = append(allFiles, matching...)
-		}
-	}
-
-	return result, allFiles, validDirs
-}
-
-func (d *Daemon) handleFileEvent(ctx context.Context, ev FileEvent) {
-	if ev.Op == FileRemove {
-		d.mu.Lock()
-		d.forgetSave(ev.Path)
-		d.mu.Unlock()
-		return
-	}
-
-	// Directory-unit events address the save root directly: the watcher
-	// coalesces every nested member change beneath a directory-unit root
-	// into one FileEvent for the root itself (see watcher.AddDirectoryUnit),
-	// so ev.Path IS the watched directory here — unlike a file-unit event,
-	// whose ev.Path is always a file inside the watched directory. Check
-	// this before the file-unit parent-directory lookup below; a genuine
-	// file-unit event can never collide with it, since ev.Path there is
-	// always a file whose parent (not itself) is the watched directory.
-	d.mu.RLock()
-	rootGameID, isRoot := d.watchedDirs[ev.Path]
-	d.mu.RUnlock()
-	if isRoot {
-		if info, ok := d.pluginUnitInfo(ctx, rootGameID); isDirectoryUnit(info, ok) {
-			d.mu.RLock()
-			gameCfg := d.cfg.Games[rootGameID]
-			d.mu.RUnlock()
-			relPaths := d.directoryUnitMembers(ev.Path, info.Members, gameCfg.ExcludeDirs)
-			d.dispatchDirectoryUnit(ctx, rootGameID, ev.Path, relPaths, false)
-			return
-		}
-	}
-
-	dir := filepath.Dir(ev.Path)
-	d.mu.RLock()
-	gameID, ok := d.watchedDirs[dir]
-	d.mu.RUnlock()
-	if !ok {
-		return
-	}
-	d.log.DebugContext(
-		ctx,
-		"file event",
-		slog.String("game_id", gameID),
-		slog.String("path", ev.Path),
-		slog.Int("op", int(ev.Op)),
-	)
-
-	d.mu.RLock()
-	gameCfg := d.cfg.Games[gameID]
-	d.mu.RUnlock()
-	fileName := filepath.Base(ev.Path)
-	ext := filepath.Ext(fileName)
-	if len(gameCfg.FileExtensions) > 0 && !matchesExtension(ext, gameCfg.FileExtensions) {
-		return
-	}
-	if len(gameCfg.FilePatterns) > 0 && !d.matchesPattern(fileName, gameCfg.FilePatterns) {
-		return
-	}
-	if isExcludedSave(fileName, gameCfg.ExcludeSaves) {
-		return
-	}
-
-	d.parseAndPush(ctx, gameID, ev.Path, fileName, ev.Data, false)
-}
-
 // parseAndPush reads the save file, runs the plugin, and pushes the result.
-// When preloadedData is non-nil (e.g. from the watcher's SHA-256 read), it is
+// When preloadedData is non-nil (e.g. a directory archive), it is
 // used directly, avoiding a redundant filesystem read.
 // When quiet is true (reconnect with unchanged files), ParseStarted and
 // ParseCompleted messages are suppressed.
 func (d *Daemon) parseAndPush(
 	ctx context.Context, gameID, fullPath, fileName string,
-	preloadedData []byte, quiet bool,
+	preloadedData []byte, quiet bool, expected ...uint64,
 ) {
 	scan := d.beginScan(gameID, fullPath, false)
+	if preloadedData != nil {
+		if info, err := d.fs.Stat(fullPath); err == nil {
+			scan.modified = info.ModTime()
+			scan.ranked = true
+		}
+	}
 	defer d.endScan(scan)
+	if len(expected) > 0 && scan.generation != expected[0] {
+		return
+	}
 	d.log.DebugContext(ctx, "parsing save file", slog.String("game_id", gameID), slog.String("file_name", fileName))
 
 	// Read before announcing: a file the scan listed but the game has since
@@ -1784,77 +1264,105 @@ func (d *Daemon) parseAndPush(
 	// nothing to parse — so it must not leave a dangling ParseStarted or a
 	// "read file: ... cannot find" ParseFailed behind.
 	saveBytes := preloadedData
-	if saveBytes == nil && d.skipRead(scan, nil, quiet) {
+	if saveBytes == nil && d.skipRead(ctx, scan, nil, quiet) {
 		return
 	}
 	if saveBytes == nil {
 		var err error
-		saveBytes, err = d.fs.ReadFile(fullPath)
-		if errors.Is(err, fs.ErrNotExist) {
-			d.mu.Lock()
-			if d.current(scan) {
-				d.forgetSave(fullPath)
-			}
-			d.mu.Unlock()
-			d.log.DebugContext(
-				ctx,
-				"save file vanished before read",
-				slog.String("game_id", gameID),
-				slog.String("file_name", fileName),
-			)
+		if !waitFileIO(ctx, func() { saveBytes, err = d.readPlain(ctx, fullPath) }) {
 			return
 		}
 		if err != nil {
-			d.failedScan(scan)
-			d.log.ErrorContext(
-				ctx,
-				"failed to read save file",
-				slog.String("game_id", gameID),
-				slog.String("file_name", fileName),
-				slog.String("error", err.Error()),
-			)
-			d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ParseFailed{ParseFailed: &pb.ParseFailed{
-				GameId:    gameID,
-				FileName:  fileName,
-				ErrorType: pb.ParseErrorType_PARSE_ERROR_TYPE_PARSE_ERROR,
-				Message:   fmt.Sprintf("read file: %v", err),
-			}}})
+			d.handleSlotReadError(ctx, scan, err)
 			return
 		}
 	}
-	if d.verifyRead(scan, nil) && d.prepareInput(scan, sha256.Sum256(saveBytes)) {
+	if ctx.Err() == nil && (preloadedData != nil || d.verifyRead(ctx, scan, nil)) &&
+		d.prepareInput(scan, sha256.Sum256(saveBytes)) {
 		d.runScan(ctx, scan, fileName, saveBytes, quiet)
 	}
 }
 
+func (d *Daemon) handleSlotReadError(ctx context.Context, scan *saveScan, err error) {
+	if errors.Is(err, fs.ErrNotExist) {
+		d.mu.Lock()
+		if d.current(scan) {
+			d.forgetSave(scan.key())
+		}
+		d.mu.Unlock()
+	} else {
+		d.failedRead(ctx, scan, err)
+	}
+}
+
+// A swappable runner must check the scan after selecting its module.
+// A check before lookup would race a successful plugin promotion.
+type swappableRunner interface {
+	RunIfCurrent(context.Context, string, string, []byte, func(string), func() bool) (*GameState, error)
+}
+
 func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, saveBytes []byte, quiet bool) {
-	gameID, fullPath := scan.gameID, scan.path
+	gameID, key := scan.gameID, scan.key()
+	ctx = context.WithValue(ctx, commandSession{}, scan.session)
 	if !quiet {
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ParseStarted{ParseStarted: &pb.ParseStarted{
+		d.sendScanMessage(ctx, scan, &pb.Message{Payload: &pb.Message_ParseStarted{ParseStarted: &pb.ParseStarted{
 			GameId:   gameID,
 			FileName: fileName,
 		}}})
 	}
 
+	// A callback still waiting to send when Run times out must not
+	// publish progress after the terminal notice for this scan.
+	statusCtx, stopStatus := context.WithCancel(ctx)
 	onStatus := func(message string) {
-		if quiet {
+		if quiet || statusCtx.Err() != nil {
 			return
 		}
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_PluginStatus{PluginStatus: &pb.PluginStatus{
+		d.sendScanMessage(statusCtx, scan, &pb.Message{Payload: &pb.Message_PluginStatus{PluginStatus: &pb.PluginStatus{
 			GameId:   gameID,
 			FileName: fileName,
 			Message:  message,
 		}}})
 	}
 
-	state, err := d.runner.Run(ctx, gameID, fileName, saveBytes, onStatus)
+	current := func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return d.current(scan)
+	}
+	var state *GameState
+	var err error
+	if runner, ok := d.runner.(swappableRunner); ok {
+		state, err = runner.RunIfCurrent(ctx, gameID, fileName, saveBytes, onStatus, current)
+	} else {
+		if !current() {
+			stopStatus()
+			return
+		}
+		state, err = d.runner.Run(ctx, gameID, fileName, saveBytes, onStatus)
+	}
+	stopStatus()
+	if !current() {
+		return
+	}
 	var cache *sectionHashCache
-	var sections []*pb.GameSection
+	var push *parsedSnapshot
 	if err == nil {
-		cache, sections, err = buildSnapshot(scan, state)
+		cache, push, err = d.buildSnapshot(scan, state)
 	}
 	if err != nil {
-		d.failedScan(scan)
+		if errors.Is(err, errTooManySections) || errors.Is(err, errDataTooLarge) ||
+			errors.Is(err, ErrPluginResultTooLarge) {
+			d.mu.Lock()
+			if d.current(scan) {
+				d.forgetPending(key)
+				delete(d.lastPushedSectionHashes, key)
+				d.pending[key] = &pendingSave{scan: scan, problem: err.Error(), rejected: true}
+			}
+			d.mu.Unlock()
+		} else {
+			d.failedScan(scan)
+		}
 		d.handleParseFailure(ctx, scan, fileName, err)
 		return
 	}
@@ -1863,37 +1371,34 @@ func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, s
 		d.mu.Unlock()
 		return
 	}
-	delete(d.parseFailures, fullPath)
-	identity := d.resolveIdentity(fullPath, state.Identity)
+	delete(d.parseFailures, key)
+	identity := d.resolveIdentity(key, state.Identity)
 	cache.saveName = identity.SaveName
-	cache.identity.Name = identity.SaveName
+	push.Identity.Name = identity.SaveName
 	d.mu.Unlock()
 
 	if !quiet {
-		d.log.InfoContext(
-			ctx,
-			"parse completed",
-			slog.String("game", d.gameName(ctx, gameID)),
-			slog.String("game_id", gameID),
-			slog.String("file_name", fileName),
-			slog.String("summary", state.Summary),
-			slog.Int("sections_count", len(state.Sections)),
-		)
-		d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ParseCompleted{ParseCompleted: &pb.ParseCompleted{
+		d.log.InfoContext(ctx, "parse completed")
+		d.sendScanMessage(ctx, scan, &pb.Message{Payload: &pb.Message_ParseCompleted{ParseCompleted: &pb.ParseCompleted{
 			GameId:        gameID,
 			FileName:      fileName,
-			Identity:      cache.identity,
+			Identity:      push.Identity,
 			Summary:       state.Summary,
 			SectionsCount: int32(len(state.Sections)), // #nosec G115 -- bounded by game limits
 		}}})
 	}
 
-	d.pushState(ctx, scan, cache, sections)
+	d.pushState(ctx, scan, cache, push)
 }
 
 func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileName string, err error) {
-	gameID, fullPath := scan.gameID, scan.path
+	gameID, key := scan.gameID, scan.key()
 	errorType := "PARSE_ERROR_TYPE_PARSE_ERROR"
+	message := "Parse failed. Check for plugin updates and retry."
+	if errors.Is(err, ErrPluginResultTooLarge) {
+		errorType = PluginErrorTypeResourceLimit
+		message = ErrPluginResultTooLarge.Error() + ". Check for plugin updates."
+	}
 	if pluginErr, ok := errors.AsType[*PluginError](err); ok {
 		errorType = pluginErr.Type
 	}
@@ -1901,10 +1406,10 @@ func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileNam
 		gameID:      gameID,
 		contentHash: scan.input,
 		errorType:   toParseErrorType(errorType),
-		message:     err.Error(),
+		messageHash: sha256.Sum256([]byte(err.Error())),
 	}
 	d.mu.Lock()
-	previous, ok := d.parseFailures[fullPath]
+	previous, ok := d.parseFailures[key]
 	d.mu.Unlock()
 	if ok && previous.gameID == gameID && previous == failure {
 		d.log.DebugContext(
@@ -1920,11 +1425,14 @@ func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileNam
 		"plugin parse failed",
 		slog.String("game_id", gameID),
 		slog.String("file_name", fileName),
-		slog.String("error_type", errorType),
-		slog.String("error", err.Error()),
+		slog.String("error_type", strings.ToLower(strings.TrimPrefix(failure.errorType.String(), "PARSE_ERROR_TYPE_"))),
+		slog.Any("error", err),
 	)
 	msg := &pb.Message{Payload: &pb.Message_ParseFailed{ParseFailed: &pb.ParseFailed{
-		GameId: gameID, FileName: fileName, ErrorType: failure.errorType, Message: err.Error(),
+		GameId:    gameID,
+		FileName:  fileName,
+		ErrorType: failure.errorType,
+		Message:   message,
 	}}}
 	d.mu.RLock()
 	current := d.current(scan)
@@ -1932,14 +1440,12 @@ func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileNam
 	if !current {
 		return
 	}
-	if sendErr := d.sendMessageReturningError(ctx, msg); sendErr == nil {
+	if d.sendScanMessage(ctx, scan, msg) {
 		d.mu.Lock()
 		if d.current(scan) {
-			d.parseFailures[fullPath] = failure
+			d.parseFailures[key] = failure
 		}
 		d.mu.Unlock()
-	} else {
-		d.log.WarnContext(ctx, "failed to send message", slog.String("error", sendErr.Error()))
 	}
 }
 
@@ -1953,7 +1459,7 @@ func (d *Daemon) handleParseFailure(ctx context.Context, scan *saveScan, fileNam
 // non-empty saveName, so a substituted or fallback name can never overwrite
 // a real remembered name.
 // Caller holds d.mu.
-func (d *Daemon) resolveIdentity(filePath string, identity Identity) Identity {
+func (d *Daemon) resolveIdentity(filePath gamePath, identity Identity) Identity {
 	if identity.SaveName != "" {
 		d.lastKnownSaveNames[filePath] = identity.SaveName
 		return identity
@@ -1966,50 +1472,77 @@ func (d *Daemon) resolveIdentity(filePath string, identity Identity) Identity {
 	return identity
 }
 
-func (d *Daemon) handleCommand(ctx context.Context, data []byte) {
+func (d *Daemon) handleFrame(ctx context.Context, frame wsconn.Frame) {
 	var msg pb.Message
-	if err := proto.Unmarshal(data, &msg); err != nil {
-		d.log.WarnContext(ctx, "failed to unmarshal command", slog.String("error", err.Error()))
+	if err := proto.Unmarshal(frame.Data, &msg); err != nil {
+		d.log.WarnContext(ctx, "failed to unmarshal command", slog.Any("error", err))
 		return
 	}
 
+	d.dispatchCommand(ctx, frame.Session, &msg)
+}
+
+// Bind command responses to the issuing socket, including messages produced
+// by helpers that may wait for filesystem or plugin work.
+type commandSession struct{}
+
+func (d *Daemon) dispatchCommand(ctx context.Context, session uint64, msg *pb.Message) {
+	if session != d.socketSession() || ctx.Err() != nil {
+		return
+	}
+	ctx = context.WithValue(ctx, commandSession{}, session)
 	switch cmd := msg.Payload.(type) {
 	case *pb.Message_ConfigUpdate:
-		d.handleConfigUpdate(ctx, cmd.ConfigUpdate)
+		d.queuePath(ctx, &pathCommand{session: session, update: cmd.ConfigUpdate})
 	case *pb.Message_RescanGame:
-		d.mu.RLock()
-		gameCfg, ok := d.cfg.Games[cmd.RescanGame.GameId]
-		d.mu.RUnlock()
-		if ok && gameCfg.Enabled {
-			d.resetPending(cmd.RescanGame.GameId)
-			d.scanGame(ctx, cmd.RescanGame.GameId, gameCfg, false)
-		}
+		d.queuePath(ctx, &pathCommand{session: session, rescan: cmd.RescanGame})
 	case *pb.Message_TestPath:
-		d.handleTestPath(ctx, cmd.TestPath.GameId, cmd.TestPath.Path)
+		d.queuePath(ctx, &pathCommand{session: session, probe: cmd.TestPath})
 	case *pb.Message_DiscoverGames:
-		d.discoverGames(ctx)
+		d.requestDiscovery(ctx, false)
 	case *pb.Message_PushSaveResult:
+		if len(d.paths) > 0 && cmd.PushSaveResult.Error == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {
+			d.deferRestore(cmd.PushSaveResult)
+		}
 		d.handlePushSaveResult(ctx, cmd.PushSaveResult)
 	case *pb.Message_SourceUpdateAvailable:
-		// Server-pushed updates only contain daemon info.
-		// The tray will update on the next poll-based manifest check.
-		info := &UpdateInfo{
-			Version:      cmd.SourceUpdateAvailable.Version,
-			URL:          cmd.SourceUpdateAvailable.Url,
-			SignatureURL: cmd.SourceUpdateAvailable.SignatureUrl,
-			SHA256:       cmd.SourceUpdateAvailable.Sha256,
-		}
-		d.applyDaemonUpdate(ctx, &CheckResult{Daemon: info})
+		// Push is a wake-up signal only. The signed manifest selects both binaries.
+		d.startCheck(ctx, cmd.SourceUpdateAvailable)
+
 	case *pb.Message_PluginAvailable:
-		d.handlePluginAvailable(ctx, cmd.PluginAvailable)
-	case *pb.Message_SourceLinked:
-		d.handleSourceLinked(ctx)
-	case *pb.Message_RefreshLinkCodeResult:
-		d.handleRefreshLinkCodeResult(ctx, cmd.RefreshLinkCodeResult)
+		d.enqueueNotice(ctx, cmd.PluginAvailable)
+	case *pb.Message_SourceLinked, *pb.Message_RefreshLinkCodeResult:
+		d.handlePairingCommand(ctx, session, msg)
 	}
 }
 
+func (d *Daemon) rescanEnrolled(ctx context.Context, session uint64, id string) {
+	// Fold explicit retries into a pending first scan. Bypassing readiness
+	// would register the offered contract before its parser has loaded.
+	if pending := d.readiness.waiting[id]; pending != nil && pending.session == session {
+		pending.reset, pending.quiet = true, false
+		return
+	}
+	d.mu.RLock()
+	cfg := d.cfg.Games[id]
+	d.mu.RUnlock()
+	if !cfg.Enabled {
+		return
+	}
+	req := &scanRequest{cfg: cfg, reset: true, session: session}
+	if d.needsPluginRetry(id) {
+		d.readiness.waiting[id] = req
+		d.enqueueReadiness(ctx, id, req)
+		return
+	}
+	d.requestScan(ctx, id, *req)
+}
+
 func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvailable) {
+	if !d.acquirePlugins(ctx) {
+		return
+	}
+	defer d.releasePlugins()
 	if d.plugins == nil {
 		d.log.WarnContext(ctx, "received PluginAvailable but no plugin manager configured",
 			slog.String("game_id", msg.GameId))
@@ -2021,11 +1554,12 @@ func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvaila
 		slog.String("version", msg.Version),
 	)
 
-	activated, err := d.plugins.ActivateAvailable(ctx, msg.GameId, msg.Version)
+	txn, published := d.pluginTransaction(ctx)
+	activated, err := d.plugins.ActivateAvailable(txn, msg.GameId, msg.Version)
 	if err != nil {
 		d.log.ErrorContext(ctx, "failed to download plugin",
 			slog.String("game_id", msg.GameId),
-			slog.String("error", err.Error()),
+			slog.Any("error", err),
 		)
 		d.sendMessage(ctx, &pb.Message{
 			Payload: &pb.Message_PluginDownloadFailed{PluginDownloadFailed: &pb.PluginDownloadFailed{
@@ -2039,49 +1573,104 @@ func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvaila
 	if activated == "" {
 		return
 	}
-	d.pluginActivated(ctx, pluginmgr.Activation{GameID: msg.GameId, Version: activated})
+	d.pluginActivated(ctx, pluginmgr.Activation{GameID: msg.GameId, Version: activated}, published)
 	d.resetPluginTimer()
 }
 
-func (d *Daemon) handleSourceLinked(ctx context.Context) {
-	d.mu.Lock()
-	d.linked = true
-	d.linkCode = ""
-	d.linkExpiry = time.Time{}
+// The socket may have changed during decode or while waiting for d.mu.
+// Publish the daemon and local API state together. Rescans and logs can
+// block and must run outside both the session guard and the daemon lock.
+func (d *Daemon) handlePairingCommand(ctx context.Context, session uint64, msg *pb.Message) {
+	var rescan, confirmed bool
+	var offered time.Time
+	commit := func() {
+		d.beginLinkSessionLocked(session, false)
+		switch cmd := msg.Payload.(type) {
+		case *pb.Message_SourceLinked:
+			if !d.awaitingUnlink {
+				rescan = d.confirmLink(cmd.SourceLinked.GetUserUuid())
+				confirmed = true
+			}
+		case *pb.Message_RefreshLinkCodeResult:
+			rescan, offered = d.acceptLinkCode(cmd.RefreshLinkCodeResult)
+		}
+	}
+	d.lockDelivery()
+	if ctx.Err() == nil {
+		d.withSession(session, commit)
+	}
 	d.mu.Unlock()
 
-	d.log.InfoContext(ctx, "source linked to user")
-	if d.linkCB.OnLinked != nil {
-		d.linkCB.OnLinked()
+	if rescan {
+		d.rescanSession(ctx)
+	}
+	if confirmed {
+		d.log.InfoContext(ctx, "source linked to user")
+	} else if !offered.IsZero() {
+		d.log.InfoContext(ctx, "link code received", slog.Time("expires_at", offered))
 	}
 }
 
-func (d *Daemon) handleRefreshLinkCodeResult(ctx context.Context, result *pb.RefreshLinkCodeResult) {
-	var expiresAt time.Time
-	if result.ExpiresAt != nil {
-		expiresAt = result.ExpiresAt.AsTime()
+// confirmLink requires d.mu and reports whether to rescan for a new account.
+func (d *Daemon) confirmLink(user string) bool {
+	changed := !d.sessionLinked || d.sessionUser != user
+	if changed {
+		// A pending socket's first confirmation may follow its own config.
+		if d.linked {
+			d.enrollmentGeneration++
+		}
+		if d.sessionLinked {
+			d.configPending = true
+		}
+		d.resetSession()
+		d.sessionLinked, d.sessionUser = true, user
 	}
+	d.linked = true
+	d.linkCode = ""
+	d.linkExpiry = time.Time{}
+	if d.linkCB.OnLinked != nil {
+		d.linkCB.OnLinked()
+	}
+	d.wakeRepair()
+	return d.resumeDelivery(changed)
+}
 
-	d.mu.Lock()
+// acceptLinkCode requires d.mu and returns the rescan decision and the
+// deadline of any newly published code.
+func (d *Daemon) acceptLinkCode(result *pb.RefreshLinkCodeResult) (bool, time.Time) {
+	if result.GetLinkCode() == "" || !result.GetExpiresAt().IsValid() {
+		return false, time.Time{}
+	}
+	expiry := result.ExpiresAt.AsTime()
+	// Confirmation wins over delayed refresh results. RequestUnlink
+	// explicitly returns to pending before sending the account change.
+	if d.linked || expiry.Before(d.linkExpiry) {
+		return false, time.Time{}
+	}
+	// Even a late first reply establishes an unlinked source. Retain
+	// only its deadline so the heartbeat retries RefreshLinkCode.
+	rescan := d.sessionLinked || d.awaitingUnlink
+	d.awaitingUnlink = false
+	if rescan {
+		// Invalidate work admitted while an explicit unlink was in flight too.
+		d.resetSession()
+		d.sessionLinked, d.sessionUser = false, ""
+	}
+	d.linkExpiry = expiry
+	rescan = d.resumeDelivery(rescan)
+	if !expiry.After(time.Now()) {
+		d.linkCode = ""
+		if d.linkCB.OnPending != nil {
+			d.linkCB.OnPending()
+		}
+		return rescan, time.Time{}
+	}
 	d.linkCode = result.LinkCode
-	d.linkExpiry = expiresAt
-	d.mu.Unlock()
-
-	d.log.InfoContext(ctx, "link code received",
-		slog.Time("expires_at", expiresAt),
-	)
-
 	if d.linkCB.OnLinkCode != nil {
-		d.linkCB.OnLinkCode(result.LinkCode, expiresAt)
+		d.linkCB.OnLinkCode(d.linkCode, expiry)
 	}
-
-	// Deliver to any synchronous waiter (e.g. repair endpoint).
-	// Non-blocking: pendingLinkCode is buffered(1) with a single consumer
-	// (RequestUnlink). If no waiter exists, the result is silently dropped.
-	select {
-	case d.pendingLinkCode <- linkCodeResult{Code: result.LinkCode, ExpiresAt: expiresAt}:
-	default:
-	}
+	d.wakeRepair()
+	return rescan, expiry
 }
 
 func (d *Daemon) sendShutdown(ctx context.Context) {
@@ -2119,6 +1708,7 @@ func (d *Daemon) maybeRefreshLinkCode(ctx context.Context) {
 
 // configGameResult is the per-game result of applying a ConfigUpdate.
 type configGameResult struct {
+	refused      bool
 	Success      bool   `json:"success"`
 	Error        string `json:"error"`
 	ResolvedPath string `json:"resolvedPath"`
@@ -2144,33 +1734,6 @@ func defaultSaveRoots() []string {
 	return roots
 }
 
-// storeGameCfg atomically replaces the config for gameID, returning the
-// previous config and whether it existed.
-func (d *Daemon) storeGameCfg(gameID string, cfg GameConfig) (GameConfig, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	old, existed := d.cfg.Games[gameID]
-	if len(cfg.ExcludeSaves) > 0 {
-		for path, scan := range d.scans {
-			if scan.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
-				d.forgetSave(path)
-			}
-		}
-		for path, ack := range d.lastPushedSectionHashes {
-			if ack.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
-				d.forgetSave(path)
-			}
-		}
-		for path, pending := range d.pending {
-			if pending.scan.gameID == gameID && isExcludedSave(filepath.Base(path), cfg.ExcludeSaves) {
-				d.forgetSave(path)
-			}
-		}
-	}
-	d.cfg.Games[gameID] = cfg
-	return old, existed
-}
-
 // refuseDisallowedSavePath returns a refusal result (and refused=true) when a
 // resolved SavePath escapes the local save-root allowlist (finding 4.3 / R12).
 func (d *Daemon) refuseDisallowedSavePath(
@@ -2184,6 +1747,7 @@ func (d *Daemon) refuseDisallowedSavePath(
 		slog.String("path", resolvedPath),
 	)
 	return configGameResult{
+		refused:      true,
 		Error:        "save path outside allowed roots",
 		ResolvedPath: resolvedPath,
 	}, true
@@ -2201,7 +1765,10 @@ func (d *Daemon) saveRootAllowed(path string) bool {
 	if err != nil {
 		return false
 	}
-	resolved := d.resolveDeepest(abs)
+	return d.resolvedAllowed(d.resolveDeepest(abs))
+}
+
+func (d *Daemon) resolvedAllowed(resolved string) bool {
 	for _, root := range d.allowedSaveRoots {
 		rc, absErr := filepath.Abs(filepath.Clean(root))
 		if absErr != nil {
@@ -2248,42 +1815,77 @@ func (d *Daemon) resolveDeepest(abs string) string {
 	}
 }
 
-// buildGameResult checks if a resolved path is a valid directory.
-func (d *Daemon) buildGameResult(resolvedPath string, excludeDirs []string) configGameResult {
-	dirs := resolveGlob(d.fs, resolvedPath, excludeDirs)
-	for _, dir := range dirs {
-		info, err := d.fs.Stat(dir)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		// At least one resolved directory exists.
-		return configGameResult{Success: true, ResolvedPath: resolvedPath}
+func (d *Daemon) applyConfig(ctx context.Context, cmd *pathCommand) {
+	d.log.InfoContext(ctx, "config update received", slog.Int("game_count", len(cmd.update.Games)))
+	next := cmd.next
+	previous, ok := d.commitEnrollment(ctx, cmd)
+	if !ok {
+		return
 	}
-	return configGameResult{Error: fmt.Sprintf("path not found: %s", resolvedPath), ResolvedPath: resolvedPath}
+	if d.cachedSource != d.cfg.SourceUUID {
+		d.persistEnrollment(ctx)
+	}
+	for id, old := range previous {
+		if game, present := next[id]; !present || old.Enabled && !sameConfig(old, game) {
+			d.unwatchGame(ctx, id)
+		}
+	}
+	// An identical full update can be the missing enrollment confirmation.
+	// Changed games get their own readiness checks below.
+	if d.confirmEnrollment(cmd.session) {
+		d.rescanSession(ctx)
+	}
+	d.prepareEnrollment(ctx, cmd.session, previous, cmd, false)
 }
 
-func (d *Daemon) handleConfigUpdate(
-	ctx context.Context, update *pb.ConfigUpdate,
-) {
-	d.log.InfoContext(ctx, "config update received", slog.Int("game_count", len(update.Games)))
+func (d *Daemon) sendConfigResult(ctx context.Context, results map[string]configGameResult) {
+	pbResults := make(map[string]*pb.GameConfigResult, len(results))
+	for gameID, result := range results {
+		if !result.refused && d.needsPluginRetry(gameID) {
+			result.Success, result.Error = false, pluginDownloadFailedMessage
+		} else if result.Success {
+			result = d.coverageResult(gameID, result)
+		}
+		pbResults[gameID] = &pb.GameConfigResult{
+			Success:      result.Success,
+			Error:        result.Error,
+			ResolvedPath: result.ResolvedPath,
+		}
+	}
+	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ConfigResult{ConfigResult: &pb.ConfigResult{
+		Results: pbResults,
+	}}})
+}
 
-	d.removeStaleGames(ctx, update.Games)
-
+func (d *Daemon) resolveEnrollment(
+	ctx context.Context, session uint64, update *pb.ConfigUpdate,
+) (map[string]GameConfig, map[string]configGameResult) {
+	// This is a full replacement. Resolve enabled paths before committing even
+	// the removals, since a reconnect can retire the command during any Stat.
+	next := make(map[string]GameConfig, len(update.Games))
 	results := make(map[string]configGameResult, len(update.Games))
-
 	for gameID, newGame := range update.Games {
-		resolvedPath := d.resolveFirstValid(newGame.SavePath, newGame.ExcludeDirs)
-
-		// Defense-in-depth: a compromised server must not point SavePath at
-		// arbitrary local files (read + upload). Refuse any game whose
-		// resolved path escapes the local save-root allowlist; never store,
-		// scan, or watch it (finding 4.3 / R12).
+		if ctx.Err() != nil || session != d.socketSession() {
+			return nil, nil
+		}
+		if !newGame.GetEnabled() {
+			next[gameID] = GameConfig{}
+			continue
+		}
+		resolvedPath, found := d.resolveFirstValid(ctx, newGame.SavePath, newGame.ExcludeDirs)
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		if res, refused := d.refuseDisallowedSavePath(ctx, gameID, resolvedPath); refused {
 			results[gameID] = res
 			continue
 		}
-
-		gameCfg := GameConfig{
+		result := configGameResult{Success: found, ResolvedPath: resolvedPath}
+		if !found {
+			result.Error = fmt.Sprintf("path not found: %s", resolvedPath)
+		}
+		results[gameID] = result
+		next[gameID] = GameConfig{
 			SavePath:       resolvedPath,
 			Enabled:        newGame.Enabled,
 			FileExtensions: newGame.FileExtensions,
@@ -2291,188 +1893,58 @@ func (d *Daemon) handleConfigUpdate(
 			ExcludeDirs:    newGame.ExcludeDirs,
 			ExcludeSaves:   newGame.ExcludeSaves,
 		}
+	}
+	return next, results
+}
 
-		oldCfg, existed := d.storeGameCfg(gameID, gameCfg)
-
-		switch {
-		case !newGame.Enabled:
-			d.log.InfoContext(
-				ctx,
-				"game disabled",
-				slog.String("game", d.gameName(ctx, gameID)),
-				slog.String("game_id", gameID),
-			)
-			if existed {
-				d.unwatchGame(ctx, oldCfg.SavePath)
-			}
-			results[gameID] = configGameResult{Success: true}
-		case !existed || !oldCfg.Enabled:
-			d.log.InfoContext(
-				ctx,
-				"new game configured",
-				slog.String("game", d.gameName(ctx, gameID)),
-				slog.String("game_id", gameID),
-				slog.String("save_path", resolvedPath),
-				slog.Bool("enabled", newGame.Enabled),
-			)
-			if !d.ensurePluginReady(ctx, gameID) {
-				d.mu.Lock()
-				delete(d.cfg.Games, gameID)
-				d.mu.Unlock()
-				results[gameID] = configGameResult{Error: pluginDownloadFailedMessage, ResolvedPath: resolvedPath}
-				continue
-			}
-			d.scanGame(ctx, gameID, gameCfg, false)
-			results[gameID] = d.buildGameResult(resolvedPath, gameCfg.ExcludeDirs)
-		case oldCfg.SavePath != resolvedPath:
-			d.log.InfoContext(
-				ctx,
-				"game path changed",
-				slog.String("game", d.gameName(ctx, gameID)),
-				slog.String("game_id", gameID),
-				slog.String("old_path", oldCfg.SavePath),
-				slog.String("new_path", resolvedPath),
-			)
-			d.unwatchGame(ctx, oldCfg.SavePath)
-			if !d.ensurePluginReady(ctx, gameID) {
-				d.mu.Lock()
-				delete(d.cfg.Games, gameID)
-				d.mu.Unlock()
-				results[gameID] = configGameResult{Error: pluginDownloadFailedMessage, ResolvedPath: resolvedPath}
-				continue
-			}
-			d.scanGame(ctx, gameID, gameCfg, false)
-			results[gameID] = d.buildGameResult(resolvedPath, gameCfg.ExcludeDirs)
-		default:
-			// No change needed — game already configured with same path.
-			results[gameID] = configGameResult{Success: true, ResolvedPath: resolvedPath}
+// Commit all games at one socket generation. Hold the transport lock only
+// for the map swap. d.mu keeps the new map and invalidations indivisible to
+// workers, and all filesystem and watcher operations run outside both locks.
+func (d *Daemon) commitEnrollment(ctx context.Context, cmd *pathCommand) (map[string]GameConfig, bool) {
+	d.lockDelivery()
+	defer d.mu.Unlock()
+	if cmd.generation != d.enrollmentGeneration || d.awaitingUnlink {
+		return nil, false
+	}
+	next, requested := cmd.next, cmd.update.GetGames()
+	previous := d.cfg.Games
+	for id, old := range previous {
+		if _, present := next[id]; !present && requested[id] != nil && !d.configPending && !d.linkPending {
+			// An invalid replacement path retains the prior safe configuration.
+			next[id] = old
 		}
 	}
-
-	pbResults := make(map[string]*pb.GameConfigResult, len(results))
-	for gameID, r := range results {
-		pbResults[gameID] = &pb.GameConfigResult{
-			Success:      r.Success,
-			Error:        r.Error,
-			ResolvedPath: r.ResolvedPath,
+	if ctx.Err() != nil || !d.withSession(cmd.session, func() { d.cfg.Games = next }) {
+		return nil, false
+	}
+	for id, old := range previous {
+		if game, present := next[id]; !present || !sameConfig(old, game) {
+			d.invalidateGame(id)
+			delete(d.unready, id)
+			d.cachedSource = ""
 		}
 	}
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ConfigResult{ConfigResult: &pb.ConfigResult{
-		Results: pbResults,
-	}}})
+	maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return !next[r.Game].Enabled })
+	if len(previous) != len(next) {
+		d.cachedSource = ""
+	}
+	return previous, true
+}
 
+func (d *Daemon) persistEnrollment(ctx context.Context) {
+	d.cachedSource = ""
+	if d.configDir == "" || d.cfg.SourceUUID == "" {
+		return
+	}
 	d.mu.RLock()
 	games := make(map[string]GameConfig, len(d.cfg.Games))
 	maps.Copy(games, d.cfg.Games)
 	d.mu.RUnlock()
-	if err := saveConfigCache(d.configDir, games); err != nil {
-		d.log.WarnContext(ctx, "failed to save config cache", slog.String("error", err.Error()))
+	if err := saveConfigCache(d.configDir, d.cfg.SourceUUID, games); err != nil {
+		d.log.WarnContext(ctx, "failed to save config cache", slog.Any("error", err))
+		return
 	}
-}
-
-func (d *Daemon) removeStaleGames(ctx context.Context, newGames map[string]*pb.GameConfig) {
-	newGameIDs := make(map[string]bool, len(newGames))
-	for gameID := range newGames {
-		newGameIDs[gameID] = true
-	}
-
-	d.mu.Lock()
-	var stale []struct {
-		gameID   string
-		savePath string
-	}
-	for gameID, oldCfg := range d.cfg.Games {
-		if !newGameIDs[gameID] {
-			stale = append(stale, struct {
-				gameID   string
-				savePath string
-			}{gameID, oldCfg.SavePath})
-		}
-	}
-	for _, s := range stale {
-		delete(d.cfg.Games, s.gameID)
-	}
-	d.mu.Unlock()
-
-	for _, s := range stale {
-		d.unwatchGame(ctx, s.savePath)
-	}
-}
-
-func (d *Daemon) unwatchGame(ctx context.Context, savePath string) {
-	dirs := resolveGlob(d.fs, savePath, nil)
-
-	d.mu.Lock()
-	// A removed directory can no longer be found by expanding the old
-	// glob. Retire its outstanding pushes and watcher registration too.
-	if hasGlobMeta(savePath) {
-		for dir := range d.watchedDirs {
-			if match, err := filepath.Match(savePath, dir); err == nil && match {
-				dirs = append(dirs, dir)
-			}
-		}
-	}
-	var toRemove []string
-	for _, dir := range dirs {
-		if _, ok := d.watchedDirs[dir]; ok {
-			delete(d.watchedDirs, dir)
-			toRemove = append(toRemove, dir)
-		}
-	}
-
-	d.evictUnwatchedPathCaches(dirs)
-	d.mu.Unlock()
-
-	for _, dir := range toRemove {
-		if removeErr := d.watcher.Remove(dir); removeErr != nil {
-			d.log.DebugContext(
-				ctx,
-				"watcher remove failed",
-				slog.String("save_path", dir),
-				slog.String("error", removeErr.Error()),
-			)
-		}
-	}
-}
-
-// evictUnwatchedPathCaches removes per-file state for the supplied
-// directories. Caller holds d.mu.
-func (d *Daemon) evictUnwatchedPathCaches(dirs []string) {
-	for filePath := range d.lastPushedSectionHashes {
-		if pathInDirectories(filePath, dirs) {
-			delete(d.lastPushedSectionHashes, filePath)
-		}
-	}
-	for filePath := range d.lastKnownSaveNames {
-		if pathInDirectories(filePath, dirs) {
-			delete(d.lastKnownSaveNames, filePath)
-		}
-	}
-	for filePath := range d.parseFailures {
-		if pathInDirectories(filePath, dirs) {
-			delete(d.parseFailures, filePath)
-		}
-	}
-	for path := range d.scans {
-		if pathInDirectories(path, dirs) {
-			delete(d.scans, path)
-		}
-	}
-	for path := range d.pending {
-		if pathInDirectories(path, dirs) {
-			d.forgetPending(path)
-		}
-	}
-}
-
-// A directory unit is keyed by its root; a file by its full path.
-func pathInDirectories(filePath string, dirs []string) bool {
-	for _, dir := range dirs {
-		if filePath == dir || strings.HasPrefix(filePath, dir+"/") || strings.HasPrefix(filePath, dir+"\\") {
-			return true
-		}
-	}
-	return false
+	d.cachedSource = d.cfg.SourceUUID
 }
 
 func (d *Daemon) handleTestPath(ctx context.Context, gameID, path string) {
@@ -2480,9 +1952,12 @@ func (d *Daemon) handleTestPath(ctx context.Context, gameID, path string) {
 	gameCfg := d.cfg.Games[gameID]
 	d.mu.RUnlock()
 
-	dirs := resolveGlob(d.fs, path, gameCfg.ExcludeDirs)
+	dirs := d.expandGlob(ctx.Err, path, gameCfg.ExcludeDirs, func(error) {})
 	var allFileNames []string
 	for _, dir := range dirs {
+		if ctx.Err() != nil {
+			return
+		}
 		// Defense-in-depth: never enumerate a directory the server pointed us
 		// at if it resolves outside the local save-root allowlist (finding
 		// 4.3 / R12). This blocks the server-driven home-dir enumeration
@@ -2508,6 +1983,9 @@ func (d *Daemon) handleTestPath(ctx context.Context, gameID, path string) {
 		)
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_TestPathResult{TestPathResult: &pb.TestPathResult{
 		GameId:     gameID,
 		Path:       path,
@@ -2522,18 +2000,11 @@ func (d *Daemon) filterSaveFiles(
 ) []string {
 	var names []string
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !entry.Type().IsRegular() {
 			continue
 		}
 		name := entry.Name()
-		ext := filepath.Ext(name)
-		if len(extensions) > 0 && !matchesExtension(ext, extensions) {
-			continue
-		}
-		if len(patterns) > 0 && !d.matchesPattern(name, patterns) {
-			continue
-		}
-		if isExcludedSave(name, excludeSaves) {
+		if !d.admits(GameConfig{FileExtensions: extensions, FilePatterns: patterns, ExcludeSaves: excludeSaves}, name) {
 			continue
 		}
 		names = append(names, name)
@@ -2574,31 +2045,84 @@ func matchesExtension(ext string, extensions []string) bool {
 
 func (d *Daemon) sendMessage(ctx context.Context, msg *pb.Message) {
 	if err := d.sendMessageReturningError(ctx, msg); err != nil {
-		d.log.WarnContext(ctx, "failed to send message", slog.String("error", err.Error()))
+		d.log.WarnContext(ctx, "failed to send message", slog.Any("error", err))
 	}
 }
 
 func (d *Daemon) sendMessageReturningError(ctx context.Context, msg *pb.Message) error {
 	data, err := proto.Marshal(msg)
 	if err != nil {
-		d.log.ErrorContext(ctx, "failed to marshal proto message", slog.String("error", err.Error()))
+		d.log.ErrorContext(ctx, "failed to marshal proto message", slog.Any("error", err))
 		return fmt.Errorf("marshal proto message: %w", err)
+	}
+	if session, ok := ctx.Value(commandSession{}).(uint64); ok {
+		return d.compressAndSend(data, func(frame []byte) error { return d.sendSession(session, frame) })
 	}
 	return d.sendCompressed(data)
 }
 
+// sendSession never redirects a command response or upload after reconnect.
+func (d *Daemon) sendSession(session uint64, frame []byte) error {
+	var err error
+	if socket, ok := d.ws.(interface{ SendSession(uint64, []byte) error }); ok {
+		err = socket.SendSession(session, frame)
+	} else if session != d.socketSession() {
+		return wsconn.ErrDisconnected
+	} else {
+		err = d.ws.Send(frame)
+	}
+	if err != nil {
+		return errors.Join(errors.New("session write failed"), err)
+	}
+	return nil
+}
+
+// withSession protects a short in-memory commit after blocking preparation.
+// The caller holds d.mu and must not perform I/O or reenter the transport.
+func (d *Daemon) withSession(session uint64, commit func()) bool {
+	if socket, ok := d.ws.(interface{ WithSession(uint64, func()) bool }); ok {
+		return socket.WithSession(session, commit)
+	}
+	if session != d.socketSession() {
+		return false
+	}
+	commit()
+	return true
+}
+
 // sendCompressed gzip-compresses data and sends it over the WebSocket.
 func (d *Daemon) sendCompressed(data []byte) error {
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	return d.compressAndSend(data, d.ws.Send)
+}
+
+func (d *Daemon) compressAndSend(data []byte, send func([]byte) error) error {
+	// A single reusable stream per daemon. Send consumes the frame
+	// synchronously. Keep ownership until the write returns, including errors.
+	d.compressionMu.Lock()
+	defer d.compressionMu.Unlock()
+	buf := &d.compressed
+	buf.Reset()
+	if d.compressor == nil {
+		d.compressor = gzip.NewWriter(buf)
+	} else {
+		d.compressor.Reset(buf)
+	}
+	gz := d.compressor
+	defer func() {
+		// Don't retain an unusually large backing array between heartbeats.
+		if buf.Cap() > 64<<10 {
+			*buf = bytes.Buffer{}
+		}
+	}()
 	if _, err := gz.Write(data); err != nil {
 		return errors.Join(fmt.Errorf("gzip write: %w", err), gz.Close())
 	}
 	if err := gz.Close(); err != nil {
 		return fmt.Errorf("gzip close: %w", err)
 	}
-	if err := d.ws.Send(buf.Bytes()); err != nil {
-		return fmt.Errorf("ws send: %w", err)
+	if err := send(buf.Bytes()); err != nil {
+		// Join retains context without formatting the transport error before logging.
+		return errors.Join(errors.New("websocket send failed"), err)
 	}
 	return nil
 }

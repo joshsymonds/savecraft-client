@@ -9,9 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Match the per-user installation across login sessions, keeping staging
-// and production separate even when the status port is overridden.
-func daemonMutexName(appName string) (*uint16, error) {
+// DaemonMutexName identifies a per-user installation across login sessions
+// for both ordinary launches and replacement handoffs.
+func DaemonMutexName(appName string) (*uint16, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, fmt.Errorf("get daemon user: %w", err)
@@ -23,7 +23,7 @@ func daemonMutexName(appName string) (*uint16, error) {
 // Existence is the lock, so no goroutine needs to own a Windows thread.
 // Windows closes the handle even on os.Exit or a crash.
 func WithDaemonInstance(appName string, run func() error) error {
-	name, err := daemonMutexName(appName)
+	name, err := DaemonMutexName(appName)
 	if err != nil {
 		return err
 	}
@@ -45,7 +45,7 @@ func WithDaemonInstance(appName string, run func() error) error {
 // DaemonRunning is an advisory check for the tray. Never create the mutex
 // here, as that could suppress a concurrent login or update launch.
 func DaemonRunning(appName string) (bool, error) {
-	name, err := daemonMutexName(appName)
+	name, err := DaemonMutexName(appName)
 	if err != nil {
 		return false, err
 	}

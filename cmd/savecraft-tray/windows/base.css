@@ -1,0 +1,47 @@
+@font-face {
+  font-family: Fraunces;
+  src: url(data:font/woff2;base64,{{file:fonts/fraunces-latin-full-normal.woff2}}) format("woff2");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "Nunito Sans";
+  src: url(data:font/woff2;base64,{{file:fonts/nunito-sans-latin-full-normal.woff2}}) format("woff2");
+  font-weight: 200 1000;
+}
+:root {
+  color-scheme: dark;
+  --ink: #100f21;
+  --plum: #1c1932;
+  --ivory: #fff2d9;
+  --lilac: #c8c6df;
+  --honey: #ffda91;
+  --mint: #9beede;
+  color: var(--ivory);
+  background: var(--ink);
+  font: 540 16px/1.45 "Nunito Sans", system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body, h1, p { margin: 0 }
+.wordmark { display: block; width: 140px; height: auto }
+h1 { font: 570 1.85rem/1.15 Fraunces, Georgia, serif; letter-spacing: -.025em }
+p { color: var(--lilac) }
+button {
+  font: inherit;
+  font-weight: 760;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 100px;
+  padding: 9px 21px;
+  color: var(--lilac);
+  cursor: pointer;
+}
+button:hover { color: var(--ivory); background: #ada0f019 }
+.primary { background: var(--mint); color: var(--ink) }
+.primary:hover { background: #c2fff3; color: var(--ink) }
+button:active { opacity: .85 }
+:focus-visible { outline: 3px solid var(--honey); outline-offset: 3px }
+::selection { background: var(--honey); color: var(--ink) }
+@media (forced-colors: active) {
+  button { border-color: ButtonText }
+  :focus-visible { outline-color: Highlight }
+}

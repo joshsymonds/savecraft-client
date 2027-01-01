@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 606 462">
+  <defs>
+    <path id="s" d="M0-8C.8-1.8 1.5-.9 6 0 1.5.9.8 1.8 0 8-.8 1.8-1.5.9-6 0-1.5-.9-.8-1.8 0-8Z"/>
+    <g id="dust" stroke-linecap="round" stroke-width="1.5">
+      <path d="M21 33h0m64-3h0m4 41h0m-40 43h0m120-14h0m11-66h0m40 31h0m66 90h0M39 175h0M140 182h0M133 99h0M206 156h0M58 186h0M192 110h0M14 118h0M245 20h0M162 27h0"/>
+      <path d="M78 127h0M224 123h0M42 48h0M145 60h0M241 51h0M125 164h0" stroke-width="2.7"/>
+    </g>
+  </defs>
+  <g stroke="#c7bbff" opacity=".55">
+    <use href="#dust"/><use href="#dust" transform="translate(302 21) rotate(-4)"/>
+    <use href="#dust" transform="translate(322 451) rotate(178)"/>
+    <use href="#dust" transform="translate(340 260) scale(.86 1)"/>
+  </g>
+  <use href="#dust" transform="translate(90 178) rotate(-23)" stroke="#ffe4bd" opacity=".47"/>
+  <g fill="#ffdc98">
+    <use href="#s" x="106" y="74"/><use href="#s" transform="translate(390 388) scale(.82)"/>
+    <use href="#s" transform="translate(538 141) scale(.46)"/>
+    <circle cx="287" cy="215" r="1.7"/><circle cx="415" cy="67" r="1.4"/><circle cx="68" cy="413" r="1"/>
+  </g>
+  <g fill="#aea0fc">
+    <use href="#s" transform="translate(552 315) scale(.75)"/><use href="#s" transform="translate(129 334) scale(.55)"/>
+    <use href="#s" transform="translate(243 95) scale(.72)"/>
+  </g>
+</svg>
