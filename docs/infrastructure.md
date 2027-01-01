@@ -148,7 +148,9 @@ stable downloads and verifying the draft assets byte for byte.
   signed version.
 * For local checks use Node 22.19 or newer and the project Go toolchain. Run
   `npm ci --ignore-scripts --no-audit --no-fund --prefix scripts/daemon-storage`,
-  `node --test scripts/daemon-assets.test.mjs` and `just test-install-worker`.
+  `node --test scripts/daemon-assets.test.mjs`,
+  `npm ci --ignore-scripts --no-audit --no-fund --prefix install/worker`
+  and `just test-install-worker`.
   Tests use synthetic keys, mocked HTTPS and GitHub, and ephemeral local R2.
   No release credentials are needed.
 
