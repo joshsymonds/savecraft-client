@@ -1,5 +1,10 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
+import worker, { type Env } from "../src/index";
+
+declare module "cloudflare:test" {
+	interface ProvidedEnv extends Env {}
+}
 
 const FAKE_SCRIPT = '#!/usr/bin/env bash\nset -euo pipefail\necho "hello"';
 const FAKE_BINARY = new Uint8Array([0x7f, 0x45, 0x4c, 0x46]); // ELF header stub
@@ -267,5 +272,90 @@ describe("install worker", () => {
 			);
 			expect(resp.status).toBe(400);
 		});
+	});
+});
+
+describe("daemon channel cutover", () => {
+	const stable = "2.5.4";
+	const candidate = "2.6.0";
+	const setup = env.APP_NAME + "-setup.exe";
+	const linux = env.APP_NAME + "-daemon-linux-amd64";
+	const tray = env.APP_NAME + "-tray-windows-amd64.exe";
+	const files = ["manifest.json", "manifest.json.sig", "setup.json", setup, linux, linux + ".sig", tray, tray + ".sig"];
+	const get = (path: string) => SELF.fetch(env.INSTALL_URL + "/daemon/" + path);
+	const select = (version: string) => env.INSTALL.put("channels/daemon.json", JSON.stringify({
+		version, candidateSha256: "b".repeat(64), previous: stable,
+	}));
+	const body = (name: string, version: string) => {
+		if (name === "manifest.json") return JSON.stringify({version, ed25519PublicKey: "key-" + version});
+		if (name === "setup.json") return JSON.stringify({version, sha256: "a".repeat(64)});
+		return name + " " + version;
+	};
+
+	beforeEach(async () => {
+		await cleanR2();
+		await env.INSTALL.put("curl/install.sh", FAKE_SCRIPT);
+		for (const file of files) {
+			await env.INSTALL.put("daemon/" + file, body(file, stable));
+			for (const version of [stable, candidate]) {
+				await env.INSTALL.put(`daemon/v${version}/${file}`, body(file, version));
+			}
+		}
+	});
+
+	async function checkOrdinaryDownloads(version: string) {
+		for (const file of files) {
+			const response = await get(file + "?version=" + candidate);
+			expect(response.headers.get("cache-control")).toBe("no-store");
+			expect(await response.text()).toBe(body(file, version));
+		}
+		const script = await SELF.fetch(env.INSTALL_URL, {headers: {"user-agent": "curl/8.0"}});
+		expect(await script.text()).toContain(`SAVECRAFT_ED25519_PUBKEY="key-${version}"`);
+		for (const path of ["/", "/daemon/" + env.APP_NAME + ".msi", `/daemon/v${candidate}/${env.APP_NAME}.msi`]) {
+			const response = await SELF.fetch(env.INSTALL_URL + path, {
+				headers: {"user-agent": "Windows"}, redirect: "manual",
+			});
+			expect(response.headers.get("location")).toBe(env.INSTALL_URL + "/daemon/" + setup);
+			expect(await (await SELF.fetch(response.headers.get("location")!)).text()).toBe(body(setup, version));
+		}
+	}
+
+	it("keeps ordinary downloads on legacy stable until one write switches every alias", async () => {
+		await checkOrdinaryDownloads(stable);
+		for (const file of files) {
+			expect(await (await get(`v${candidate}/${file}`)).text()).toBe(body(file, candidate));
+		}
+		await select(candidate);
+		await checkOrdinaryDownloads(candidate);
+		expect(await (await get(`v${stable}/${setup}`)).text()).toBe(body(setup, stable));
+	});
+
+	it("ignores partial or delayed compatibility writes", async () => {
+		await select(stable);
+		for (const file of files) await env.INSTALL.put("daemon/" + file, body(file, candidate));
+		await checkOrdinaryDownloads(stable);
+	});
+
+	it("uses the staging app prefix and run-number channel only on staging", async () => {
+		const version = "0.0.0-dev.62.dc07b4a";
+		const staging = { ...env, APP_NAME: "savecraft-staging", INSTALL: env.INSTALL };
+		const name = staging.APP_NAME + "-setup.exe";
+		await env.INSTALL.put(`daemon/v${version}/${name}`, body(name, version));
+		await select(version);
+		const request = new Request("https://staging-install.example.test/daemon/" + name);
+		expect(await (await worker.fetch(request, staging)).text()).toBe(body(name, version));
+		await select(candidate);
+		expect((await worker.fetch(request, staging)).status).toBe(503);
+	});
+
+	it("does not fall back to stale copies on missing targets or invalid selectors", async () => {
+		await select("9.9.9");
+		expect((await get(setup)).status).toBe(404);
+		expect((await SELF.fetch(env.INSTALL_URL, {headers: {"user-agent": "curl"}})).status).toBe(503);
+		for (const invalid of ["null", "{", "{}", JSON.stringify({version: "0.0.0-dev.1.abcdef0", candidateSha256: "a".repeat(64)})]) {
+			await env.INSTALL.put("channels/daemon.json", invalid);
+			expect((await get(linux)).status).toBe(503);
+		}
+		expect((await get(`v${candidate}/manifest.json`)).status).toBe(200);
 	});
 });

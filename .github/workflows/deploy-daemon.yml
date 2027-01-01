@@ -20,6 +20,8 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/deploy-daemon.yml'
+      - '.github/workflows/promote-daemon.yml'
+      - 'scripts/daemon-*.mjs'
   pull_request:
     paths:
       - 'cmd/**'
@@ -37,14 +39,16 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/deploy-daemon.yml'
+      - '.github/workflows/promote-daemon.yml'
+      - 'scripts/daemon-*.mjs'
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
-  contents: write
+  contents: read
   id-token: write  # Required for Azure OIDC federated auth
 
 env:
@@ -62,6 +66,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test daemon release with local fixtures
+        run: node --test scripts/daemon-assets.test.mjs
 
       - name: Install goimports
         run: go install golang.org/x/tools/cmd/goimports@latest
@@ -113,17 +124,20 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
-      is_production: ${{ steps.config.outputs.is_production }}
+      environment: ${{ steps.version.outputs.environment }}
       version: ${{ steps.version.outputs.version }}
       msi_version: ${{ steps.version.outputs.msi_version }}
       install_url: ${{ steps.config.outputs.install_url }}
       server_url: ${{ steps.config.outputs.server_url }}
-      r2_bucket: ${{ steps.config.outputs.r2_bucket }}
       app_name: ${{ steps.config.outputs.app_name }}
       status_port: ${{ steps.config.outputs.status_port }}
       frontend_url: ${{ steps.config.outputs.frontend_url }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate daemon tag before building
+        if: github.ref_type == 'tag'
+        run: '[[ "$GITHUB_REF_NAME" =~ ^daemon-v(0|[1-9][0-9]{0,4})([.](0|[1-9][0-9]{0,4})){2}$ ]]'
 
       - name: Compute version
         id: version
@@ -138,20 +152,16 @@ jobs:
         run: |
           if [ "$DETECTED_ENV" = "production" ]; then
             {
-              echo "is_production=true"
               echo "install_url=https://install.savecraft.gg"
               echo "server_url=https://api.savecraft.gg"
-              echo "r2_bucket=savecraft-install"
               echo "app_name=savecraft"
               echo "status_port=9182"
               echo "frontend_url=https://my.savecraft.gg"
             } >> "$GITHUB_OUTPUT"
           else
             {
-              echo "is_production=false"
               echo "install_url=https://staging-install.savecraft.gg"
               echo "server_url=https://staging-api.savecraft.gg"
-              echo "r2_bucket=savecraft-install-staging"
               echo "app_name=savecraft-staging"
               echo "status_port=9183"
               echo "frontend_url=https://staging-my.savecraft.gg"
@@ -325,15 +335,14 @@ jobs:
             dist/${{ needs.environment.outputs.app_name }}-tray-windows-*
             dist/${{ needs.environment.outputs.app_name }}-setup.exe
 
-  upload-r2:
-    # Different tags build concurrently. Serialize the read and promotion
-    # per bucket, then compare versions since jobs can finish out of order.
-    concurrency:
-      group: daemon-publication-${{ needs.environment.outputs.r2_bucket }}
-      cancel-in-progress: false
-    name: Upload to R2
+  candidate:
+    name: Sign and store immutable candidate
+    environment: daemon-candidate-${{ needs.environment.outputs.environment }}
     needs: [environment, build, build-windows, test, windows-tests]
     runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: ${{ needs.environment.outputs.environment }}
+      VERSION: ${{ needs.environment.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -346,186 +355,32 @@ jobs:
         with:
           name: windows-artifacts
           path: dist
-
-      - name: Generate checksums
-        env:
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          cd dist
-          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}-setup.exe" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
 
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
 
-      - name: Install wrangler
-        run: npm install -g wrangler
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Generate manifest
-        env:
-          VERSION: ${{ needs.environment.outputs.version }}
-          INSTALL_URL: ${{ needs.environment.outputs.install_url }}
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          # Keys platforms by GOOS-GOARCH (the daemon's own lookup key), never
-          # by artifact name — "windows-amd64.exe" keys left every Windows
-          # daemon unable to find itself and no Windows daemon ever
-          # self-updated. See selfupdate.BuildManifest and its tests.
-          go run ./cmd/savecraft-manifest \
-            -version "$VERSION" \
-            -install-url "$INSTALL_URL" \
-            -app-name "$APP_NAME" \
-            -checksums dist/checksums-sha256.txt \
-            -public-key internal/signing/signing_key.pub \
-            -out dist/daemon-manifest.json
-
-          cat dist/daemon-manifest.json
-
-      - name: Ed25519 sign manifest
+      - name: Generate checksums and sign manifest and candidate receipt
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_PRIVATE_KEY }}
         run: |
-          echo "$SIGNING_KEY" | base64 -d > /tmp/signing_key.priv
-          # Sign the literal bytes of the manifest exactly as they will be
-          # served. savecraft-sign writes dist/daemon-manifest.json.sig.
-          go run ./cmd/savecraft-sign/ dist/daemon-manifest.json /tmp/signing_key.priv
+          set -euo pipefail
+          SIGNING_KEY_PATH=$(mktemp)
+          export SIGNING_KEY_PATH
+          trap 'rm -f "$SIGNING_KEY_PATH"' EXIT
+          echo "$SIGNING_KEY" | base64 -d > "$SIGNING_KEY_PATH"
+          unset SIGNING_KEY
+          node scripts/daemon-release.mjs prepare
 
-      - name: Clean up signing key
-        if: always()
-        run: rm -f /tmp/signing_key.priv
-
-      - name: Upload to R2
+      - name: Verify and create versioned objects only
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          INSTALL_URL: ${{ needs.environment.outputs.install_url }}
-          R2_BUCKET: ${{ needs.environment.outputs.r2_bucket }}
-          VERSION: ${{ needs.environment.outputs.version }}
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          r2put() {
-            local key="$1" file="$2"
-            for attempt in 1 2 3; do
-              if wrangler r2 object put "$key" --file="$file" --remote; then return 0; fi
-              echo "  Retry $attempt for $key"
-              sleep $((attempt * 2))
-            done
-            echo "ERROR: failed to upload $key after 3 attempts"
-            return 1
-          }
-          setup="${APP_NAME}-setup.exe"
-          digest=$(awk -v file="$setup" '$2 == file {print $1}' dist/checksums-sha256.txt)
-          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-          echo "$digest  dist/$setup" | sha256sum --check
-
-          # Only a missing pointer means first publication. Fail closed on
-          # transport errors, corrupt metadata and conflicting rebuilds.
-          valid_version() {
-            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+\.[0-9a-f]+)?$ ]]
-          }
-          valid_version "$VERSION"
-          status=$(curl -sS --max-time 30 --retry 3 -o previous.json -w '%{http_code}' \
-            "$INSTALL_URL/daemon/setup.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
-          current=true
-          case "$status" in
-            200)
-              previous=$(jq -er '.version' previous.json)
-              valid_version "$previous"
-              if [[ "$VERSION" == "$previous" ]]; then
-                jq -e --arg hash "$digest" '.sha256 == $hash' previous.json
-              elif [[ $(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1) != "$VERSION" ]]; then
-                echo "Keeping newer release $previous current"
-                current=false
-              fi
-              ;;
-            404) ;;
-            *) echo "::error::Cannot read current setup metadata (HTTP $status)"; exit 1 ;;
-          esac
-
-          pids=()
-          for f in dist/"${APP_NAME}"-daemon-* dist/"${APP_NAME}"-tray-*; do
-            [ -f "$f" ] || continue
-            filename=$(basename "$f")
-            r2put "${R2_BUCKET}/daemon/v${VERSION}/${filename}" "$f" &
-            pids+=($!)
-            if [[ "$current" != true ]]; then continue; fi
-            r2put "${R2_BUCKET}/daemon/${filename}" "$f" &
-            pids+=($!)
-          done
-          r2put "${R2_BUCKET}/daemon/v${VERSION}/$setup" "dist/$setup"
-          for pid in "${pids[@]}"; do wait "$pid"; done
-          if [[ "$current" != true ]]; then exit 0; fi
-
-          # Commit the versioned target before updating the compatibility
-          # copy used by pre-cutover Workers. A retry can repair that copy.
-          jq -n --arg version "$VERSION" --arg sha256 "$digest" \
-            '{version: $version, sha256: $sha256}' > setup.json
-          r2put "${R2_BUCKET}/daemon/setup.json" setup.json
-          r2put "${R2_BUCKET}/daemon/$setup" "dist/$setup"
-          pids=()
-          # Manifest + detached signature over its literal bytes
-          r2put "${R2_BUCKET}/daemon/manifest.json" "dist/daemon-manifest.json" &
-          pids+=($!)
-          r2put "${R2_BUCKET}/daemon/manifest.json.sig" "dist/daemon-manifest.json.sig" &
-          pids+=($!)
-          # Wait for all uploads, fail if any failed
-          for pid in "${pids[@]}"; do wait "$pid" || exit 1; done
-
-  release:
-    name: GitHub Release
-    needs: [environment, build, build-windows, test, windows-tests]
-    if: needs.environment.outputs.is_production == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: daemon-artifacts
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-artifacts
-          path: dist
-
-      - name: Generate checksums
-        env:
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          cd dist
-          find . -maxdepth 1 \( -name "${APP_NAME}-daemon-*" -o -name "${APP_NAME}-tray-*" -o -name "${APP_NAME}-setup.exe" \) ! -name '*.sig' -printf '%f\n' | xargs sha256sum > checksums-sha256.txt
-
-      - name: Find previous daemon tag
-        id: prev
-        run: |
-          prev_tag=$(git tag -l 'daemon-v*' --sort=-v:refname | sed -n '2p')
-          echo "tag=${prev_tag}" >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-          PREV_TAG: ${{ steps.prev.outputs.tag }}
-          APP_NAME: ${{ needs.environment.outputs.app_name }}
-        run: |
-          notes_args=()
-          if [ -n "$PREV_TAG" ]; then
-            notes_args=(--notes-start-tag "$PREV_TAG")
-          fi
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --generate-notes \
-            "${notes_args[@]}" \
-            dist/"${APP_NAME}"-daemon-* \
-            dist/"${APP_NAME}"-tray-* \
-            dist/"${APP_NAME}"-setup.exe \
-            dist/checksums-sha256.txt
-
-      - name: Announce player-facing changes
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
-          DISCORD_RELEASE_ROLE_ID: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
-        run: bash scripts/announce-release.sh
+          AWS_ACCESS_KEY_ID: ${{ secrets.DAEMON_CANDIDATE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DAEMON_CANDIDATE_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_MAX_ATTEMPTS: "4"
+        run: node scripts/daemon-release.mjs candidate
