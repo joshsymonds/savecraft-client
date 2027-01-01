@@ -32,6 +32,7 @@ func buildRunFunc(
 	version, serverURLDefault, installURLDefault, appName, statusPortDefault, frontendURL string,
 ) func(cmd *cobra.Command, args []string) error {
 	return func(_ *cobra.Command, _ []string) error {
+		health := daemon.NewProcessHealth()
 		replacement, err := handoff.Await()
 		if err != nil {
 			return fmt.Errorf("await handoff: %w", err)
@@ -40,6 +41,7 @@ func buildRunFunc(
 		if err != nil {
 			return fmt.Errorf("get executable path: %w", err)
 		}
+		staged := replacement && selfupdate.StartupPath(binary) != binary
 		var inherited *os.File
 		var recovery daemon.UpdateRecovery
 		if replacement {
@@ -54,7 +56,14 @@ func buildRunFunc(
 		return selfupdate.WithInstance(appName, replacement, func() error {
 			var failure error
 			for {
-				life := &updateLifecycle{binary: binary, replacement: replacement, failure: failure, recovery: recovery}
+				life := &updateLifecycle{
+					health:      health,
+					staged:      staged && replacement,
+					binary:      binary,
+					replacement: replacement,
+					failure:     failure,
+					recovery:    recovery,
+				}
 				life.restart.Inherited = inherited
 				runErr := life.runDaemon(
 					version,
@@ -78,6 +87,8 @@ func buildRunFunc(
 }
 
 type updateLifecycle struct {
+	health      *daemon.ProcessHealth
+	staged      bool
 	binary      string
 	replacement bool
 	failure     error
@@ -259,6 +270,7 @@ func (life *updateLifecycle) runDaemonSubsystems(
 	ws daemon.WSClient,
 ) error {
 	cfg.Daemon.ConfigDir = envfile.ConfigDir(appName)
+	cfg.Daemon.Health = life.health
 	cfg.Daemon.BinaryPath = life.binary
 	trayPath := filepath.Join(filepath.Dir(life.binary), "savecraft-tray"+trayBinaryExt())
 	if _, err := os.Stat(trayPath); runtime.GOOS == osWindows || err == nil {
@@ -457,6 +469,9 @@ func (life *updateLifecycle) wireRestart(
 	statusPort string,
 ) {
 	dmn.RestoreUpdates(ctx, life.recovery, life.failure)
+	if selfupdate.RolledBack(life.failure) {
+		dmn.ObserveRollback(life.recovery.DaemonVersion)
+	}
 	dmn.SetRestartFunc(func(path, _ string) error {
 		life.recovery = dmn.Handoff()
 		life.restart.RetryTray = life.recovery.TrayVersion
@@ -493,6 +508,9 @@ func (life *updateLifecycle) wireRestart(
 		dmn.SetReadyFunc(func() error {
 			if err := confirmStartup(ctx, statusPort); err != nil {
 				return err
+			}
+			if life.staged {
+				dmn.ObserveInstallation()
 			}
 			ready.Store(true)
 			return nil

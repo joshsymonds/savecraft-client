@@ -201,6 +201,326 @@ func (PushSaveError) EnumDescriptor() ([]byte, []int) {
 	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{2}
 }
 
+type HealthOS int32
+
+const (
+	HealthOS_HEALTH_OS_UNSPECIFIED HealthOS = 0
+	HealthOS_HEALTH_OS_LINUX       HealthOS = 1
+	HealthOS_HEALTH_OS_WINDOWS     HealthOS = 2
+)
+
+// Enum value maps for HealthOS.
+var (
+	HealthOS_name = map[int32]string{
+		0: "HEALTH_OS_UNSPECIFIED",
+		1: "HEALTH_OS_LINUX",
+		2: "HEALTH_OS_WINDOWS",
+	}
+	HealthOS_value = map[string]int32{
+		"HEALTH_OS_UNSPECIFIED": 0,
+		"HEALTH_OS_LINUX":       1,
+		"HEALTH_OS_WINDOWS":     2,
+	}
+)
+
+func (x HealthOS) Enum() *HealthOS {
+	p := new(HealthOS)
+	*p = x
+	return p
+}
+
+func (x HealthOS) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HealthOS) Descriptor() protoreflect.EnumDescriptor {
+	return file_savecraft_v1_protocol_proto_enumTypes[3].Descriptor()
+}
+
+func (HealthOS) Type() protoreflect.EnumType {
+	return &file_savecraft_v1_protocol_proto_enumTypes[3]
+}
+
+func (x HealthOS) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HealthOS.Descriptor instead.
+func (HealthOS) EnumDescriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{3}
+}
+
+type HealthArch int32
+
+const (
+	HealthArch_HEALTH_ARCH_UNSPECIFIED HealthArch = 0
+	HealthArch_HEALTH_ARCH_AMD64       HealthArch = 1
+	HealthArch_HEALTH_ARCH_ARM64       HealthArch = 2
+)
+
+// Enum value maps for HealthArch.
+var (
+	HealthArch_name = map[int32]string{
+		0: "HEALTH_ARCH_UNSPECIFIED",
+		1: "HEALTH_ARCH_AMD64",
+		2: "HEALTH_ARCH_ARM64",
+	}
+	HealthArch_value = map[string]int32{
+		"HEALTH_ARCH_UNSPECIFIED": 0,
+		"HEALTH_ARCH_AMD64":       1,
+		"HEALTH_ARCH_ARM64":       2,
+	}
+)
+
+func (x HealthArch) Enum() *HealthArch {
+	p := new(HealthArch)
+	*p = x
+	return p
+}
+
+func (x HealthArch) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HealthArch) Descriptor() protoreflect.EnumDescriptor {
+	return file_savecraft_v1_protocol_proto_enumTypes[4].Descriptor()
+}
+
+func (HealthArch) Type() protoreflect.EnumType {
+	return &file_savecraft_v1_protocol_proto_enumTypes[4]
+}
+
+func (x HealthArch) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HealthArch.Descriptor instead.
+func (HealthArch) EnumDescriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{4}
+}
+
+type HealthWatchState int32
+
+const (
+	HealthWatchState_HEALTH_WATCH_STATE_UNSPECIFIED HealthWatchState = 0
+	HealthWatchState_HEALTH_WATCH_STATE_IDLE        HealthWatchState = 1 // No watches requested.
+	HealthWatchState_HEALTH_WATCH_STATE_ACTIVE      HealthWatchState = 2 // All requested watches effective.
+	HealthWatchState_HEALTH_WATCH_STATE_DEGRADED    HealthWatchState = 3 // Partial coverage or fallback.
+	HealthWatchState_HEALTH_WATCH_STATE_FAILED      HealthWatchState = 4 // Requested but no effective coverage.
+)
+
+// Enum value maps for HealthWatchState.
+var (
+	HealthWatchState_name = map[int32]string{
+		0: "HEALTH_WATCH_STATE_UNSPECIFIED",
+		1: "HEALTH_WATCH_STATE_IDLE",
+		2: "HEALTH_WATCH_STATE_ACTIVE",
+		3: "HEALTH_WATCH_STATE_DEGRADED",
+		4: "HEALTH_WATCH_STATE_FAILED",
+	}
+	HealthWatchState_value = map[string]int32{
+		"HEALTH_WATCH_STATE_UNSPECIFIED": 0,
+		"HEALTH_WATCH_STATE_IDLE":        1,
+		"HEALTH_WATCH_STATE_ACTIVE":      2,
+		"HEALTH_WATCH_STATE_DEGRADED":    3,
+		"HEALTH_WATCH_STATE_FAILED":      4,
+	}
+)
+
+func (x HealthWatchState) Enum() *HealthWatchState {
+	p := new(HealthWatchState)
+	*p = x
+	return p
+}
+
+func (x HealthWatchState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HealthWatchState) Descriptor() protoreflect.EnumDescriptor {
+	return file_savecraft_v1_protocol_proto_enumTypes[5].Descriptor()
+}
+
+func (HealthWatchState) Type() protoreflect.EnumType {
+	return &file_savecraft_v1_protocol_proto_enumTypes[5]
+}
+
+func (x HealthWatchState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HealthWatchState.Descriptor instead.
+func (HealthWatchState) EnumDescriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{5}
+}
+
+type HealthCategory int32
+
+const (
+	HealthCategory_HEALTH_CATEGORY_UNSPECIFIED      HealthCategory = 0
+	HealthCategory_HEALTH_CATEGORY_WATCH            HealthCategory = 1
+	HealthCategory_HEALTH_CATEGORY_READ             HealthCategory = 2
+	HealthCategory_HEALTH_CATEGORY_PARSE            HealthCategory = 3
+	HealthCategory_HEALTH_CATEGORY_PLUGIN           HealthCategory = 4
+	HealthCategory_HEALTH_CATEGORY_UPLOAD_TRANSPORT HealthCategory = 5
+	HealthCategory_HEALTH_CATEGORY_UPLOAD_TIMEOUT   HealthCategory = 6
+	HealthCategory_HEALTH_CATEGORY_UPLOAD_RETRYABLE HealthCategory = 7
+	HealthCategory_HEALTH_CATEGORY_UPLOAD_REJECTED  HealthCategory = 8
+	HealthCategory_HEALTH_CATEGORY_CONNECT          HealthCategory = 9
+	HealthCategory_HEALTH_CATEGORY_UPDATE_CHECK     HealthCategory = 10
+	HealthCategory_HEALTH_CATEGORY_UPDATE_DOWNLOAD  HealthCategory = 11
+	HealthCategory_HEALTH_CATEGORY_UPDATE_VERIFY    HealthCategory = 12
+	HealthCategory_HEALTH_CATEGORY_UPDATE_INSTALL   HealthCategory = 13
+	HealthCategory_HEALTH_CATEGORY_UPDATE_RESTART   HealthCategory = 14
+	HealthCategory_HEALTH_CATEGORY_OTHER            HealthCategory = 15
+)
+
+// Enum value maps for HealthCategory.
+var (
+	HealthCategory_name = map[int32]string{
+		0:  "HEALTH_CATEGORY_UNSPECIFIED",
+		1:  "HEALTH_CATEGORY_WATCH",
+		2:  "HEALTH_CATEGORY_READ",
+		3:  "HEALTH_CATEGORY_PARSE",
+		4:  "HEALTH_CATEGORY_PLUGIN",
+		5:  "HEALTH_CATEGORY_UPLOAD_TRANSPORT",
+		6:  "HEALTH_CATEGORY_UPLOAD_TIMEOUT",
+		7:  "HEALTH_CATEGORY_UPLOAD_RETRYABLE",
+		8:  "HEALTH_CATEGORY_UPLOAD_REJECTED",
+		9:  "HEALTH_CATEGORY_CONNECT",
+		10: "HEALTH_CATEGORY_UPDATE_CHECK",
+		11: "HEALTH_CATEGORY_UPDATE_DOWNLOAD",
+		12: "HEALTH_CATEGORY_UPDATE_VERIFY",
+		13: "HEALTH_CATEGORY_UPDATE_INSTALL",
+		14: "HEALTH_CATEGORY_UPDATE_RESTART",
+		15: "HEALTH_CATEGORY_OTHER",
+	}
+	HealthCategory_value = map[string]int32{
+		"HEALTH_CATEGORY_UNSPECIFIED":      0,
+		"HEALTH_CATEGORY_WATCH":            1,
+		"HEALTH_CATEGORY_READ":             2,
+		"HEALTH_CATEGORY_PARSE":            3,
+		"HEALTH_CATEGORY_PLUGIN":           4,
+		"HEALTH_CATEGORY_UPLOAD_TRANSPORT": 5,
+		"HEALTH_CATEGORY_UPLOAD_TIMEOUT":   6,
+		"HEALTH_CATEGORY_UPLOAD_RETRYABLE": 7,
+		"HEALTH_CATEGORY_UPLOAD_REJECTED":  8,
+		"HEALTH_CATEGORY_CONNECT":          9,
+		"HEALTH_CATEGORY_UPDATE_CHECK":     10,
+		"HEALTH_CATEGORY_UPDATE_DOWNLOAD":  11,
+		"HEALTH_CATEGORY_UPDATE_VERIFY":    12,
+		"HEALTH_CATEGORY_UPDATE_INSTALL":   13,
+		"HEALTH_CATEGORY_UPDATE_RESTART":   14,
+		"HEALTH_CATEGORY_OTHER":            15,
+	}
+)
+
+func (x HealthCategory) Enum() *HealthCategory {
+	p := new(HealthCategory)
+	*p = x
+	return p
+}
+
+func (x HealthCategory) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HealthCategory) Descriptor() protoreflect.EnumDescriptor {
+	return file_savecraft_v1_protocol_proto_enumTypes[6].Descriptor()
+}
+
+func (HealthCategory) Type() protoreflect.EnumType {
+	return &file_savecraft_v1_protocol_proto_enumTypes[6]
+}
+
+func (x HealthCategory) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HealthCategory.Descriptor instead.
+func (HealthCategory) EnumDescriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{6}
+}
+
+type HealthUpdateStage int32
+
+const (
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_UNSPECIFIED HealthUpdateStage = 0
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_IDLE        HealthUpdateStage = 1
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_OFFERED     HealthUpdateStage = 2
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_CHECKING    HealthUpdateStage = 3
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_DOWNLOADING HealthUpdateStage = 4
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_VERIFIED    HealthUpdateStage = 5
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_STAGED      HealthUpdateStage = 6
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_INSTALLING  HealthUpdateStage = 7
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_INSTALLED   HealthUpdateStage = 8
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_RESTARTING  HealthUpdateStage = 9
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_RECONNECTED HealthUpdateStage = 10 // Authenticated after daemon install.
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED      HealthUpdateStage = 11
+	HealthUpdateStage_HEALTH_UPDATE_STAGE_ROLLED_BACK HealthUpdateStage = 12
+)
+
+// Enum value maps for HealthUpdateStage.
+var (
+	HealthUpdateStage_name = map[int32]string{
+		0:  "HEALTH_UPDATE_STAGE_UNSPECIFIED",
+		1:  "HEALTH_UPDATE_STAGE_IDLE",
+		2:  "HEALTH_UPDATE_STAGE_OFFERED",
+		3:  "HEALTH_UPDATE_STAGE_CHECKING",
+		4:  "HEALTH_UPDATE_STAGE_DOWNLOADING",
+		5:  "HEALTH_UPDATE_STAGE_VERIFIED",
+		6:  "HEALTH_UPDATE_STAGE_STAGED",
+		7:  "HEALTH_UPDATE_STAGE_INSTALLING",
+		8:  "HEALTH_UPDATE_STAGE_INSTALLED",
+		9:  "HEALTH_UPDATE_STAGE_RESTARTING",
+		10: "HEALTH_UPDATE_STAGE_RECONNECTED",
+		11: "HEALTH_UPDATE_STAGE_FAILED",
+		12: "HEALTH_UPDATE_STAGE_ROLLED_BACK",
+	}
+	HealthUpdateStage_value = map[string]int32{
+		"HEALTH_UPDATE_STAGE_UNSPECIFIED": 0,
+		"HEALTH_UPDATE_STAGE_IDLE":        1,
+		"HEALTH_UPDATE_STAGE_OFFERED":     2,
+		"HEALTH_UPDATE_STAGE_CHECKING":    3,
+		"HEALTH_UPDATE_STAGE_DOWNLOADING": 4,
+		"HEALTH_UPDATE_STAGE_VERIFIED":    5,
+		"HEALTH_UPDATE_STAGE_STAGED":      6,
+		"HEALTH_UPDATE_STAGE_INSTALLING":  7,
+		"HEALTH_UPDATE_STAGE_INSTALLED":   8,
+		"HEALTH_UPDATE_STAGE_RESTARTING":  9,
+		"HEALTH_UPDATE_STAGE_RECONNECTED": 10,
+		"HEALTH_UPDATE_STAGE_FAILED":      11,
+		"HEALTH_UPDATE_STAGE_ROLLED_BACK": 12,
+	}
+)
+
+func (x HealthUpdateStage) Enum() *HealthUpdateStage {
+	p := new(HealthUpdateStage)
+	*p = x
+	return p
+}
+
+func (x HealthUpdateStage) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HealthUpdateStage) Descriptor() protoreflect.EnumDescriptor {
+	return file_savecraft_v1_protocol_proto_enumTypes[7].Descriptor()
+}
+
+func (HealthUpdateStage) Type() protoreflect.EnumType {
+	return &file_savecraft_v1_protocol_proto_enumTypes[7]
+}
+
+func (x HealthUpdateStage) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HealthUpdateStage.Descriptor instead.
+func (HealthUpdateStage) EnumDescriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{7}
+}
+
 // Message is the top-level WebSocket envelope for daemon↔server communication.
 // Also used inside RelayedMessage for server→UI relay.
 // The oneof field numbers are grouped by category with gaps for future additions.
@@ -1096,8 +1416,15 @@ func (x *SourceOffline) GetTimestamp() *timestamppb.Timestamp {
 }
 
 // Periodic keepalive from source. Hub updates lastSeen but does not relay to UI.
+// Authenticated desktops may attach health on the first connected heartbeat,
+// then about every 5 minutes or on significant state changes (watch, backlog,
+// install, reconnect). Coalesce changes, at most once per 60 seconds per
+// process even across reconnects. No extra frames, backlog or catch-up sends.
+// Sample bounded cached state without waiting on parser, watcher, delivery
+// or updater work. If unavailable, send the ordinary empty heartbeat.
 type SourceHeartbeat struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Health        *SourceHealth          `protobuf:"bytes,1,opt,name=health,proto3" json:"health,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1130,6 +1457,13 @@ func (x *SourceHeartbeat) ProtoReflect() protoreflect.Message {
 // Deprecated: Use SourceHeartbeat.ProtoReflect.Descriptor instead.
 func (*SourceHeartbeat) Descriptor() ([]byte, []int) {
 	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SourceHeartbeat) GetHealth() *SourceHealth {
+	if x != nil {
+		return x.Health
+	}
+	return nil
 }
 
 // Source is scanning a directory for save files.
@@ -3138,7 +3472,11 @@ func (x *TestPathResult) GetFileNames() []string {
 	return nil
 }
 
-// Server notifies source that a newer binary is available.
+// Authenticated release notice. For manifest-aware desktops, version selects
+// /daemon/v{version}/manifest.json and its .sig at the pinned install origin.
+// Verify signature, exact version and platform there, including same-version
+// Windows tray repair. The remaining fields are for legacy daemon downloads
+// (2.5.4), never overrides of the pinned origin.
 type SourceUpdateAvailable struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
@@ -3981,6 +4319,405 @@ func (x *SaveIdentity) GetDisplayName() string {
 	return ""
 }
 
+// At most 4096 bytes per uncompressed Message including heartbeat framing.
+// Ignore invalid or oversized health without losing the keepalive. No identity
+// beyond the authenticated connection. Only public release versions matching
+// [0-9]{1,18}(\.[0-9]{1,18})* (full match, max 32 ASCII bytes). Omit invalid
+// values. Only staging builds and their staging receiver may also use
+// 0.0.0-dev.RUN.SHA for daemon_version, tray_version and their update targets.
+// RUN is 1-9 decimal digits without leading zeros. SHA is seven lowercase hex
+// digits. Compare staging releases by RUN alone. Plugin versions stay numeric.
+// Missing fields/rows, UNSPECIFIED and unrecognized enums are unknown,
+// never zero, healthy or a reason to clear a counter. Explicit zero is known.
+//
+// All *_total counters are cumulative since daemon process start, including
+// across reconnects. All uint64 health values must fit in 53 bits for exact
+// decoding in both Go and JavaScript. Saturate counters at 9007199254740991.
+// Stop reporting at that sequence limit. Within one source and marker,
+// ignore duplicate or older sequences. Compute deltas only between known, nondecreasing
+// samples of the same counter. A new marker starts a new baseline.
+type SourceHealth struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Both required for a usable report. Fresh 16 random bytes once per process,
+	// never persisted by the desktop or used as a source ID or metric label.
+	ResetMarker []byte `protobuf:"bytes,1,opt,name=reset_marker,json=resetMarker,proto3,oneof" json:"reset_marker,omitempty"`
+	// Starts at 1, strictly increasing per report, gaps allowed. Never wrap.
+	ReportSequence      *uint64           `protobuf:"varint,2,opt,name=report_sequence,json=reportSequence,proto3,oneof" json:"report_sequence,omitempty"`
+	DaemonVersion       *string           `protobuf:"bytes,3,opt,name=daemon_version,json=daemonVersion,proto3,oneof" json:"daemon_version,omitempty"`
+	TrayVersion         *string           `protobuf:"bytes,4,opt,name=tray_version,json=trayVersion,proto3,oneof" json:"tray_version,omitempty"` // Observed Windows tray, omit if unknown.
+	Plugins             []*HealthPlugin   `protobuf:"bytes,5,rep,name=plugins,proto3" json:"plugins,omitempty"`                                  // At most 32 rows, one per distinct catalog game.
+	Os                  *HealthOS         `protobuf:"varint,6,opt,name=os,proto3,enum=savecraft.v1.HealthOS,oneof" json:"os,omitempty"`
+	Arch                *HealthArch       `protobuf:"varint,7,opt,name=arch,proto3,enum=savecraft.v1.HealthArch,oneof" json:"arch,omitempty"`
+	UptimeSeconds       *uint64           `protobuf:"varint,8,opt,name=uptime_seconds,json=uptimeSeconds,proto3,oneof" json:"uptime_seconds,omitempty"`                     // Whole elapsed seconds since daemon start.
+	ResidentMemoryBytes *uint64           `protobuf:"varint,9,opt,name=resident_memory_bytes,json=residentMemoryBytes,proto3,oneof" json:"resident_memory_bytes,omitempty"` // Current daemon RSS (Linux) or working set (Windows).
+	WatchState          *HealthWatchState `protobuf:"varint,10,opt,name=watch_state,json=watchState,proto3,enum=savecraft.v1.HealthWatchState,oneof" json:"watch_state,omitempty"`
+	WatchedGames        *uint32           `protobuf:"varint,11,opt,name=watched_games,json=watchedGames,proto3,oneof" json:"watched_games,omitempty"` // Distinct games with active watches.
+	// Outstanding logical work items including in-flight and scheduled retries.
+	// Count once per item. Exclude terminal failures.
+	PendingWork *uint32 `protobuf:"varint,12,opt,name=pending_work,json=pendingWork,proto3,oneof" json:"pending_work,omitempty"`
+	// Whole seconds since oldest pending item entered work, including retry
+	// backoff. Omit when empty. Ages and uptime use elapsed time, not UTC.
+	OldestPendingAgeSeconds *uint64          `protobuf:"varint,13,opt,name=oldest_pending_age_seconds,json=oldestPendingAgeSeconds,proto3,oneof" json:"oldest_pending_age_seconds,omitempty"`
+	Outcomes                []*HealthOutcome `protobuf:"bytes,14,rep,name=outcomes,proto3" json:"outcomes,omitempty"` // At most 16 rows, at most one per known category.
+	// Count each accepted upload once on positive PushSaveResult with resolved
+	// save UUID, never on parse, socket write or duplicate acknowledgement.
+	ConfirmedUploadsTotal *uint64 `protobuf:"varint,15,opt,name=confirmed_uploads_total,json=confirmedUploadsTotal,proto3,oneof" json:"confirmed_uploads_total,omitempty"`
+	// Successful authenticated connections after the first in this process.
+	ReconnectsTotal *uint64       `protobuf:"varint,16,opt,name=reconnects_total,json=reconnectsTotal,proto3,oneof" json:"reconnects_total,omitempty"`
+	DaemonUpdate    *HealthUpdate `protobuf:"bytes,17,opt,name=daemon_update,json=daemonUpdate,proto3" json:"daemon_update,omitempty"`
+	TrayUpdate      *HealthUpdate `protobuf:"bytes,18,opt,name=tray_update,json=trayUpdate,proto3" json:"tray_update,omitempty"`              // Windows only, can progress independently.
+	RetryingWork    *uint32       `protobuf:"varint,19,opt,name=retrying_work,json=retryingWork,proto3,oneof" json:"retrying_work,omitempty"` // Subset of pending work in retry.
+	FailedWork      *uint32       `protobuf:"varint,20,opt,name=failed_work,json=failedWork,proto3,oneof" json:"failed_work,omitempty"`       // Currently parked terminal failures.
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *SourceHealth) Reset() {
+	*x = SourceHealth{}
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SourceHealth) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SourceHealth) ProtoMessage() {}
+
+func (x *SourceHealth) ProtoReflect() protoreflect.Message {
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SourceHealth.ProtoReflect.Descriptor instead.
+func (*SourceHealth) Descriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *SourceHealth) GetResetMarker() []byte {
+	if x != nil {
+		return x.ResetMarker
+	}
+	return nil
+}
+
+func (x *SourceHealth) GetReportSequence() uint64 {
+	if x != nil && x.ReportSequence != nil {
+		return *x.ReportSequence
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetDaemonVersion() string {
+	if x != nil && x.DaemonVersion != nil {
+		return *x.DaemonVersion
+	}
+	return ""
+}
+
+func (x *SourceHealth) GetTrayVersion() string {
+	if x != nil && x.TrayVersion != nil {
+		return *x.TrayVersion
+	}
+	return ""
+}
+
+func (x *SourceHealth) GetPlugins() []*HealthPlugin {
+	if x != nil {
+		return x.Plugins
+	}
+	return nil
+}
+
+func (x *SourceHealth) GetOs() HealthOS {
+	if x != nil && x.Os != nil {
+		return *x.Os
+	}
+	return HealthOS_HEALTH_OS_UNSPECIFIED
+}
+
+func (x *SourceHealth) GetArch() HealthArch {
+	if x != nil && x.Arch != nil {
+		return *x.Arch
+	}
+	return HealthArch_HEALTH_ARCH_UNSPECIFIED
+}
+
+func (x *SourceHealth) GetUptimeSeconds() uint64 {
+	if x != nil && x.UptimeSeconds != nil {
+		return *x.UptimeSeconds
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetResidentMemoryBytes() uint64 {
+	if x != nil && x.ResidentMemoryBytes != nil {
+		return *x.ResidentMemoryBytes
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetWatchState() HealthWatchState {
+	if x != nil && x.WatchState != nil {
+		return *x.WatchState
+	}
+	return HealthWatchState_HEALTH_WATCH_STATE_UNSPECIFIED
+}
+
+func (x *SourceHealth) GetWatchedGames() uint32 {
+	if x != nil && x.WatchedGames != nil {
+		return *x.WatchedGames
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetPendingWork() uint32 {
+	if x != nil && x.PendingWork != nil {
+		return *x.PendingWork
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetOldestPendingAgeSeconds() uint64 {
+	if x != nil && x.OldestPendingAgeSeconds != nil {
+		return *x.OldestPendingAgeSeconds
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetOutcomes() []*HealthOutcome {
+	if x != nil {
+		return x.Outcomes
+	}
+	return nil
+}
+
+func (x *SourceHealth) GetConfirmedUploadsTotal() uint64 {
+	if x != nil && x.ConfirmedUploadsTotal != nil {
+		return *x.ConfirmedUploadsTotal
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetReconnectsTotal() uint64 {
+	if x != nil && x.ReconnectsTotal != nil {
+		return *x.ReconnectsTotal
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetDaemonUpdate() *HealthUpdate {
+	if x != nil {
+		return x.DaemonUpdate
+	}
+	return nil
+}
+
+func (x *SourceHealth) GetTrayUpdate() *HealthUpdate {
+	if x != nil {
+		return x.TrayUpdate
+	}
+	return nil
+}
+
+func (x *SourceHealth) GetRetryingWork() uint32 {
+	if x != nil && x.RetryingWork != nil {
+		return *x.RetryingWork
+	}
+	return 0
+}
+
+func (x *SourceHealth) GetFailedWork() uint32 {
+	if x != nil && x.FailedWork != nil {
+		return *x.FailedWork
+	}
+	return 0
+}
+
+type HealthPlugin struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Only public catalog game IDs, [a-z0-9][a-z0-9-]{0,31}. No local names.
+	GameId        *string `protobuf:"bytes,1,opt,name=game_id,json=gameId,proto3,oneof" json:"game_id,omitempty"`
+	Version       *string `protobuf:"bytes,2,opt,name=version,proto3,oneof" json:"version,omitempty"` // Installed plugin release.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthPlugin) Reset() {
+	*x = HealthPlugin{}
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[51]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthPlugin) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthPlugin) ProtoMessage() {}
+
+func (x *HealthPlugin) ProtoReflect() protoreflect.Message {
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[51]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthPlugin.ProtoReflect.Descriptor instead.
+func (*HealthPlugin) Descriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *HealthPlugin) GetGameId() string {
+	if x != nil && x.GameId != nil {
+		return *x.GameId
+	}
+	return ""
+}
+
+func (x *HealthPlugin) GetVersion() string {
+	if x != nil && x.Version != nil {
+		return *x.Version
+	}
+	return ""
+}
+
+// Attribute each event to exactly one category. Never use error text as a key.
+type HealthOutcome struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Category      *HealthCategory        `protobuf:"varint,1,opt,name=category,proto3,enum=savecraft.v1.HealthCategory,oneof" json:"category,omitempty"`
+	RetriesTotal  *uint64                `protobuf:"varint,2,opt,name=retries_total,json=retriesTotal,proto3,oneof" json:"retries_total,omitempty"`    // Additional attempts actually started.
+	FailuresTotal *uint64                `protobuf:"varint,3,opt,name=failures_total,json=failuresTotal,proto3,oneof" json:"failures_total,omitempty"` // Failed attempts, including retryable ones.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthOutcome) Reset() {
+	*x = HealthOutcome{}
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[52]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthOutcome) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthOutcome) ProtoMessage() {}
+
+func (x *HealthOutcome) ProtoReflect() protoreflect.Message {
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[52]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthOutcome.ProtoReflect.Descriptor instead.
+func (*HealthOutcome) Descriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{52}
+}
+
+func (x *HealthOutcome) GetCategory() HealthCategory {
+	if x != nil && x.Category != nil {
+		return *x.Category
+	}
+	return HealthCategory_HEALTH_CATEGORY_UNSPECIFIED
+}
+
+func (x *HealthOutcome) GetRetriesTotal() uint64 {
+	if x != nil && x.RetriesTotal != nil {
+		return *x.RetriesTotal
+	}
+	return 0
+}
+
+func (x *HealthOutcome) GetFailuresTotal() uint64 {
+	if x != nil && x.FailuresTotal != nil {
+		return *x.FailuresTotal
+	}
+	return 0
+}
+
+// Latest observed component install or update state. Stages may be skipped
+// between reports. Never infer installation or reconnect from a download.
+type HealthUpdate struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	TargetVersion   *string                `protobuf:"bytes,1,opt,name=target_version,json=targetVersion,proto3,oneof" json:"target_version,omitempty"`
+	Stage           *HealthUpdateStage     `protobuf:"varint,2,opt,name=stage,proto3,enum=savecraft.v1.HealthUpdateStage,oneof" json:"stage,omitempty"`
+	FailureCategory *HealthCategory        `protobuf:"varint,3,opt,name=failure_category,json=failureCategory,proto3,enum=savecraft.v1.HealthCategory,oneof" json:"failure_category,omitempty"` // Only when FAILED.
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *HealthUpdate) Reset() {
+	*x = HealthUpdate{}
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[53]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthUpdate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthUpdate) ProtoMessage() {}
+
+func (x *HealthUpdate) ProtoReflect() protoreflect.Message {
+	mi := &file_savecraft_v1_protocol_proto_msgTypes[53]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthUpdate.ProtoReflect.Descriptor instead.
+func (*HealthUpdate) Descriptor() ([]byte, []int) {
+	return file_savecraft_v1_protocol_proto_rawDescGZIP(), []int{53}
+}
+
+func (x *HealthUpdate) GetTargetVersion() string {
+	if x != nil && x.TargetVersion != nil {
+		return *x.TargetVersion
+	}
+	return ""
+}
+
+func (x *HealthUpdate) GetStage() HealthUpdateStage {
+	if x != nil && x.Stage != nil {
+		return *x.Stage
+	}
+	return HealthUpdateStage_HEALTH_UPDATE_STAGE_UNSPECIFIED
+}
+
+func (x *HealthUpdate) GetFailureCategory() HealthCategory {
+	if x != nil && x.FailureCategory != nil {
+		return *x.FailureCategory
+	}
+	return HealthCategory_HEALTH_CATEGORY_UNSPECIFIED
+}
+
 var File_savecraft_v1_protocol_proto protoreflect.FileDescriptor
 
 const file_savecraft_v1_protocol_proto_rawDesc = "" +
@@ -4043,8 +4780,9 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\bhostname\x18\a \x01(\tR\bhostname\x12\x16\n" +
 	"\x06device\x18\b \x01(\tR\x06deviceJ\x04\b\x01\x10\x02\"O\n" +
 	"\rSourceOffline\x128\n" +
-	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestampJ\x04\b\x01\x10\x02\"\x11\n" +
-	"\x0fSourceHeartbeat\":\n" +
+	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestampJ\x04\b\x01\x10\x02\"E\n" +
+	"\x0fSourceHeartbeat\x122\n" +
+	"\x06health\x18\x01 \x01(\v2\x1a.savecraft.v1.SourceHealthR\x06health\":\n" +
 	"\vScanStarted\x12\x17\n" +
 	"\agame_id\x18\x01 \x01(\tR\x06gameId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\"|\n" +
@@ -4267,7 +5005,71 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\fSaveIdentity\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12-\n" +
 	"\x05extra\x18\x02 \x01(\v2\x17.google.protobuf.StructR\x05extra\x12!\n" +
-	"\fdisplay_name\x18\x03 \x01(\tR\vdisplayName*\xc6\x01\n" +
+	"\fdisplay_name\x18\x03 \x01(\tR\vdisplayName\"\xac\n" +
+	"\n" +
+	"\fSourceHealth\x12&\n" +
+	"\freset_marker\x18\x01 \x01(\fH\x00R\vresetMarker\x88\x01\x01\x12,\n" +
+	"\x0freport_sequence\x18\x02 \x01(\x04H\x01R\x0ereportSequence\x88\x01\x01\x12*\n" +
+	"\x0edaemon_version\x18\x03 \x01(\tH\x02R\rdaemonVersion\x88\x01\x01\x12&\n" +
+	"\ftray_version\x18\x04 \x01(\tH\x03R\vtrayVersion\x88\x01\x01\x124\n" +
+	"\aplugins\x18\x05 \x03(\v2\x1a.savecraft.v1.HealthPluginR\aplugins\x12+\n" +
+	"\x02os\x18\x06 \x01(\x0e2\x16.savecraft.v1.HealthOSH\x04R\x02os\x88\x01\x01\x121\n" +
+	"\x04arch\x18\a \x01(\x0e2\x18.savecraft.v1.HealthArchH\x05R\x04arch\x88\x01\x01\x12*\n" +
+	"\x0euptime_seconds\x18\b \x01(\x04H\x06R\ruptimeSeconds\x88\x01\x01\x127\n" +
+	"\x15resident_memory_bytes\x18\t \x01(\x04H\aR\x13residentMemoryBytes\x88\x01\x01\x12D\n" +
+	"\vwatch_state\x18\n" +
+	" \x01(\x0e2\x1e.savecraft.v1.HealthWatchStateH\bR\n" +
+	"watchState\x88\x01\x01\x12(\n" +
+	"\rwatched_games\x18\v \x01(\rH\tR\fwatchedGames\x88\x01\x01\x12&\n" +
+	"\fpending_work\x18\f \x01(\rH\n" +
+	"R\vpendingWork\x88\x01\x01\x12@\n" +
+	"\x1aoldest_pending_age_seconds\x18\r \x01(\x04H\vR\x17oldestPendingAgeSeconds\x88\x01\x01\x127\n" +
+	"\boutcomes\x18\x0e \x03(\v2\x1b.savecraft.v1.HealthOutcomeR\boutcomes\x12;\n" +
+	"\x17confirmed_uploads_total\x18\x0f \x01(\x04H\fR\x15confirmedUploadsTotal\x88\x01\x01\x12.\n" +
+	"\x10reconnects_total\x18\x10 \x01(\x04H\rR\x0freconnectsTotal\x88\x01\x01\x12?\n" +
+	"\rdaemon_update\x18\x11 \x01(\v2\x1a.savecraft.v1.HealthUpdateR\fdaemonUpdate\x12;\n" +
+	"\vtray_update\x18\x12 \x01(\v2\x1a.savecraft.v1.HealthUpdateR\n" +
+	"trayUpdate\x12(\n" +
+	"\rretrying_work\x18\x13 \x01(\rH\x0eR\fretryingWork\x88\x01\x01\x12$\n" +
+	"\vfailed_work\x18\x14 \x01(\rH\x0fR\n" +
+	"failedWork\x88\x01\x01B\x0f\n" +
+	"\r_reset_markerB\x12\n" +
+	"\x10_report_sequenceB\x11\n" +
+	"\x0f_daemon_versionB\x0f\n" +
+	"\r_tray_versionB\x05\n" +
+	"\x03_osB\a\n" +
+	"\x05_archB\x11\n" +
+	"\x0f_uptime_secondsB\x18\n" +
+	"\x16_resident_memory_bytesB\x0e\n" +
+	"\f_watch_stateB\x10\n" +
+	"\x0e_watched_gamesB\x0f\n" +
+	"\r_pending_workB\x1d\n" +
+	"\x1b_oldest_pending_age_secondsB\x1a\n" +
+	"\x18_confirmed_uploads_totalB\x13\n" +
+	"\x11_reconnects_totalB\x10\n" +
+	"\x0e_retrying_workB\x0e\n" +
+	"\f_failed_work\"c\n" +
+	"\fHealthPlugin\x12\x1c\n" +
+	"\agame_id\x18\x01 \x01(\tH\x00R\x06gameId\x88\x01\x01\x12\x1d\n" +
+	"\aversion\x18\x02 \x01(\tH\x01R\aversion\x88\x01\x01B\n" +
+	"\n" +
+	"\b_game_idB\n" +
+	"\n" +
+	"\b_version\"\xd6\x01\n" +
+	"\rHealthOutcome\x12=\n" +
+	"\bcategory\x18\x01 \x01(\x0e2\x1c.savecraft.v1.HealthCategoryH\x00R\bcategory\x88\x01\x01\x12(\n" +
+	"\rretries_total\x18\x02 \x01(\x04H\x01R\fretriesTotal\x88\x01\x01\x12*\n" +
+	"\x0efailures_total\x18\x03 \x01(\x04H\x02R\rfailuresTotal\x88\x01\x01B\v\n" +
+	"\t_categoryB\x10\n" +
+	"\x0e_retries_totalB\x11\n" +
+	"\x0f_failures_total\"\xf6\x01\n" +
+	"\fHealthUpdate\x12*\n" +
+	"\x0etarget_version\x18\x01 \x01(\tH\x00R\rtargetVersion\x88\x01\x01\x12:\n" +
+	"\x05stage\x18\x02 \x01(\x0e2\x1f.savecraft.v1.HealthUpdateStageH\x01R\x05stage\x88\x01\x01\x12L\n" +
+	"\x10failure_category\x18\x03 \x01(\x0e2\x1c.savecraft.v1.HealthCategoryH\x02R\x0ffailureCategory\x88\x01\x01B\x11\n" +
+	"\x0f_target_versionB\b\n" +
+	"\x06_stageB\x13\n" +
+	"\x11_failure_category*\xc6\x01\n" +
 	"\x0eParseErrorType\x12 \n" +
 	"\x1cPARSE_ERROR_TYPE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$PARSE_ERROR_TYPE_UNSUPPORTED_VERSION\x10\x01\x12!\n" +
@@ -4288,7 +5090,55 @@ const file_savecraft_v1_protocol_proto_rawDesc = "" +
 	"\x1dPUSH_SAVE_ERROR_INVALID_INPUT\x10\x03\x12%\n" +
 	"!PUSH_SAVE_ERROR_TOO_MANY_SECTIONS\x10\x04\x12\x1d\n" +
 	"\x19PUSH_SAVE_ERROR_TOO_LARGE\x10\x05\x12\x1d\n" +
-	"\x19PUSH_SAVE_ERROR_RETRYABLE\x10\x06B8Z6github.com/joshsymonds/savecraft-client/internal/protob\x06proto3"
+	"\x19PUSH_SAVE_ERROR_RETRYABLE\x10\x06*Q\n" +
+	"\bHealthOS\x12\x19\n" +
+	"\x15HEALTH_OS_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fHEALTH_OS_LINUX\x10\x01\x12\x15\n" +
+	"\x11HEALTH_OS_WINDOWS\x10\x02*W\n" +
+	"\n" +
+	"HealthArch\x12\x1b\n" +
+	"\x17HEALTH_ARCH_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11HEALTH_ARCH_AMD64\x10\x01\x12\x15\n" +
+	"\x11HEALTH_ARCH_ARM64\x10\x02*\xb2\x01\n" +
+	"\x10HealthWatchState\x12\"\n" +
+	"\x1eHEALTH_WATCH_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
+	"\x17HEALTH_WATCH_STATE_IDLE\x10\x01\x12\x1d\n" +
+	"\x19HEALTH_WATCH_STATE_ACTIVE\x10\x02\x12\x1f\n" +
+	"\x1bHEALTH_WATCH_STATE_DEGRADED\x10\x03\x12\x1d\n" +
+	"\x19HEALTH_WATCH_STATE_FAILED\x10\x04*\x9c\x04\n" +
+	"\x0eHealthCategory\x12\x1f\n" +
+	"\x1bHEALTH_CATEGORY_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15HEALTH_CATEGORY_WATCH\x10\x01\x12\x18\n" +
+	"\x14HEALTH_CATEGORY_READ\x10\x02\x12\x19\n" +
+	"\x15HEALTH_CATEGORY_PARSE\x10\x03\x12\x1a\n" +
+	"\x16HEALTH_CATEGORY_PLUGIN\x10\x04\x12$\n" +
+	" HEALTH_CATEGORY_UPLOAD_TRANSPORT\x10\x05\x12\"\n" +
+	"\x1eHEALTH_CATEGORY_UPLOAD_TIMEOUT\x10\x06\x12$\n" +
+	" HEALTH_CATEGORY_UPLOAD_RETRYABLE\x10\a\x12#\n" +
+	"\x1fHEALTH_CATEGORY_UPLOAD_REJECTED\x10\b\x12\x1b\n" +
+	"\x17HEALTH_CATEGORY_CONNECT\x10\t\x12 \n" +
+	"\x1cHEALTH_CATEGORY_UPDATE_CHECK\x10\n" +
+	"\x12#\n" +
+	"\x1fHEALTH_CATEGORY_UPDATE_DOWNLOAD\x10\v\x12!\n" +
+	"\x1dHEALTH_CATEGORY_UPDATE_VERIFY\x10\f\x12\"\n" +
+	"\x1eHEALTH_CATEGORY_UPDATE_INSTALL\x10\r\x12\"\n" +
+	"\x1eHEALTH_CATEGORY_UPDATE_RESTART\x10\x0e\x12\x19\n" +
+	"\x15HEALTH_CATEGORY_OTHER\x10\x0f*\xd5\x03\n" +
+	"\x11HealthUpdateStage\x12#\n" +
+	"\x1fHEALTH_UPDATE_STAGE_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18HEALTH_UPDATE_STAGE_IDLE\x10\x01\x12\x1f\n" +
+	"\x1bHEALTH_UPDATE_STAGE_OFFERED\x10\x02\x12 \n" +
+	"\x1cHEALTH_UPDATE_STAGE_CHECKING\x10\x03\x12#\n" +
+	"\x1fHEALTH_UPDATE_STAGE_DOWNLOADING\x10\x04\x12 \n" +
+	"\x1cHEALTH_UPDATE_STAGE_VERIFIED\x10\x05\x12\x1e\n" +
+	"\x1aHEALTH_UPDATE_STAGE_STAGED\x10\x06\x12\"\n" +
+	"\x1eHEALTH_UPDATE_STAGE_INSTALLING\x10\a\x12!\n" +
+	"\x1dHEALTH_UPDATE_STAGE_INSTALLED\x10\b\x12\"\n" +
+	"\x1eHEALTH_UPDATE_STAGE_RESTARTING\x10\t\x12#\n" +
+	"\x1fHEALTH_UPDATE_STAGE_RECONNECTED\x10\n" +
+	"\x12\x1e\n" +
+	"\x1aHEALTH_UPDATE_STAGE_FAILED\x10\v\x12#\n" +
+	"\x1fHEALTH_UPDATE_STAGE_ROLLED_BACK\x10\fB8Z6github.com/joshsymonds/savecraft-client/internal/protob\x06proto3"
 
 var (
 	file_savecraft_v1_protocol_proto_rawDescOnce sync.Once
@@ -4302,146 +5152,166 @@ func file_savecraft_v1_protocol_proto_rawDescGZIP() []byte {
 	return file_savecraft_v1_protocol_proto_rawDescData
 }
 
-var file_savecraft_v1_protocol_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_savecraft_v1_protocol_proto_msgTypes = make([]protoimpl.MessageInfo, 52)
+var file_savecraft_v1_protocol_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_savecraft_v1_protocol_proto_msgTypes = make([]protoimpl.MessageInfo, 56)
 var file_savecraft_v1_protocol_proto_goTypes = []any{
 	(ParseErrorType)(0),             // 0: savecraft.v1.ParseErrorType
 	(GameStatusEnum)(0),             // 1: savecraft.v1.GameStatusEnum
 	(PushSaveError)(0),              // 2: savecraft.v1.PushSaveError
-	(*Message)(nil),                 // 3: savecraft.v1.Message
-	(*RelayedMessage)(nil),          // 4: savecraft.v1.RelayedMessage
-	(*SourceOnline)(nil),            // 5: savecraft.v1.SourceOnline
-	(*SourceOffline)(nil),           // 6: savecraft.v1.SourceOffline
-	(*SourceHeartbeat)(nil),         // 7: savecraft.v1.SourceHeartbeat
-	(*ScanStarted)(nil),             // 8: savecraft.v1.ScanStarted
-	(*ScanCompleted)(nil),           // 9: savecraft.v1.ScanCompleted
-	(*GameDetected)(nil),            // 10: savecraft.v1.GameDetected
-	(*GameNotFound)(nil),            // 11: savecraft.v1.GameNotFound
-	(*Watching)(nil),                // 12: savecraft.v1.Watching
-	(*GamesDiscovered)(nil),         // 13: savecraft.v1.GamesDiscovered
-	(*DiscoveredGame)(nil),          // 14: savecraft.v1.DiscoveredGame
-	(*ParseStarted)(nil),            // 15: savecraft.v1.ParseStarted
-	(*PluginStatus)(nil),            // 16: savecraft.v1.PluginStatus
-	(*ParseCompleted)(nil),          // 17: savecraft.v1.ParseCompleted
-	(*ParseFailed)(nil),             // 18: savecraft.v1.ParseFailed
-	(*PushStarted)(nil),             // 19: savecraft.v1.PushStarted
-	(*PushCompleted)(nil),           // 20: savecraft.v1.PushCompleted
-	(*PushFailed)(nil),              // 21: savecraft.v1.PushFailed
-	(*PluginUpdated)(nil),           // 22: savecraft.v1.PluginUpdated
-	(*PluginUpdateCheckFailed)(nil), // 23: savecraft.v1.PluginUpdateCheckFailed
-	(*PluginDownloadFailed)(nil),    // 24: savecraft.v1.PluginDownloadFailed
-	(*ConfigUpdate)(nil),            // 25: savecraft.v1.ConfigUpdate
-	(*GameConfig)(nil),              // 26: savecraft.v1.GameConfig
-	(*ConfigResult)(nil),            // 27: savecraft.v1.ConfigResult
-	(*GameConfigResult)(nil),        // 28: savecraft.v1.GameConfigResult
-	(*RescanGame)(nil),              // 29: savecraft.v1.RescanGame
-	(*PluginAvailable)(nil),         // 30: savecraft.v1.PluginAvailable
-	(*DiscoverGames)(nil),           // 31: savecraft.v1.DiscoverGames
-	(*SourceState)(nil),             // 32: savecraft.v1.SourceState
-	(*SourceInfo)(nil),              // 33: savecraft.v1.SourceInfo
-	(*GameInfo)(nil),                // 34: savecraft.v1.GameInfo
-	(*ParseFailure)(nil),            // 35: savecraft.v1.ParseFailure
-	(*SaveInfo)(nil),                // 36: savecraft.v1.SaveInfo
-	(*TestPath)(nil),                // 37: savecraft.v1.TestPath
-	(*TestPathResult)(nil),          // 38: savecraft.v1.TestPathResult
-	(*SourceUpdateAvailable)(nil),   // 39: savecraft.v1.SourceUpdateAvailable
-	(*SourceUpdateStarted)(nil),     // 40: savecraft.v1.SourceUpdateStarted
-	(*SourceUpdateFailed)(nil),      // 41: savecraft.v1.SourceUpdateFailed
-	(*Register)(nil),                // 42: savecraft.v1.Register
-	(*RegisterResult)(nil),          // 43: savecraft.v1.RegisterResult
-	(*GameSection)(nil),             // 44: savecraft.v1.GameSection
-	(*PushSave)(nil),                // 45: savecraft.v1.PushSave
-	(*PushSaveResult)(nil),          // 46: savecraft.v1.PushSaveResult
-	(*RefreshLinkCode)(nil),         // 47: savecraft.v1.RefreshLinkCode
-	(*RefreshLinkCodeResult)(nil),   // 48: savecraft.v1.RefreshLinkCodeResult
-	(*SourceLinked)(nil),            // 49: savecraft.v1.SourceLinked
-	(*UnlinkSource)(nil),            // 50: savecraft.v1.UnlinkSource
-	(*DeregisterSource)(nil),        // 51: savecraft.v1.DeregisterSource
-	(*SaveIdentity)(nil),            // 52: savecraft.v1.SaveIdentity
-	nil,                             // 53: savecraft.v1.ConfigUpdate.GamesEntry
-	nil,                             // 54: savecraft.v1.ConfigResult.ResultsEntry
-	(*timestamppb.Timestamp)(nil),   // 55: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),         // 56: google.protobuf.Struct
+	(HealthOS)(0),                   // 3: savecraft.v1.HealthOS
+	(HealthArch)(0),                 // 4: savecraft.v1.HealthArch
+	(HealthWatchState)(0),           // 5: savecraft.v1.HealthWatchState
+	(HealthCategory)(0),             // 6: savecraft.v1.HealthCategory
+	(HealthUpdateStage)(0),          // 7: savecraft.v1.HealthUpdateStage
+	(*Message)(nil),                 // 8: savecraft.v1.Message
+	(*RelayedMessage)(nil),          // 9: savecraft.v1.RelayedMessage
+	(*SourceOnline)(nil),            // 10: savecraft.v1.SourceOnline
+	(*SourceOffline)(nil),           // 11: savecraft.v1.SourceOffline
+	(*SourceHeartbeat)(nil),         // 12: savecraft.v1.SourceHeartbeat
+	(*ScanStarted)(nil),             // 13: savecraft.v1.ScanStarted
+	(*ScanCompleted)(nil),           // 14: savecraft.v1.ScanCompleted
+	(*GameDetected)(nil),            // 15: savecraft.v1.GameDetected
+	(*GameNotFound)(nil),            // 16: savecraft.v1.GameNotFound
+	(*Watching)(nil),                // 17: savecraft.v1.Watching
+	(*GamesDiscovered)(nil),         // 18: savecraft.v1.GamesDiscovered
+	(*DiscoveredGame)(nil),          // 19: savecraft.v1.DiscoveredGame
+	(*ParseStarted)(nil),            // 20: savecraft.v1.ParseStarted
+	(*PluginStatus)(nil),            // 21: savecraft.v1.PluginStatus
+	(*ParseCompleted)(nil),          // 22: savecraft.v1.ParseCompleted
+	(*ParseFailed)(nil),             // 23: savecraft.v1.ParseFailed
+	(*PushStarted)(nil),             // 24: savecraft.v1.PushStarted
+	(*PushCompleted)(nil),           // 25: savecraft.v1.PushCompleted
+	(*PushFailed)(nil),              // 26: savecraft.v1.PushFailed
+	(*PluginUpdated)(nil),           // 27: savecraft.v1.PluginUpdated
+	(*PluginUpdateCheckFailed)(nil), // 28: savecraft.v1.PluginUpdateCheckFailed
+	(*PluginDownloadFailed)(nil),    // 29: savecraft.v1.PluginDownloadFailed
+	(*ConfigUpdate)(nil),            // 30: savecraft.v1.ConfigUpdate
+	(*GameConfig)(nil),              // 31: savecraft.v1.GameConfig
+	(*ConfigResult)(nil),            // 32: savecraft.v1.ConfigResult
+	(*GameConfigResult)(nil),        // 33: savecraft.v1.GameConfigResult
+	(*RescanGame)(nil),              // 34: savecraft.v1.RescanGame
+	(*PluginAvailable)(nil),         // 35: savecraft.v1.PluginAvailable
+	(*DiscoverGames)(nil),           // 36: savecraft.v1.DiscoverGames
+	(*SourceState)(nil),             // 37: savecraft.v1.SourceState
+	(*SourceInfo)(nil),              // 38: savecraft.v1.SourceInfo
+	(*GameInfo)(nil),                // 39: savecraft.v1.GameInfo
+	(*ParseFailure)(nil),            // 40: savecraft.v1.ParseFailure
+	(*SaveInfo)(nil),                // 41: savecraft.v1.SaveInfo
+	(*TestPath)(nil),                // 42: savecraft.v1.TestPath
+	(*TestPathResult)(nil),          // 43: savecraft.v1.TestPathResult
+	(*SourceUpdateAvailable)(nil),   // 44: savecraft.v1.SourceUpdateAvailable
+	(*SourceUpdateStarted)(nil),     // 45: savecraft.v1.SourceUpdateStarted
+	(*SourceUpdateFailed)(nil),      // 46: savecraft.v1.SourceUpdateFailed
+	(*Register)(nil),                // 47: savecraft.v1.Register
+	(*RegisterResult)(nil),          // 48: savecraft.v1.RegisterResult
+	(*GameSection)(nil),             // 49: savecraft.v1.GameSection
+	(*PushSave)(nil),                // 50: savecraft.v1.PushSave
+	(*PushSaveResult)(nil),          // 51: savecraft.v1.PushSaveResult
+	(*RefreshLinkCode)(nil),         // 52: savecraft.v1.RefreshLinkCode
+	(*RefreshLinkCodeResult)(nil),   // 53: savecraft.v1.RefreshLinkCodeResult
+	(*SourceLinked)(nil),            // 54: savecraft.v1.SourceLinked
+	(*UnlinkSource)(nil),            // 55: savecraft.v1.UnlinkSource
+	(*DeregisterSource)(nil),        // 56: savecraft.v1.DeregisterSource
+	(*SaveIdentity)(nil),            // 57: savecraft.v1.SaveIdentity
+	(*SourceHealth)(nil),            // 58: savecraft.v1.SourceHealth
+	(*HealthPlugin)(nil),            // 59: savecraft.v1.HealthPlugin
+	(*HealthOutcome)(nil),           // 60: savecraft.v1.HealthOutcome
+	(*HealthUpdate)(nil),            // 61: savecraft.v1.HealthUpdate
+	nil,                             // 62: savecraft.v1.ConfigUpdate.GamesEntry
+	nil,                             // 63: savecraft.v1.ConfigResult.ResultsEntry
+	(*timestamppb.Timestamp)(nil),   // 64: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),         // 65: google.protobuf.Struct
 }
 var file_savecraft_v1_protocol_proto_depIdxs = []int32{
-	5,  // 0: savecraft.v1.Message.source_online:type_name -> savecraft.v1.SourceOnline
-	6,  // 1: savecraft.v1.Message.source_offline:type_name -> savecraft.v1.SourceOffline
-	7,  // 2: savecraft.v1.Message.source_heartbeat:type_name -> savecraft.v1.SourceHeartbeat
-	8,  // 3: savecraft.v1.Message.scan_started:type_name -> savecraft.v1.ScanStarted
-	9,  // 4: savecraft.v1.Message.scan_completed:type_name -> savecraft.v1.ScanCompleted
-	10, // 5: savecraft.v1.Message.game_detected:type_name -> savecraft.v1.GameDetected
-	11, // 6: savecraft.v1.Message.game_not_found:type_name -> savecraft.v1.GameNotFound
-	12, // 7: savecraft.v1.Message.watching:type_name -> savecraft.v1.Watching
-	13, // 8: savecraft.v1.Message.games_discovered:type_name -> savecraft.v1.GamesDiscovered
-	15, // 9: savecraft.v1.Message.parse_started:type_name -> savecraft.v1.ParseStarted
-	16, // 10: savecraft.v1.Message.plugin_status:type_name -> savecraft.v1.PluginStatus
-	17, // 11: savecraft.v1.Message.parse_completed:type_name -> savecraft.v1.ParseCompleted
-	18, // 12: savecraft.v1.Message.parse_failed:type_name -> savecraft.v1.ParseFailed
-	19, // 13: savecraft.v1.Message.push_started:type_name -> savecraft.v1.PushStarted
-	20, // 14: savecraft.v1.Message.push_completed:type_name -> savecraft.v1.PushCompleted
-	21, // 15: savecraft.v1.Message.push_failed:type_name -> savecraft.v1.PushFailed
-	22, // 16: savecraft.v1.Message.plugin_updated:type_name -> savecraft.v1.PluginUpdated
-	39, // 17: savecraft.v1.Message.source_update_available:type_name -> savecraft.v1.SourceUpdateAvailable
-	40, // 18: savecraft.v1.Message.source_update_started:type_name -> savecraft.v1.SourceUpdateStarted
-	41, // 19: savecraft.v1.Message.source_update_failed:type_name -> savecraft.v1.SourceUpdateFailed
-	23, // 20: savecraft.v1.Message.plugin_update_check_failed:type_name -> savecraft.v1.PluginUpdateCheckFailed
-	24, // 21: savecraft.v1.Message.plugin_download_failed:type_name -> savecraft.v1.PluginDownloadFailed
-	25, // 22: savecraft.v1.Message.config_update:type_name -> savecraft.v1.ConfigUpdate
-	29, // 23: savecraft.v1.Message.rescan_game:type_name -> savecraft.v1.RescanGame
-	30, // 24: savecraft.v1.Message.plugin_available:type_name -> savecraft.v1.PluginAvailable
-	31, // 25: savecraft.v1.Message.discover_games:type_name -> savecraft.v1.DiscoverGames
-	27, // 26: savecraft.v1.Message.config_result:type_name -> savecraft.v1.ConfigResult
-	32, // 27: savecraft.v1.Message.source_state:type_name -> savecraft.v1.SourceState
-	37, // 28: savecraft.v1.Message.test_path:type_name -> savecraft.v1.TestPath
-	38, // 29: savecraft.v1.Message.test_path_result:type_name -> savecraft.v1.TestPathResult
-	42, // 30: savecraft.v1.Message.register:type_name -> savecraft.v1.Register
-	43, // 31: savecraft.v1.Message.register_result:type_name -> savecraft.v1.RegisterResult
-	45, // 32: savecraft.v1.Message.push_save:type_name -> savecraft.v1.PushSave
-	46, // 33: savecraft.v1.Message.push_save_result:type_name -> savecraft.v1.PushSaveResult
-	47, // 34: savecraft.v1.Message.refresh_link_code:type_name -> savecraft.v1.RefreshLinkCode
-	48, // 35: savecraft.v1.Message.refresh_link_code_result:type_name -> savecraft.v1.RefreshLinkCodeResult
-	49, // 36: savecraft.v1.Message.source_linked:type_name -> savecraft.v1.SourceLinked
-	50, // 37: savecraft.v1.Message.unlink_source:type_name -> savecraft.v1.UnlinkSource
-	51, // 38: savecraft.v1.Message.deregister_source:type_name -> savecraft.v1.DeregisterSource
-	55, // 39: savecraft.v1.RelayedMessage.server_timestamp:type_name -> google.protobuf.Timestamp
-	3,  // 40: savecraft.v1.RelayedMessage.message:type_name -> savecraft.v1.Message
-	55, // 41: savecraft.v1.SourceOnline.timestamp:type_name -> google.protobuf.Timestamp
-	55, // 42: savecraft.v1.SourceOffline.timestamp:type_name -> google.protobuf.Timestamp
-	14, // 43: savecraft.v1.GamesDiscovered.games:type_name -> savecraft.v1.DiscoveredGame
-	52, // 44: savecraft.v1.ParseCompleted.identity:type_name -> savecraft.v1.SaveIdentity
-	0,  // 45: savecraft.v1.ParseFailed.error_type:type_name -> savecraft.v1.ParseErrorType
-	52, // 46: savecraft.v1.PushCompleted.identity:type_name -> savecraft.v1.SaveIdentity
-	53, // 47: savecraft.v1.ConfigUpdate.games:type_name -> savecraft.v1.ConfigUpdate.GamesEntry
-	54, // 48: savecraft.v1.ConfigResult.results:type_name -> savecraft.v1.ConfigResult.ResultsEntry
-	33, // 49: savecraft.v1.SourceState.sources:type_name -> savecraft.v1.SourceInfo
-	55, // 50: savecraft.v1.SourceInfo.last_seen:type_name -> google.protobuf.Timestamp
-	34, // 51: savecraft.v1.SourceInfo.games:type_name -> savecraft.v1.GameInfo
-	1,  // 52: savecraft.v1.GameInfo.status:type_name -> savecraft.v1.GameStatusEnum
-	36, // 53: savecraft.v1.GameInfo.saves:type_name -> savecraft.v1.SaveInfo
-	55, // 54: savecraft.v1.GameInfo.last_activity:type_name -> google.protobuf.Timestamp
-	35, // 55: savecraft.v1.GameInfo.last_parse_failure:type_name -> savecraft.v1.ParseFailure
-	0,  // 56: savecraft.v1.ParseFailure.error_type:type_name -> savecraft.v1.ParseErrorType
-	55, // 57: savecraft.v1.ParseFailure.at:type_name -> google.protobuf.Timestamp
-	52, // 58: savecraft.v1.SaveInfo.identity:type_name -> savecraft.v1.SaveIdentity
-	55, // 59: savecraft.v1.SaveInfo.last_updated:type_name -> google.protobuf.Timestamp
-	55, // 60: savecraft.v1.SaveInfo.data_checked_at:type_name -> google.protobuf.Timestamp
-	55, // 61: savecraft.v1.SaveInfo.data_changed_at:type_name -> google.protobuf.Timestamp
-	55, // 62: savecraft.v1.RegisterResult.link_code_expires_at:type_name -> google.protobuf.Timestamp
-	56, // 63: savecraft.v1.GameSection.data:type_name -> google.protobuf.Struct
-	52, // 64: savecraft.v1.PushSave.identity:type_name -> savecraft.v1.SaveIdentity
-	44, // 65: savecraft.v1.PushSave.sections:type_name -> savecraft.v1.GameSection
-	55, // 66: savecraft.v1.PushSave.parsed_at:type_name -> google.protobuf.Timestamp
-	55, // 67: savecraft.v1.PushSaveResult.snapshot_timestamp:type_name -> google.protobuf.Timestamp
-	2,  // 68: savecraft.v1.PushSaveResult.error:type_name -> savecraft.v1.PushSaveError
-	55, // 69: savecraft.v1.RefreshLinkCodeResult.expires_at:type_name -> google.protobuf.Timestamp
-	56, // 70: savecraft.v1.SaveIdentity.extra:type_name -> google.protobuf.Struct
-	26, // 71: savecraft.v1.ConfigUpdate.GamesEntry.value:type_name -> savecraft.v1.GameConfig
-	28, // 72: savecraft.v1.ConfigResult.ResultsEntry.value:type_name -> savecraft.v1.GameConfigResult
-	73, // [73:73] is the sub-list for method output_type
-	73, // [73:73] is the sub-list for method input_type
-	73, // [73:73] is the sub-list for extension type_name
-	73, // [73:73] is the sub-list for extension extendee
-	0,  // [0:73] is the sub-list for field type_name
+	10, // 0: savecraft.v1.Message.source_online:type_name -> savecraft.v1.SourceOnline
+	11, // 1: savecraft.v1.Message.source_offline:type_name -> savecraft.v1.SourceOffline
+	12, // 2: savecraft.v1.Message.source_heartbeat:type_name -> savecraft.v1.SourceHeartbeat
+	13, // 3: savecraft.v1.Message.scan_started:type_name -> savecraft.v1.ScanStarted
+	14, // 4: savecraft.v1.Message.scan_completed:type_name -> savecraft.v1.ScanCompleted
+	15, // 5: savecraft.v1.Message.game_detected:type_name -> savecraft.v1.GameDetected
+	16, // 6: savecraft.v1.Message.game_not_found:type_name -> savecraft.v1.GameNotFound
+	17, // 7: savecraft.v1.Message.watching:type_name -> savecraft.v1.Watching
+	18, // 8: savecraft.v1.Message.games_discovered:type_name -> savecraft.v1.GamesDiscovered
+	20, // 9: savecraft.v1.Message.parse_started:type_name -> savecraft.v1.ParseStarted
+	21, // 10: savecraft.v1.Message.plugin_status:type_name -> savecraft.v1.PluginStatus
+	22, // 11: savecraft.v1.Message.parse_completed:type_name -> savecraft.v1.ParseCompleted
+	23, // 12: savecraft.v1.Message.parse_failed:type_name -> savecraft.v1.ParseFailed
+	24, // 13: savecraft.v1.Message.push_started:type_name -> savecraft.v1.PushStarted
+	25, // 14: savecraft.v1.Message.push_completed:type_name -> savecraft.v1.PushCompleted
+	26, // 15: savecraft.v1.Message.push_failed:type_name -> savecraft.v1.PushFailed
+	27, // 16: savecraft.v1.Message.plugin_updated:type_name -> savecraft.v1.PluginUpdated
+	44, // 17: savecraft.v1.Message.source_update_available:type_name -> savecraft.v1.SourceUpdateAvailable
+	45, // 18: savecraft.v1.Message.source_update_started:type_name -> savecraft.v1.SourceUpdateStarted
+	46, // 19: savecraft.v1.Message.source_update_failed:type_name -> savecraft.v1.SourceUpdateFailed
+	28, // 20: savecraft.v1.Message.plugin_update_check_failed:type_name -> savecraft.v1.PluginUpdateCheckFailed
+	29, // 21: savecraft.v1.Message.plugin_download_failed:type_name -> savecraft.v1.PluginDownloadFailed
+	30, // 22: savecraft.v1.Message.config_update:type_name -> savecraft.v1.ConfigUpdate
+	34, // 23: savecraft.v1.Message.rescan_game:type_name -> savecraft.v1.RescanGame
+	35, // 24: savecraft.v1.Message.plugin_available:type_name -> savecraft.v1.PluginAvailable
+	36, // 25: savecraft.v1.Message.discover_games:type_name -> savecraft.v1.DiscoverGames
+	32, // 26: savecraft.v1.Message.config_result:type_name -> savecraft.v1.ConfigResult
+	37, // 27: savecraft.v1.Message.source_state:type_name -> savecraft.v1.SourceState
+	42, // 28: savecraft.v1.Message.test_path:type_name -> savecraft.v1.TestPath
+	43, // 29: savecraft.v1.Message.test_path_result:type_name -> savecraft.v1.TestPathResult
+	47, // 30: savecraft.v1.Message.register:type_name -> savecraft.v1.Register
+	48, // 31: savecraft.v1.Message.register_result:type_name -> savecraft.v1.RegisterResult
+	50, // 32: savecraft.v1.Message.push_save:type_name -> savecraft.v1.PushSave
+	51, // 33: savecraft.v1.Message.push_save_result:type_name -> savecraft.v1.PushSaveResult
+	52, // 34: savecraft.v1.Message.refresh_link_code:type_name -> savecraft.v1.RefreshLinkCode
+	53, // 35: savecraft.v1.Message.refresh_link_code_result:type_name -> savecraft.v1.RefreshLinkCodeResult
+	54, // 36: savecraft.v1.Message.source_linked:type_name -> savecraft.v1.SourceLinked
+	55, // 37: savecraft.v1.Message.unlink_source:type_name -> savecraft.v1.UnlinkSource
+	56, // 38: savecraft.v1.Message.deregister_source:type_name -> savecraft.v1.DeregisterSource
+	64, // 39: savecraft.v1.RelayedMessage.server_timestamp:type_name -> google.protobuf.Timestamp
+	8,  // 40: savecraft.v1.RelayedMessage.message:type_name -> savecraft.v1.Message
+	64, // 41: savecraft.v1.SourceOnline.timestamp:type_name -> google.protobuf.Timestamp
+	64, // 42: savecraft.v1.SourceOffline.timestamp:type_name -> google.protobuf.Timestamp
+	58, // 43: savecraft.v1.SourceHeartbeat.health:type_name -> savecraft.v1.SourceHealth
+	19, // 44: savecraft.v1.GamesDiscovered.games:type_name -> savecraft.v1.DiscoveredGame
+	57, // 45: savecraft.v1.ParseCompleted.identity:type_name -> savecraft.v1.SaveIdentity
+	0,  // 46: savecraft.v1.ParseFailed.error_type:type_name -> savecraft.v1.ParseErrorType
+	57, // 47: savecraft.v1.PushCompleted.identity:type_name -> savecraft.v1.SaveIdentity
+	62, // 48: savecraft.v1.ConfigUpdate.games:type_name -> savecraft.v1.ConfigUpdate.GamesEntry
+	63, // 49: savecraft.v1.ConfigResult.results:type_name -> savecraft.v1.ConfigResult.ResultsEntry
+	38, // 50: savecraft.v1.SourceState.sources:type_name -> savecraft.v1.SourceInfo
+	64, // 51: savecraft.v1.SourceInfo.last_seen:type_name -> google.protobuf.Timestamp
+	39, // 52: savecraft.v1.SourceInfo.games:type_name -> savecraft.v1.GameInfo
+	1,  // 53: savecraft.v1.GameInfo.status:type_name -> savecraft.v1.GameStatusEnum
+	41, // 54: savecraft.v1.GameInfo.saves:type_name -> savecraft.v1.SaveInfo
+	64, // 55: savecraft.v1.GameInfo.last_activity:type_name -> google.protobuf.Timestamp
+	40, // 56: savecraft.v1.GameInfo.last_parse_failure:type_name -> savecraft.v1.ParseFailure
+	0,  // 57: savecraft.v1.ParseFailure.error_type:type_name -> savecraft.v1.ParseErrorType
+	64, // 58: savecraft.v1.ParseFailure.at:type_name -> google.protobuf.Timestamp
+	57, // 59: savecraft.v1.SaveInfo.identity:type_name -> savecraft.v1.SaveIdentity
+	64, // 60: savecraft.v1.SaveInfo.last_updated:type_name -> google.protobuf.Timestamp
+	64, // 61: savecraft.v1.SaveInfo.data_checked_at:type_name -> google.protobuf.Timestamp
+	64, // 62: savecraft.v1.SaveInfo.data_changed_at:type_name -> google.protobuf.Timestamp
+	64, // 63: savecraft.v1.RegisterResult.link_code_expires_at:type_name -> google.protobuf.Timestamp
+	65, // 64: savecraft.v1.GameSection.data:type_name -> google.protobuf.Struct
+	57, // 65: savecraft.v1.PushSave.identity:type_name -> savecraft.v1.SaveIdentity
+	49, // 66: savecraft.v1.PushSave.sections:type_name -> savecraft.v1.GameSection
+	64, // 67: savecraft.v1.PushSave.parsed_at:type_name -> google.protobuf.Timestamp
+	64, // 68: savecraft.v1.PushSaveResult.snapshot_timestamp:type_name -> google.protobuf.Timestamp
+	2,  // 69: savecraft.v1.PushSaveResult.error:type_name -> savecraft.v1.PushSaveError
+	64, // 70: savecraft.v1.RefreshLinkCodeResult.expires_at:type_name -> google.protobuf.Timestamp
+	65, // 71: savecraft.v1.SaveIdentity.extra:type_name -> google.protobuf.Struct
+	59, // 72: savecraft.v1.SourceHealth.plugins:type_name -> savecraft.v1.HealthPlugin
+	3,  // 73: savecraft.v1.SourceHealth.os:type_name -> savecraft.v1.HealthOS
+	4,  // 74: savecraft.v1.SourceHealth.arch:type_name -> savecraft.v1.HealthArch
+	5,  // 75: savecraft.v1.SourceHealth.watch_state:type_name -> savecraft.v1.HealthWatchState
+	60, // 76: savecraft.v1.SourceHealth.outcomes:type_name -> savecraft.v1.HealthOutcome
+	61, // 77: savecraft.v1.SourceHealth.daemon_update:type_name -> savecraft.v1.HealthUpdate
+	61, // 78: savecraft.v1.SourceHealth.tray_update:type_name -> savecraft.v1.HealthUpdate
+	6,  // 79: savecraft.v1.HealthOutcome.category:type_name -> savecraft.v1.HealthCategory
+	7,  // 80: savecraft.v1.HealthUpdate.stage:type_name -> savecraft.v1.HealthUpdateStage
+	6,  // 81: savecraft.v1.HealthUpdate.failure_category:type_name -> savecraft.v1.HealthCategory
+	31, // 82: savecraft.v1.ConfigUpdate.GamesEntry.value:type_name -> savecraft.v1.GameConfig
+	33, // 83: savecraft.v1.ConfigResult.ResultsEntry.value:type_name -> savecraft.v1.GameConfigResult
+	84, // [84:84] is the sub-list for method output_type
+	84, // [84:84] is the sub-list for method input_type
+	84, // [84:84] is the sub-list for extension type_name
+	84, // [84:84] is the sub-list for extension extendee
+	0,  // [0:84] is the sub-list for field type_name
 }
 
 func init() { file_savecraft_v1_protocol_proto_init() }
@@ -4492,13 +5362,17 @@ func file_savecraft_v1_protocol_proto_init() {
 	}
 	file_savecraft_v1_protocol_proto_msgTypes[42].OneofWrappers = []any{}
 	file_savecraft_v1_protocol_proto_msgTypes[43].OneofWrappers = []any{}
+	file_savecraft_v1_protocol_proto_msgTypes[50].OneofWrappers = []any{}
+	file_savecraft_v1_protocol_proto_msgTypes[51].OneofWrappers = []any{}
+	file_savecraft_v1_protocol_proto_msgTypes[52].OneofWrappers = []any{}
+	file_savecraft_v1_protocol_proto_msgTypes[53].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_savecraft_v1_protocol_proto_rawDesc), len(file_savecraft_v1_protocol_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   52,
+			NumEnums:      8,
+			NumMessages:   56,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

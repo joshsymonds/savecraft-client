@@ -229,7 +229,7 @@ func (status *DeliveryStatus) countAttempt(pending *pendingSave) {
 		if pending.problem > status.Problem {
 			status.Problem = pending.problem
 		}
-	case pending.due.IsZero():
+	case pending.id == "" && pending.due.IsZero():
 		status.Failed++
 		if status.Problem == "" {
 			status.Problem = "rescan or reconnect to retry"

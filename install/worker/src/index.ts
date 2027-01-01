@@ -1,4 +1,4 @@
-interface Env {
+export interface Env {
 	INSTALL_URL: string;
 	SERVER_URL: string;
 	REDIRECT_URL: string;
@@ -35,6 +35,22 @@ async function readJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
 	return (await obj.json()) as T;
 }
 
+// A single conditional write selects the complete version. Old installations
+// have only the unversioned copies and possibly a Windows setup pointer.
+async function stablePrefix(env: Env): Promise<string> {
+	const obj = await env.INSTALL.get('channels/daemon.json');
+	if (!obj) return 'daemon/';
+	const current = await obj.json<{ version: string; candidateSha256: string }>();
+	const versionPattern = env.APP_NAME === 'savecraft-staging'
+		? /^0\.0\.0-dev\.[1-9]\d{0,8}\.[0-9a-f]{7}$/
+		: /^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){2}$/;
+	if (typeof current.version !== 'string' || typeof current.candidateSha256 !== 'string' ||
+		!versionPattern.test(current.version) || !/^[0-9a-f]{64}$/.test(current.candidateSha256)) {
+		throw new Error('Invalid stable channel');
+	}
+	return `daemon/v${current.version}/`;
+}
+
 async function handleInstallScript(request: Request, env: Env): Promise<Response> {
 	const ua = request.headers.get('user-agent') ?? '';
 
@@ -51,11 +67,13 @@ async function handleInstallScript(request: Request, env: Env): Promise<Response
 	}
 
 	// Read metadata from R2 to inject into the script
+	const prefix = await stablePrefix(env);
 	const [manifest, metadata] = await Promise.all([
-		readJson<DaemonManifest>(env.INSTALL, 'daemon/manifest.json'),
+		readJson<DaemonManifest>(env.INSTALL, prefix + 'manifest.json'),
 		readJson<InstallerMetadata>(env.INSTALL, 'curl/metadata.json'),
 	]);
 
+	if (prefix !== 'daemon/' && !manifest?.ed25519PublicKey) throw new Error('Missing stable manifest');
 	const pubkey = manifest?.ed25519PublicKey ?? '';
 	const installerVersion = metadata?.version ?? 'dev';
 
@@ -91,9 +109,11 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		return handleWindowsInstall(env);
 	}
 
-	let key = `daemon/${path}`;
+	const versioned = /^v[^/]+\//.test(path);
+	const prefix = versioned ? 'daemon/' : await stablePrefix(env);
+	let key = prefix + path;
 	const currentSetup = path === `${env.APP_NAME}-setup.exe`;
-	if (currentSetup) {
+	if (currentSetup && prefix === 'daemon/') {
 		// Keep the public URL stable even if a delayed compatibility PUT
 		// overwrites the unversioned copy during cutover.
 		const release = await readJson<InstallerMetadata>(env.INSTALL, 'daemon/setup.json');
@@ -110,7 +130,7 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		headers: {
 			'content-type': contentType,
 			'content-length': obj.size.toString(),
-			...((currentSetup || path === 'setup.json') && { 'cache-control': 'no-store' }),
+			'cache-control': 'no-store',
 			...(path.endsWith(`${env.APP_NAME}-setup.exe`) && {
 				'content-disposition': `attachment; filename="${env.APP_NAME}-setup.exe"`,
 			}),
@@ -127,10 +147,13 @@ export default {
 		const url = new URL(request.url);
 		const path = url.pathname;
 
-		if (path.startsWith('/daemon/')) {
-			return handleDaemon(path.slice('/daemon/'.length), env);
+		try {
+			if (path.startsWith('/daemon/')) {
+				return await handleDaemon(path.slice('/daemon/'.length), env);
+			}
+			return await handleInstallScript(request, env);
+		} catch {
+			return new Response('Install storage unavailable\n', { status: 503, headers: { 'cache-control': 'no-store' } });
 		}
-
-		return handleInstallScript(request, env);
 	},
 } satisfies ExportedHandler<Env>;

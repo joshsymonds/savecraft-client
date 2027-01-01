@@ -328,6 +328,9 @@ jobs:
       - name: Check daemon handoff and profile routing
         run: go test -v -run '^(TestComponentRealDaemonHandoff|TestStopUsesProfilePort|TestProfile.*)$' ./cmd/savecraftd/cmd ./internal/localapi
 
+      - name: Check desktop health and native working set
+        run: go test -count=1 -v -run '^TestHealth' ./internal/daemon
+
       - name: Run selfupdate tests
         run: go test -v ./internal/selfupdate/...
 

@@ -83,131 +83,196 @@ namespace Savecraft.V1 {
             "VGltZXN0YW1wEhAKCHBsYXRmb3JtGAQgASgJEgoKAm9zGAUgASgJEgwKBGFy",
             "Y2gYBiABKAkSEAoIaG9zdG5hbWUYByABKAkSDgoGZGV2aWNlGAggASgJSgQI",
             "ARACIkQKDVNvdXJjZU9mZmxpbmUSLQoJdGltZXN0YW1wGAIgASgLMhouZ29v",
-            "Z2xlLnByb3RvYnVmLlRpbWVzdGFtcEoECAEQAiIRCg9Tb3VyY2VIZWFydGJl",
-            "YXQiLAoLU2NhblN0YXJ0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIMCgRwYXRoGAIg",
-            "ASgJIlcKDVNjYW5Db21wbGV0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIMCgRwYXRo",
-            "GAIgASgJEhMKC2ZpbGVzX2ZvdW5kGAMgASgFEhIKCmZpbGVfbmFtZXMYBCAD",
-            "KAkiQQoMR2FtZURldGVjdGVkEg8KB2dhbWVfaWQYASABKAkSDAoEcGF0aBgC",
-            "IAEoCRISCgpzYXZlX2NvdW50GAMgASgFIjYKDEdhbWVOb3RGb3VuZBIPCgdn",
-            "YW1lX2lkGAEgASgJEhUKDXBhdGhzX2NoZWNrZWQYAiADKAkiQgoIV2F0Y2hp",
-            "bmcSDwoHZ2FtZV9pZBgBIAEoCRIMCgRwYXRoGAIgASgJEhcKD2ZpbGVzX21v",
-            "bml0b3JlZBgDIAEoBSI+Cg9HYW1lc0Rpc2NvdmVyZWQSKwoFZ2FtZXMYASAD",
-            "KAsyHC5zYXZlY3JhZnQudjEuRGlzY292ZXJlZEdhbWUilwEKDkRpc2NvdmVy",
-            "ZWRHYW1lEg8KB2dhbWVfaWQYASABKAkSDAoEbmFtZRgCIAEoCRIMCgRwYXRo",
-            "GAMgASgJEhIKCmZpbGVfY291bnQYBCABKAUSFwoPZmlsZV9leHRlbnNpb25z",
-            "GAUgAygJEhUKDWZpbGVfcGF0dGVybnMYBiADKAkSFAoMZXhjbHVkZV9kaXJz",
-            "GAcgAygJIjIKDFBhcnNlU3RhcnRlZBIPCgdnYW1lX2lkGAEgASgJEhEKCWZp",
-            "bGVfbmFtZRgCIAEoCSJDCgxQbHVnaW5TdGF0dXMSDwoHZ2FtZV9pZBgBIAEo",
-            "CRIRCglmaWxlX25hbWUYAiABKAkSDwoHbWVzc2FnZRgDIAEoCSKfAQoOUGFy",
-            "c2VDb21wbGV0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIRCglmaWxlX25hbWUYAiAB",
-            "KAkSLAoIaWRlbnRpdHkYAyABKAsyGi5zYXZlY3JhZnQudjEuU2F2ZUlkZW50",
-            "aXR5Eg8KB3N1bW1hcnkYBCABKAkSFgoOc2VjdGlvbnNfY291bnQYBSABKAUS",
-            "EgoKc2l6ZV9ieXRlcxgGIAEoAyJ0CgtQYXJzZUZhaWxlZBIPCgdnYW1lX2lk",
-            "GAEgASgJEhEKCWZpbGVfbmFtZRgCIAEoCRIwCgplcnJvcl90eXBlGAMgASgO",
-            "Mhwuc2F2ZWNyYWZ0LnYxLlBhcnNlRXJyb3JUeXBlEg8KB21lc3NhZ2UYBCAB",
-            "KAkiQwoLUHVzaFN0YXJ0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIPCgdzdW1tYXJ5",
-            "GAIgASgJEhIKCnNpemVfYnl0ZXMYAyABKAMipAEKDVB1c2hDb21wbGV0ZWQS",
-            "DwoHZ2FtZV9pZBgBIAEoCRIRCglzYXZlX3V1aWQYAiABKAkSDwoHc3VtbWFy",
-            "eRgDIAEoCRIbChNzbmFwc2hvdF9zaXplX2J5dGVzGAQgASgDEhMKC2R1cmF0",
-            "aW9uX21zGAUgASgFEiwKCGlkZW50aXR5GAYgASgLMhouc2F2ZWNyYWZ0LnYx",
-            "LlNhdmVJZGVudGl0eSJCCgpQdXNoRmFpbGVkEg8KB2dhbWVfaWQYASABKAkS",
-            "DwoHbWVzc2FnZRgCIAEoCRISCgp3aWxsX3JldHJ5GAMgASgIIjEKDVBsdWdp",
-            "blVwZGF0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIPCgd2ZXJzaW9uGAIgASgJIioK",
-            "F1BsdWdpblVwZGF0ZUNoZWNrRmFpbGVkEg8KB21lc3NhZ2UYASABKAkiOAoU",
-            "UGx1Z2luRG93bmxvYWRGYWlsZWQSDwoHZ2FtZV9pZBgBIAEoCRIPCgdtZXNz",
-            "YWdlGAIgASgJIowBCgxDb25maWdVcGRhdGUSNAoFZ2FtZXMYASADKAsyJS5z",
-            "YXZlY3JhZnQudjEuQ29uZmlnVXBkYXRlLkdhbWVzRW50cnkaRgoKR2FtZXNF",
-            "bnRyeRILCgNrZXkYASABKAkSJwoFdmFsdWUYAiABKAsyGC5zYXZlY3JhZnQu",
-            "djEuR2FtZUNvbmZpZzoCOAEijQEKCkdhbWVDb25maWcSEQoJc2F2ZV9wYXRo",
-            "GAEgASgJEg8KB2VuYWJsZWQYAiABKAgSFwoPZmlsZV9leHRlbnNpb25zGAMg",
-            "AygJEhUKDWZpbGVfcGF0dGVybnMYBCADKAkSFAoMZXhjbHVkZV9kaXJzGAUg",
-            "AygJEhUKDWV4Y2x1ZGVfc2F2ZXMYBiADKAkimAEKDENvbmZpZ1Jlc3VsdBI4",
-            "CgdyZXN1bHRzGAEgAygLMicuc2F2ZWNyYWZ0LnYxLkNvbmZpZ1Jlc3VsdC5S",
-            "ZXN1bHRzRW50cnkaTgoMUmVzdWx0c0VudHJ5EgsKA2tleRgBIAEoCRItCgV2",
-            "YWx1ZRgCIAEoCzIeLnNhdmVjcmFmdC52MS5HYW1lQ29uZmlnUmVzdWx0OgI4",
-            "ASJJChBHYW1lQ29uZmlnUmVzdWx0Eg8KB3N1Y2Nlc3MYASABKAgSDQoFZXJy",
-            "b3IYAiABKAkSFQoNcmVzb2x2ZWRfcGF0aBgDIAEoCSIdCgpSZXNjYW5HYW1l",
-            "Eg8KB2dhbWVfaWQYASABKAkiQAoPUGx1Z2luQXZhaWxhYmxlEg8KB2dhbWVf",
-            "aWQYASABKAkSDwoHdmVyc2lvbhgCIAEoCRILCgN1cmwYAyABKAkiDwoNRGlz",
-            "Y292ZXJHYW1lcyI4CgtTb3VyY2VTdGF0ZRIpCgdzb3VyY2VzGAEgAygLMhgu",
-            "c2F2ZWNyYWZ0LnYxLlNvdXJjZUluZm8imAIKClNvdXJjZUluZm8SEQoJc291",
-            "cmNlX2lkGAEgASgJEg4KBm9ubGluZRgCIAEoCBItCglsYXN0X3NlZW4YAyAB",
-            "KAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEiUKBWdhbWVzGAQgAygL",
-            "MhYuc2F2ZWNyYWZ0LnYxLkdhbWVJbmZvEhMKC3NvdXJjZV9raW5kGAUgASgJ",
-            "EhAKCGhvc3RuYW1lGAYgASgJEhIKCmNhbl9yZXNjYW4YByABKAgSGgoSY2Fu",
-            "X3JlY2VpdmVfY29uZmlnGAggASgIEhAKCHBsYXRmb3JtGAkgASgJEgoKAm9z",
-            "GAogASgJEgwKBGFyY2gYCyABKAkSDgoGZGV2aWNlGAwgASgJIosCCghHYW1l",
-            "SW5mbxIPCgdnYW1lX2lkGAEgASgJEhEKCWdhbWVfbmFtZRgCIAEoCRIsCgZz",
-            "dGF0dXMYAyABKA4yHC5zYXZlY3JhZnQudjEuR2FtZVN0YXR1c0VudW0SJQoF",
-            "c2F2ZXMYBCADKAsyFi5zYXZlY3JhZnQudjEuU2F2ZUluZm8SMQoNbGFzdF9h",
-            "Y3Rpdml0eRgFIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASDAoE",
-            "cGF0aBgGIAEoCRINCgVlcnJvchgHIAEoCRI2ChJsYXN0X3BhcnNlX2ZhaWx1",
-            "cmUYCCABKAsyGi5zYXZlY3JhZnQudjEuUGFyc2VGYWlsdXJlIowBCgxQYXJz",
-            "ZUZhaWx1cmUSEQoJZmlsZV9uYW1lGAEgASgJEjAKCmVycm9yX3R5cGUYAiAB",
-            "KA4yHC5zYXZlY3JhZnQudjEuUGFyc2VFcnJvclR5cGUSDwoHbWVzc2FnZRgD",
-            "IAEoCRImCgJhdBgEIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAi",
-            "+AEKCFNhdmVJbmZvEhEKCXNhdmVfdXVpZBgBIAEoCRIsCghpZGVudGl0eRgC",
-            "IAEoCzIaLnNhdmVjcmFmdC52MS5TYXZlSWRlbnRpdHkSDwoHc3VtbWFyeRgD",
-            "IAEoCRIwCgxsYXN0X3VwZGF0ZWQYBCABKAsyGi5nb29nbGUucHJvdG9idWYu",
-            "VGltZXN0YW1wEjMKD2RhdGFfY2hlY2tlZF9hdBgFIAEoCzIaLmdvb2dsZS5w",
-            "cm90b2J1Zi5UaW1lc3RhbXASMwoPZGF0YV9jaGFuZ2VkX2F0GAYgASgLMhou",
-            "Z29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCIpCghUZXN0UGF0aBIPCgdnYW1l",
-            "X2lkGAEgASgJEgwKBHBhdGgYAiABKAkiZwoOVGVzdFBhdGhSZXN1bHQSDwoH",
-            "Z2FtZV9pZBgBIAEoCRIMCgRwYXRoGAIgASgJEg0KBXZhbGlkGAMgASgIEhMK",
-            "C2ZpbGVzX2ZvdW5kGAQgASgFEhIKCmZpbGVfbmFtZXMYBSADKAkiXAoVU291",
-            "cmNlVXBkYXRlQXZhaWxhYmxlEg8KB3ZlcnNpb24YASABKAkSCwoDdXJsGAIg",
-            "ASgJEhUKDXNpZ25hdHVyZV91cmwYAyABKAkSDgoGc2hhMjU2GAQgASgJIiYK",
-            "E1NvdXJjZVVwZGF0ZVN0YXJ0ZWQSDwoHdmVyc2lvbhgBIAEoCSI2ChJTb3Vy",
-            "Y2VVcGRhdGVGYWlsZWQSDwoHdmVyc2lvbhgBIAEoCRIPCgdtZXNzYWdlGAIg",
-            "ASgJIkYKCFJlZ2lzdGVyEhAKCGhvc3RuYW1lGAEgASgJEgoKAm9zGAIgASgJ",
-            "EgwKBGFyY2gYAyABKAkSDgoGZGV2aWNlGAQgASgJIogBCg5SZWdpc3RlclJl",
-            "c3VsdBITCgtzb3VyY2VfdXVpZBgBIAEoCRIUCgxzb3VyY2VfdG9rZW4YAiAB",
-            "KAkSEQoJbGlua19jb2RlGAMgASgJEjgKFGxpbmtfY29kZV9leHBpcmVzX2F0",
-            "GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCJXCgtHYW1lU2Vj",
-            "dGlvbhIMCgRuYW1lGAEgASgJEhMKC2Rlc2NyaXB0aW9uGAIgASgJEiUKBGRh",
-            "dGEYAyABKAsyFy5nb29nbGUucHJvdG9idWYuU3RydWN0IsYCCghQdXNoU2F2",
-            "ZRIsCghpZGVudGl0eRgBIAEoCzIaLnNhdmVjcmFmdC52MS5TYXZlSWRlbnRp",
-            "dHkSDwoHc3VtbWFyeRgCIAEoCRIrCghzZWN0aW9ucxgDIAMoCzIZLnNhdmVj",
-            "cmFmdC52MS5HYW1lU2VjdGlvbhItCglwYXJzZWRfYXQYBCABKAsyGi5nb29n",
-            "bGUucHJvdG9idWYuVGltZXN0YW1wEg8KB2dhbWVfaWQYBSABKAkSGQoRYWxs",
-            "X3NlY3Rpb25fbmFtZXMYBiADKAkSEQoJZmlsZV9uYW1lGAcgASgJEhQKB3B1",
-            "c2hfaWQYCCABKAlIAIgBARIjChZzZWN0aW9uX25hbWVzX2NvbXBsZXRlGAkg",
-            "ASgISAGIAQFCCgoIX3B1c2hfaWRCGQoXX3NlY3Rpb25fbmFtZXNfY29tcGxl",
-            "dGUiugEKDlB1c2hTYXZlUmVzdWx0EhEKCXNhdmVfdXVpZBgBIAEoCRI2ChJz",
-            "bmFwc2hvdF90aW1lc3RhbXAYAiABKAsyGi5nb29nbGUucHJvdG9idWYuVGlt",
-            "ZXN0YW1wEioKBWVycm9yGAMgASgOMhsuc2F2ZWNyYWZ0LnYxLlB1c2hTYXZl",
-            "RXJyb3ISDwoHZ2FtZV9pZBgEIAEoCRIUCgdwdXNoX2lkGAUgASgJSACIAQFC",
-            "CgoIX3B1c2hfaWQiEQoPUmVmcmVzaExpbmtDb2RlIloKFVJlZnJlc2hMaW5r",
-            "Q29kZVJlc3VsdBIRCglsaW5rX2NvZGUYASABKAkSLgoKZXhwaXJlc19hdBgC",
-            "IAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXAiIQoMU291cmNlTGlu",
-            "a2VkEhEKCXVzZXJfdXVpZBgBIAEoCSIOCgxVbmxpbmtTb3VyY2UiEgoQRGVy",
-            "ZWdpc3RlclNvdXJjZSJaCgxTYXZlSWRlbnRpdHkSDAoEbmFtZRgBIAEoCRIm",
-            "CgVleHRyYRgCIAEoCzIXLmdvb2dsZS5wcm90b2J1Zi5TdHJ1Y3QSFAoMZGlz",
-            "cGxheV9uYW1lGAMgASgJKsYBCg5QYXJzZUVycm9yVHlwZRIgChxQQVJTRV9F",
-            "UlJPUl9UWVBFX1VOU1BFQ0lGSUVEEAASKAokUEFSU0VfRVJST1JfVFlQRV9V",
-            "TlNVUFBPUlRFRF9WRVJTSU9OEAESIQodUEFSU0VfRVJST1JfVFlQRV9DT1JS",
-            "VVBUX0ZJTEUQAhIgChxQQVJTRV9FUlJPUl9UWVBFX1BBUlNFX0VSUk9SEAMS",
-            "IwofUEFSU0VfRVJST1JfVFlQRV9SRVNPVVJDRV9MSU1JVBAEKs0BCg5HYW1l",
-            "U3RhdHVzRW51bRIgChxHQU1FX1NUQVRVU19FTlVNX1VOU1BFQ0lGSUVEEAAS",
-            "HQoZR0FNRV9TVEFUVVNfRU5VTV9ERVRFQ1RFRBABEh0KGUdBTUVfU1RBVFVT",
-            "X0VOVU1fV0FUQ0hJTkcQAhIaChZHQU1FX1NUQVRVU19FTlVNX0VSUk9SEAMS",
-            "HgoaR0FNRV9TVEFUVVNfRU5VTV9OT1RfRk9VTkQQBBIfChtHQU1FX1NUQVRV",
-            "U19FTlVNX0FDVElWQVRJTkcQBSr8AQoNUHVzaFNhdmVFcnJvchIfChtQVVNI",
-            "X1NBVkVfRVJST1JfVU5TUEVDSUZJRUQQABIgChxQVVNIX1NBVkVfRVJST1Jf",
-            "R0FNRV9SRU1PVkVEEAESIAocUFVTSF9TQVZFX0VSUk9SX1NBVkVfUkVNT1ZF",
-            "RBACEiEKHVBVU0hfU0FWRV9FUlJPUl9JTlZBTElEX0lOUFVUEAMSJQohUFVT",
-            "SF9TQVZFX0VSUk9SX1RPT19NQU5ZX1NFQ1RJT05TEAQSHQoZUFVTSF9TQVZF",
-            "X0VSUk9SX1RPT19MQVJHRRAFEh0KGVBVU0hfU0FWRV9FUlJPUl9SRVRSWUFC",
-            "TEUQBkI4WjZnaXRodWIuY29tL2pvc2hzeW1vbmRzL3NhdmVjcmFmdC1jbGll",
-            "bnQvaW50ZXJuYWwvcHJvdG9iBnByb3RvMw=="));
+            "Z2xlLnByb3RvYnVmLlRpbWVzdGFtcEoECAEQAiI9Cg9Tb3VyY2VIZWFydGJl",
+            "YXQSKgoGaGVhbHRoGAEgASgLMhouc2F2ZWNyYWZ0LnYxLlNvdXJjZUhlYWx0",
+            "aCIsCgtTY2FuU3RhcnRlZBIPCgdnYW1lX2lkGAEgASgJEgwKBHBhdGgYAiAB",
+            "KAkiVwoNU2NhbkNvbXBsZXRlZBIPCgdnYW1lX2lkGAEgASgJEgwKBHBhdGgY",
+            "AiABKAkSEwoLZmlsZXNfZm91bmQYAyABKAUSEgoKZmlsZV9uYW1lcxgEIAMo",
+            "CSJBCgxHYW1lRGV0ZWN0ZWQSDwoHZ2FtZV9pZBgBIAEoCRIMCgRwYXRoGAIg",
+            "ASgJEhIKCnNhdmVfY291bnQYAyABKAUiNgoMR2FtZU5vdEZvdW5kEg8KB2dh",
+            "bWVfaWQYASABKAkSFQoNcGF0aHNfY2hlY2tlZBgCIAMoCSJCCghXYXRjaGlu",
+            "ZxIPCgdnYW1lX2lkGAEgASgJEgwKBHBhdGgYAiABKAkSFwoPZmlsZXNfbW9u",
+            "aXRvcmVkGAMgASgFIj4KD0dhbWVzRGlzY292ZXJlZBIrCgVnYW1lcxgBIAMo",
+            "CzIcLnNhdmVjcmFmdC52MS5EaXNjb3ZlcmVkR2FtZSKXAQoORGlzY292ZXJl",
+            "ZEdhbWUSDwoHZ2FtZV9pZBgBIAEoCRIMCgRuYW1lGAIgASgJEgwKBHBhdGgY",
+            "AyABKAkSEgoKZmlsZV9jb3VudBgEIAEoBRIXCg9maWxlX2V4dGVuc2lvbnMY",
+            "BSADKAkSFQoNZmlsZV9wYXR0ZXJucxgGIAMoCRIUCgxleGNsdWRlX2RpcnMY",
+            "ByADKAkiMgoMUGFyc2VTdGFydGVkEg8KB2dhbWVfaWQYASABKAkSEQoJZmls",
+            "ZV9uYW1lGAIgASgJIkMKDFBsdWdpblN0YXR1cxIPCgdnYW1lX2lkGAEgASgJ",
+            "EhEKCWZpbGVfbmFtZRgCIAEoCRIPCgdtZXNzYWdlGAMgASgJIp8BCg5QYXJz",
+            "ZUNvbXBsZXRlZBIPCgdnYW1lX2lkGAEgASgJEhEKCWZpbGVfbmFtZRgCIAEo",
+            "CRIsCghpZGVudGl0eRgDIAEoCzIaLnNhdmVjcmFmdC52MS5TYXZlSWRlbnRp",
+            "dHkSDwoHc3VtbWFyeRgEIAEoCRIWCg5zZWN0aW9uc19jb3VudBgFIAEoBRIS",
+            "CgpzaXplX2J5dGVzGAYgASgDInQKC1BhcnNlRmFpbGVkEg8KB2dhbWVfaWQY",
+            "ASABKAkSEQoJZmlsZV9uYW1lGAIgASgJEjAKCmVycm9yX3R5cGUYAyABKA4y",
+            "HC5zYXZlY3JhZnQudjEuUGFyc2VFcnJvclR5cGUSDwoHbWVzc2FnZRgEIAEo",
+            "CSJDCgtQdXNoU3RhcnRlZBIPCgdnYW1lX2lkGAEgASgJEg8KB3N1bW1hcnkY",
+            "AiABKAkSEgoKc2l6ZV9ieXRlcxgDIAEoAyKkAQoNUHVzaENvbXBsZXRlZBIP",
+            "CgdnYW1lX2lkGAEgASgJEhEKCXNhdmVfdXVpZBgCIAEoCRIPCgdzdW1tYXJ5",
+            "GAMgASgJEhsKE3NuYXBzaG90X3NpemVfYnl0ZXMYBCABKAMSEwoLZHVyYXRp",
+            "b25fbXMYBSABKAUSLAoIaWRlbnRpdHkYBiABKAsyGi5zYXZlY3JhZnQudjEu",
+            "U2F2ZUlkZW50aXR5IkIKClB1c2hGYWlsZWQSDwoHZ2FtZV9pZBgBIAEoCRIP",
+            "CgdtZXNzYWdlGAIgASgJEhIKCndpbGxfcmV0cnkYAyABKAgiMQoNUGx1Z2lu",
+            "VXBkYXRlZBIPCgdnYW1lX2lkGAEgASgJEg8KB3ZlcnNpb24YAiABKAkiKgoX",
+            "UGx1Z2luVXBkYXRlQ2hlY2tGYWlsZWQSDwoHbWVzc2FnZRgBIAEoCSI4ChRQ",
+            "bHVnaW5Eb3dubG9hZEZhaWxlZBIPCgdnYW1lX2lkGAEgASgJEg8KB21lc3Nh",
+            "Z2UYAiABKAkijAEKDENvbmZpZ1VwZGF0ZRI0CgVnYW1lcxgBIAMoCzIlLnNh",
+            "dmVjcmFmdC52MS5Db25maWdVcGRhdGUuR2FtZXNFbnRyeRpGCgpHYW1lc0Vu",
+            "dHJ5EgsKA2tleRgBIAEoCRInCgV2YWx1ZRgCIAEoCzIYLnNhdmVjcmFmdC52",
+            "MS5HYW1lQ29uZmlnOgI4ASKNAQoKR2FtZUNvbmZpZxIRCglzYXZlX3BhdGgY",
+            "ASABKAkSDwoHZW5hYmxlZBgCIAEoCBIXCg9maWxlX2V4dGVuc2lvbnMYAyAD",
+            "KAkSFQoNZmlsZV9wYXR0ZXJucxgEIAMoCRIUCgxleGNsdWRlX2RpcnMYBSAD",
+            "KAkSFQoNZXhjbHVkZV9zYXZlcxgGIAMoCSKYAQoMQ29uZmlnUmVzdWx0EjgK",
+            "B3Jlc3VsdHMYASADKAsyJy5zYXZlY3JhZnQudjEuQ29uZmlnUmVzdWx0LlJl",
+            "c3VsdHNFbnRyeRpOCgxSZXN1bHRzRW50cnkSCwoDa2V5GAEgASgJEi0KBXZh",
+            "bHVlGAIgASgLMh4uc2F2ZWNyYWZ0LnYxLkdhbWVDb25maWdSZXN1bHQ6AjgB",
+            "IkkKEEdhbWVDb25maWdSZXN1bHQSDwoHc3VjY2VzcxgBIAEoCBINCgVlcnJv",
+            "chgCIAEoCRIVCg1yZXNvbHZlZF9wYXRoGAMgASgJIh0KClJlc2NhbkdhbWUS",
+            "DwoHZ2FtZV9pZBgBIAEoCSJACg9QbHVnaW5BdmFpbGFibGUSDwoHZ2FtZV9p",
+            "ZBgBIAEoCRIPCgd2ZXJzaW9uGAIgASgJEgsKA3VybBgDIAEoCSIPCg1EaXNj",
+            "b3ZlckdhbWVzIjgKC1NvdXJjZVN0YXRlEikKB3NvdXJjZXMYASADKAsyGC5z",
+            "YXZlY3JhZnQudjEuU291cmNlSW5mbyKYAgoKU291cmNlSW5mbxIRCglzb3Vy",
+            "Y2VfaWQYASABKAkSDgoGb25saW5lGAIgASgIEi0KCWxhc3Rfc2VlbhgDIAEo",
+            "CzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASJQoFZ2FtZXMYBCADKAsy",
+            "Fi5zYXZlY3JhZnQudjEuR2FtZUluZm8SEwoLc291cmNlX2tpbmQYBSABKAkS",
+            "EAoIaG9zdG5hbWUYBiABKAkSEgoKY2FuX3Jlc2NhbhgHIAEoCBIaChJjYW5f",
+            "cmVjZWl2ZV9jb25maWcYCCABKAgSEAoIcGxhdGZvcm0YCSABKAkSCgoCb3MY",
+            "CiABKAkSDAoEYXJjaBgLIAEoCRIOCgZkZXZpY2UYDCABKAkiiwIKCEdhbWVJ",
+            "bmZvEg8KB2dhbWVfaWQYASABKAkSEQoJZ2FtZV9uYW1lGAIgASgJEiwKBnN0",
+            "YXR1cxgDIAEoDjIcLnNhdmVjcmFmdC52MS5HYW1lU3RhdHVzRW51bRIlCgVz",
+            "YXZlcxgEIAMoCzIWLnNhdmVjcmFmdC52MS5TYXZlSW5mbxIxCg1sYXN0X2Fj",
+            "dGl2aXR5GAUgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIMCgRw",
+            "YXRoGAYgASgJEg0KBWVycm9yGAcgASgJEjYKEmxhc3RfcGFyc2VfZmFpbHVy",
+            "ZRgIIAEoCzIaLnNhdmVjcmFmdC52MS5QYXJzZUZhaWx1cmUijAEKDFBhcnNl",
+            "RmFpbHVyZRIRCglmaWxlX25hbWUYASABKAkSMAoKZXJyb3JfdHlwZRgCIAEo",
+            "DjIcLnNhdmVjcmFmdC52MS5QYXJzZUVycm9yVHlwZRIPCgdtZXNzYWdlGAMg",
+            "ASgJEiYKAmF0GAQgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCL4",
+            "AQoIU2F2ZUluZm8SEQoJc2F2ZV91dWlkGAEgASgJEiwKCGlkZW50aXR5GAIg",
+            "ASgLMhouc2F2ZWNyYWZ0LnYxLlNhdmVJZGVudGl0eRIPCgdzdW1tYXJ5GAMg",
+            "ASgJEjAKDGxhc3RfdXBkYXRlZBgEIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5U",
+            "aW1lc3RhbXASMwoPZGF0YV9jaGVja2VkX2F0GAUgASgLMhouZ29vZ2xlLnBy",
+            "b3RvYnVmLlRpbWVzdGFtcBIzCg9kYXRhX2NoYW5nZWRfYXQYBiABKAsyGi5n",
+            "b29nbGUucHJvdG9idWYuVGltZXN0YW1wIikKCFRlc3RQYXRoEg8KB2dhbWVf",
+            "aWQYASABKAkSDAoEcGF0aBgCIAEoCSJnCg5UZXN0UGF0aFJlc3VsdBIPCgdn",
+            "YW1lX2lkGAEgASgJEgwKBHBhdGgYAiABKAkSDQoFdmFsaWQYAyABKAgSEwoL",
+            "ZmlsZXNfZm91bmQYBCABKAUSEgoKZmlsZV9uYW1lcxgFIAMoCSJcChVTb3Vy",
+            "Y2VVcGRhdGVBdmFpbGFibGUSDwoHdmVyc2lvbhgBIAEoCRILCgN1cmwYAiAB",
+            "KAkSFQoNc2lnbmF0dXJlX3VybBgDIAEoCRIOCgZzaGEyNTYYBCABKAkiJgoT",
+            "U291cmNlVXBkYXRlU3RhcnRlZBIPCgd2ZXJzaW9uGAEgASgJIjYKElNvdXJj",
+            "ZVVwZGF0ZUZhaWxlZBIPCgd2ZXJzaW9uGAEgASgJEg8KB21lc3NhZ2UYAiAB",
+            "KAkiRgoIUmVnaXN0ZXISEAoIaG9zdG5hbWUYASABKAkSCgoCb3MYAiABKAkS",
+            "DAoEYXJjaBgDIAEoCRIOCgZkZXZpY2UYBCABKAkiiAEKDlJlZ2lzdGVyUmVz",
+            "dWx0EhMKC3NvdXJjZV91dWlkGAEgASgJEhQKDHNvdXJjZV90b2tlbhgCIAEo",
+            "CRIRCglsaW5rX2NvZGUYAyABKAkSOAoUbGlua19jb2RlX2V4cGlyZXNfYXQY",
+            "BCABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIlcKC0dhbWVTZWN0",
+            "aW9uEgwKBG5hbWUYASABKAkSEwoLZGVzY3JpcHRpb24YAiABKAkSJQoEZGF0",
+            "YRgDIAEoCzIXLmdvb2dsZS5wcm90b2J1Zi5TdHJ1Y3QixgIKCFB1c2hTYXZl",
+            "EiwKCGlkZW50aXR5GAEgASgLMhouc2F2ZWNyYWZ0LnYxLlNhdmVJZGVudGl0",
+            "eRIPCgdzdW1tYXJ5GAIgASgJEisKCHNlY3Rpb25zGAMgAygLMhkuc2F2ZWNy",
+            "YWZ0LnYxLkdhbWVTZWN0aW9uEi0KCXBhcnNlZF9hdBgEIAEoCzIaLmdvb2ds",
+            "ZS5wcm90b2J1Zi5UaW1lc3RhbXASDwoHZ2FtZV9pZBgFIAEoCRIZChFhbGxf",
+            "c2VjdGlvbl9uYW1lcxgGIAMoCRIRCglmaWxlX25hbWUYByABKAkSFAoHcHVz",
+            "aF9pZBgIIAEoCUgAiAEBEiMKFnNlY3Rpb25fbmFtZXNfY29tcGxldGUYCSAB",
+            "KAhIAYgBAUIKCghfcHVzaF9pZEIZChdfc2VjdGlvbl9uYW1lc19jb21wbGV0",
+            "ZSK6AQoOUHVzaFNhdmVSZXN1bHQSEQoJc2F2ZV91dWlkGAEgASgJEjYKEnNu",
+            "YXBzaG90X3RpbWVzdGFtcBgCIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1l",
+            "c3RhbXASKgoFZXJyb3IYAyABKA4yGy5zYXZlY3JhZnQudjEuUHVzaFNhdmVF",
+            "cnJvchIPCgdnYW1lX2lkGAQgASgJEhQKB3B1c2hfaWQYBSABKAlIAIgBAUIK",
+            "CghfcHVzaF9pZCIRCg9SZWZyZXNoTGlua0NvZGUiWgoVUmVmcmVzaExpbmtD",
+            "b2RlUmVzdWx0EhEKCWxpbmtfY29kZRgBIAEoCRIuCgpleHBpcmVzX2F0GAIg",
+            "ASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcCIhCgxTb3VyY2VMaW5r",
+            "ZWQSEQoJdXNlcl91dWlkGAEgASgJIg4KDFVubGlua1NvdXJjZSISChBEZXJl",
+            "Z2lzdGVyU291cmNlIloKDFNhdmVJZGVudGl0eRIMCgRuYW1lGAEgASgJEiYK",
+            "BWV4dHJhGAIgASgLMhcuZ29vZ2xlLnByb3RvYnVmLlN0cnVjdBIUCgxkaXNw",
+            "bGF5X25hbWUYAyABKAkilggKDFNvdXJjZUhlYWx0aBIZCgxyZXNldF9tYXJr",
+            "ZXIYASABKAxIAIgBARIcCg9yZXBvcnRfc2VxdWVuY2UYAiABKARIAYgBARIb",
+            "Cg5kYWVtb25fdmVyc2lvbhgDIAEoCUgCiAEBEhkKDHRyYXlfdmVyc2lvbhgE",
+            "IAEoCUgDiAEBEisKB3BsdWdpbnMYBSADKAsyGi5zYXZlY3JhZnQudjEuSGVh",
+            "bHRoUGx1Z2luEicKAm9zGAYgASgOMhYuc2F2ZWNyYWZ0LnYxLkhlYWx0aE9T",
+            "SASIAQESKwoEYXJjaBgHIAEoDjIYLnNhdmVjcmFmdC52MS5IZWFsdGhBcmNo",
+            "SAWIAQESGwoOdXB0aW1lX3NlY29uZHMYCCABKARIBogBARIiChVyZXNpZGVu",
+            "dF9tZW1vcnlfYnl0ZXMYCSABKARIB4gBARI4Cgt3YXRjaF9zdGF0ZRgKIAEo",
+            "DjIeLnNhdmVjcmFmdC52MS5IZWFsdGhXYXRjaFN0YXRlSAiIAQESGgoNd2F0",
+            "Y2hlZF9nYW1lcxgLIAEoDUgJiAEBEhkKDHBlbmRpbmdfd29yaxgMIAEoDUgK",
+            "iAEBEicKGm9sZGVzdF9wZW5kaW5nX2FnZV9zZWNvbmRzGA0gASgESAuIAQES",
+            "LQoIb3V0Y29tZXMYDiADKAsyGy5zYXZlY3JhZnQudjEuSGVhbHRoT3V0Y29t",
+            "ZRIkChdjb25maXJtZWRfdXBsb2Fkc190b3RhbBgPIAEoBEgMiAEBEh0KEHJl",
+            "Y29ubmVjdHNfdG90YWwYECABKARIDYgBARIxCg1kYWVtb25fdXBkYXRlGBEg",
+            "ASgLMhouc2F2ZWNyYWZ0LnYxLkhlYWx0aFVwZGF0ZRIvCgt0cmF5X3VwZGF0",
+            "ZRgSIAEoCzIaLnNhdmVjcmFmdC52MS5IZWFsdGhVcGRhdGUSGgoNcmV0cnlp",
+            "bmdfd29yaxgTIAEoDUgOiAEBEhgKC2ZhaWxlZF93b3JrGBQgASgNSA+IAQFC",
+            "DwoNX3Jlc2V0X21hcmtlckISChBfcmVwb3J0X3NlcXVlbmNlQhEKD19kYWVt",
+            "b25fdmVyc2lvbkIPCg1fdHJheV92ZXJzaW9uQgUKA19vc0IHCgVfYXJjaEIR",
+            "Cg9fdXB0aW1lX3NlY29uZHNCGAoWX3Jlc2lkZW50X21lbW9yeV9ieXRlc0IO",
+            "Cgxfd2F0Y2hfc3RhdGVCEAoOX3dhdGNoZWRfZ2FtZXNCDwoNX3BlbmRpbmdf",
+            "d29ya0IdChtfb2xkZXN0X3BlbmRpbmdfYWdlX3NlY29uZHNCGgoYX2NvbmZp",
+            "cm1lZF91cGxvYWRzX3RvdGFsQhMKEV9yZWNvbm5lY3RzX3RvdGFsQhAKDl9y",
+            "ZXRyeWluZ193b3JrQg4KDF9mYWlsZWRfd29yayJSCgxIZWFsdGhQbHVnaW4S",
+            "FAoHZ2FtZV9pZBgBIAEoCUgAiAEBEhQKB3ZlcnNpb24YAiABKAlIAYgBAUIK",
+            "CghfZ2FtZV9pZEIKCghfdmVyc2lvbiKvAQoNSGVhbHRoT3V0Y29tZRIzCghj",
+            "YXRlZ29yeRgBIAEoDjIcLnNhdmVjcmFmdC52MS5IZWFsdGhDYXRlZ29yeUgA",
+            "iAEBEhoKDXJldHJpZXNfdG90YWwYAiABKARIAYgBARIbCg5mYWlsdXJlc190",
+            "b3RhbBgDIAEoBEgCiAEBQgsKCV9jYXRlZ29yeUIQCg5fcmV0cmllc190b3Rh",
+            "bEIRCg9fZmFpbHVyZXNfdG90YWwizwEKDEhlYWx0aFVwZGF0ZRIbCg50YXJn",
+            "ZXRfdmVyc2lvbhgBIAEoCUgAiAEBEjMKBXN0YWdlGAIgASgOMh8uc2F2ZWNy",
+            "YWZ0LnYxLkhlYWx0aFVwZGF0ZVN0YWdlSAGIAQESOwoQZmFpbHVyZV9jYXRl",
+            "Z29yeRgDIAEoDjIcLnNhdmVjcmFmdC52MS5IZWFsdGhDYXRlZ29yeUgCiAEB",
+            "QhEKD190YXJnZXRfdmVyc2lvbkIICgZfc3RhZ2VCEwoRX2ZhaWx1cmVfY2F0",
+            "ZWdvcnkqxgEKDlBhcnNlRXJyb3JUeXBlEiAKHFBBUlNFX0VSUk9SX1RZUEVf",
+            "VU5TUEVDSUZJRUQQABIoCiRQQVJTRV9FUlJPUl9UWVBFX1VOU1VQUE9SVEVE",
+            "X1ZFUlNJT04QARIhCh1QQVJTRV9FUlJPUl9UWVBFX0NPUlJVUFRfRklMRRAC",
+            "EiAKHFBBUlNFX0VSUk9SX1RZUEVfUEFSU0VfRVJST1IQAxIjCh9QQVJTRV9F",
+            "UlJPUl9UWVBFX1JFU09VUkNFX0xJTUlUEAQqzQEKDkdhbWVTdGF0dXNFbnVt",
+            "EiAKHEdBTUVfU1RBVFVTX0VOVU1fVU5TUEVDSUZJRUQQABIdChlHQU1FX1NU",
+            "QVRVU19FTlVNX0RFVEVDVEVEEAESHQoZR0FNRV9TVEFUVVNfRU5VTV9XQVRD",
+            "SElORxACEhoKFkdBTUVfU1RBVFVTX0VOVU1fRVJST1IQAxIeChpHQU1FX1NU",
+            "QVRVU19FTlVNX05PVF9GT1VORBAEEh8KG0dBTUVfU1RBVFVTX0VOVU1fQUNU",
+            "SVZBVElORxAFKvwBCg1QdXNoU2F2ZUVycm9yEh8KG1BVU0hfU0FWRV9FUlJP",
+            "Ul9VTlNQRUNJRklFRBAAEiAKHFBVU0hfU0FWRV9FUlJPUl9HQU1FX1JFTU9W",
+            "RUQQARIgChxQVVNIX1NBVkVfRVJST1JfU0FWRV9SRU1PVkVEEAISIQodUFVT",
+            "SF9TQVZFX0VSUk9SX0lOVkFMSURfSU5QVVQQAxIlCiFQVVNIX1NBVkVfRVJS",
+            "T1JfVE9PX01BTllfU0VDVElPTlMQBBIdChlQVVNIX1NBVkVfRVJST1JfVE9P",
+            "X0xBUkdFEAUSHQoZUFVTSF9TQVZFX0VSUk9SX1JFVFJZQUJMRRAGKlEKCEhl",
+            "YWx0aE9TEhkKFUhFQUxUSF9PU19VTlNQRUNJRklFRBAAEhMKD0hFQUxUSF9P",
+            "U19MSU5VWBABEhUKEUhFQUxUSF9PU19XSU5ET1dTEAIqVwoKSGVhbHRoQXJj",
+            "aBIbChdIRUFMVEhfQVJDSF9VTlNQRUNJRklFRBAAEhUKEUhFQUxUSF9BUkNI",
+            "X0FNRDY0EAESFQoRSEVBTFRIX0FSQ0hfQVJNNjQQAiqyAQoQSGVhbHRoV2F0",
+            "Y2hTdGF0ZRIiCh5IRUFMVEhfV0FUQ0hfU1RBVEVfVU5TUEVDSUZJRUQQABIb",
+            "ChdIRUFMVEhfV0FUQ0hfU1RBVEVfSURMRRABEh0KGUhFQUxUSF9XQVRDSF9T",
+            "VEFURV9BQ1RJVkUQAhIfChtIRUFMVEhfV0FUQ0hfU1RBVEVfREVHUkFERUQQ",
+            "AxIdChlIRUFMVEhfV0FUQ0hfU1RBVEVfRkFJTEVEEAQqnAQKDkhlYWx0aENh",
+            "dGVnb3J5Eh8KG0hFQUxUSF9DQVRFR09SWV9VTlNQRUNJRklFRBAAEhkKFUhF",
+            "QUxUSF9DQVRFR09SWV9XQVRDSBABEhgKFEhFQUxUSF9DQVRFR09SWV9SRUFE",
+            "EAISGQoVSEVBTFRIX0NBVEVHT1JZX1BBUlNFEAMSGgoWSEVBTFRIX0NBVEVH",
+            "T1JZX1BMVUdJThAEEiQKIEhFQUxUSF9DQVRFR09SWV9VUExPQURfVFJBTlNQ",
+            "T1JUEAUSIgoeSEVBTFRIX0NBVEVHT1JZX1VQTE9BRF9USU1FT1VUEAYSJAog",
+            "SEVBTFRIX0NBVEVHT1JZX1VQTE9BRF9SRVRSWUFCTEUQBxIjCh9IRUFMVEhf",
+            "Q0FURUdPUllfVVBMT0FEX1JFSkVDVEVEEAgSGwoXSEVBTFRIX0NBVEVHT1JZ",
+            "X0NPTk5FQ1QQCRIgChxIRUFMVEhfQ0FURUdPUllfVVBEQVRFX0NIRUNLEAoS",
+            "IwofSEVBTFRIX0NBVEVHT1JZX1VQREFURV9ET1dOTE9BRBALEiEKHUhFQUxU",
+            "SF9DQVRFR09SWV9VUERBVEVfVkVSSUZZEAwSIgoeSEVBTFRIX0NBVEVHT1JZ",
+            "X1VQREFURV9JTlNUQUxMEA0SIgoeSEVBTFRIX0NBVEVHT1JZX1VQREFURV9S",
+            "RVNUQVJUEA4SGQoVSEVBTFRIX0NBVEVHT1JZX09USEVSEA8q1QMKEUhlYWx0",
+            "aFVwZGF0ZVN0YWdlEiMKH0hFQUxUSF9VUERBVEVfU1RBR0VfVU5TUEVDSUZJ",
+            "RUQQABIcChhIRUFMVEhfVVBEQVRFX1NUQUdFX0lETEUQARIfChtIRUFMVEhf",
+            "VVBEQVRFX1NUQUdFX09GRkVSRUQQAhIgChxIRUFMVEhfVVBEQVRFX1NUQUdF",
+            "X0NIRUNLSU5HEAMSIwofSEVBTFRIX1VQREFURV9TVEFHRV9ET1dOTE9BRElO",
+            "RxAEEiAKHEhFQUxUSF9VUERBVEVfU1RBR0VfVkVSSUZJRUQQBRIeChpIRUFM",
+            "VEhfVVBEQVRFX1NUQUdFX1NUQUdFRBAGEiIKHkhFQUxUSF9VUERBVEVfU1RB",
+            "R0VfSU5TVEFMTElORxAHEiEKHUhFQUxUSF9VUERBVEVfU1RBR0VfSU5TVEFM",
+            "TEVEEAgSIgoeSEVBTFRIX1VQREFURV9TVEFHRV9SRVNUQVJUSU5HEAkSIwof",
+            "SEVBTFRIX1VQREFURV9TVEFHRV9SRUNPTk5FQ1RFRBAKEh4KGkhFQUxUSF9V",
+            "UERBVEVfU1RBR0VfRkFJTEVEEAsSIwofSEVBTFRIX1VQREFURV9TVEFHRV9S",
+            "T0xMRURfQkFDSxAMQjhaNmdpdGh1Yi5jb20vam9zaHN5bW9uZHMvc2F2ZWNy",
+            "YWZ0LWNsaWVudC9pbnRlcm5hbC9wcm90b2IGcHJvdG8z"));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::Google.Protobuf.WellKnownTypes.TimestampReflection.Descriptor, global::Google.Protobuf.WellKnownTypes.StructReflection.Descriptor, },
-          new pbr::GeneratedClrTypeInfo(new[] {typeof(global::Savecraft.V1.ParseErrorType), typeof(global::Savecraft.V1.GameStatusEnum), typeof(global::Savecraft.V1.PushSaveError), }, null, new pbr::GeneratedClrTypeInfo[] {
+          new pbr::GeneratedClrTypeInfo(new[] {typeof(global::Savecraft.V1.ParseErrorType), typeof(global::Savecraft.V1.GameStatusEnum), typeof(global::Savecraft.V1.PushSaveError), typeof(global::Savecraft.V1.HealthOS), typeof(global::Savecraft.V1.HealthArch), typeof(global::Savecraft.V1.HealthWatchState), typeof(global::Savecraft.V1.HealthCategory), typeof(global::Savecraft.V1.HealthUpdateStage), }, null, new pbr::GeneratedClrTypeInfo[] {
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.Message), global::Savecraft.V1.Message.Parser, new[]{ "SourceOnline", "SourceOffline", "SourceHeartbeat", "ScanStarted", "ScanCompleted", "GameDetected", "GameNotFound", "Watching", "GamesDiscovered", "ParseStarted", "PluginStatus", "ParseCompleted", "ParseFailed", "PushStarted", "PushCompleted", "PushFailed", "PluginUpdated", "SourceUpdateAvailable", "SourceUpdateStarted", "SourceUpdateFailed", "PluginUpdateCheckFailed", "PluginDownloadFailed", "ConfigUpdate", "RescanGame", "PluginAvailable", "DiscoverGames", "ConfigResult", "SourceState", "TestPath", "TestPathResult", "Register", "RegisterResult", "PushSave", "PushSaveResult", "RefreshLinkCode", "RefreshLinkCodeResult", "SourceLinked", "UnlinkSource", "DeregisterSource" }, new[]{ "Payload" }, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.RelayedMessage), global::Savecraft.V1.RelayedMessage.Parser, new[]{ "SourceId", "ServerTimestamp", "Message" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceOnline), global::Savecraft.V1.SourceOnline.Parser, new[]{ "Version", "Timestamp", "Platform", "Os", "Arch", "Hostname", "Device" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceOffline), global::Savecraft.V1.SourceOffline.Parser, new[]{ "Timestamp" }, null, null, null, null),
-            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceHeartbeat), global::Savecraft.V1.SourceHeartbeat.Parser, null, null, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceHeartbeat), global::Savecraft.V1.SourceHeartbeat.Parser, new[]{ "Health" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.ScanStarted), global::Savecraft.V1.ScanStarted.Parser, new[]{ "GameId", "Path" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.ScanCompleted), global::Savecraft.V1.ScanCompleted.Parser, new[]{ "GameId", "Path", "FilesFound", "FileNames" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.GameDetected), global::Savecraft.V1.GameDetected.Parser, new[]{ "GameId", "Path", "SaveCount" }, null, null, null, null),
@@ -252,7 +317,11 @@ namespace Savecraft.V1 {
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceLinked), global::Savecraft.V1.SourceLinked.Parser, new[]{ "UserUuid" }, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.UnlinkSource), global::Savecraft.V1.UnlinkSource.Parser, null, null, null, null, null),
             new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.DeregisterSource), global::Savecraft.V1.DeregisterSource.Parser, null, null, null, null, null),
-            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SaveIdentity), global::Savecraft.V1.SaveIdentity.Parser, new[]{ "Name", "Extra", "DisplayName" }, null, null, null, null)
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SaveIdentity), global::Savecraft.V1.SaveIdentity.Parser, new[]{ "Name", "Extra", "DisplayName" }, null, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.SourceHealth), global::Savecraft.V1.SourceHealth.Parser, new[]{ "ResetMarker", "ReportSequence", "DaemonVersion", "TrayVersion", "Plugins", "Os", "Arch", "UptimeSeconds", "ResidentMemoryBytes", "WatchState", "WatchedGames", "PendingWork", "OldestPendingAgeSeconds", "Outcomes", "ConfirmedUploadsTotal", "ReconnectsTotal", "DaemonUpdate", "TrayUpdate", "RetryingWork", "FailedWork" }, new[]{ "ResetMarker", "ReportSequence", "DaemonVersion", "TrayVersion", "Os", "Arch", "UptimeSeconds", "ResidentMemoryBytes", "WatchState", "WatchedGames", "PendingWork", "OldestPendingAgeSeconds", "ConfirmedUploadsTotal", "ReconnectsTotal", "RetryingWork", "FailedWork" }, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.HealthPlugin), global::Savecraft.V1.HealthPlugin.Parser, new[]{ "GameId", "Version" }, new[]{ "GameId", "Version" }, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.HealthOutcome), global::Savecraft.V1.HealthOutcome.Parser, new[]{ "Category", "RetriesTotal", "FailuresTotal" }, new[]{ "Category", "RetriesTotal", "FailuresTotal" }, null, null, null),
+            new pbr::GeneratedClrTypeInfo(typeof(global::Savecraft.V1.HealthUpdate), global::Savecraft.V1.HealthUpdate.Parser, new[]{ "TargetVersion", "Stage", "FailureCategory" }, new[]{ "TargetVersion", "Stage", "FailureCategory" }, null, null, null)
           }));
     }
     #endregion
@@ -294,6 +363,76 @@ namespace Savecraft.V1 {
     /// Persistence was not confirmed. Retry the current snapshot with backoff.
     /// </summary>
     [pbr::OriginalName("PUSH_SAVE_ERROR_RETRYABLE")] Retryable = 6,
+  }
+
+  public enum HealthOS {
+    [pbr::OriginalName("HEALTH_OS_UNSPECIFIED")] Unspecified = 0,
+    [pbr::OriginalName("HEALTH_OS_LINUX")] Linux = 1,
+    [pbr::OriginalName("HEALTH_OS_WINDOWS")] Windows = 2,
+  }
+
+  public enum HealthArch {
+    [pbr::OriginalName("HEALTH_ARCH_UNSPECIFIED")] Unspecified = 0,
+    [pbr::OriginalName("HEALTH_ARCH_AMD64")] Amd64 = 1,
+    [pbr::OriginalName("HEALTH_ARCH_ARM64")] Arm64 = 2,
+  }
+
+  public enum HealthWatchState {
+    [pbr::OriginalName("HEALTH_WATCH_STATE_UNSPECIFIED")] Unspecified = 0,
+    /// <summary>
+    /// No watches requested.
+    /// </summary>
+    [pbr::OriginalName("HEALTH_WATCH_STATE_IDLE")] Idle = 1,
+    /// <summary>
+    /// All requested watches effective.
+    /// </summary>
+    [pbr::OriginalName("HEALTH_WATCH_STATE_ACTIVE")] Active = 2,
+    /// <summary>
+    /// Partial coverage or fallback.
+    /// </summary>
+    [pbr::OriginalName("HEALTH_WATCH_STATE_DEGRADED")] Degraded = 3,
+    /// <summary>
+    /// Requested but no effective coverage.
+    /// </summary>
+    [pbr::OriginalName("HEALTH_WATCH_STATE_FAILED")] Failed = 4,
+  }
+
+  public enum HealthCategory {
+    [pbr::OriginalName("HEALTH_CATEGORY_UNSPECIFIED")] Unspecified = 0,
+    [pbr::OriginalName("HEALTH_CATEGORY_WATCH")] Watch = 1,
+    [pbr::OriginalName("HEALTH_CATEGORY_READ")] Read = 2,
+    [pbr::OriginalName("HEALTH_CATEGORY_PARSE")] Parse = 3,
+    [pbr::OriginalName("HEALTH_CATEGORY_PLUGIN")] Plugin = 4,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPLOAD_TRANSPORT")] UploadTransport = 5,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPLOAD_TIMEOUT")] UploadTimeout = 6,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPLOAD_RETRYABLE")] UploadRetryable = 7,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPLOAD_REJECTED")] UploadRejected = 8,
+    [pbr::OriginalName("HEALTH_CATEGORY_CONNECT")] Connect = 9,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPDATE_CHECK")] UpdateCheck = 10,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPDATE_DOWNLOAD")] UpdateDownload = 11,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPDATE_VERIFY")] UpdateVerify = 12,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPDATE_INSTALL")] UpdateInstall = 13,
+    [pbr::OriginalName("HEALTH_CATEGORY_UPDATE_RESTART")] UpdateRestart = 14,
+    [pbr::OriginalName("HEALTH_CATEGORY_OTHER")] Other = 15,
+  }
+
+  public enum HealthUpdateStage {
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_UNSPECIFIED")] Unspecified = 0,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_IDLE")] Idle = 1,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_OFFERED")] Offered = 2,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_CHECKING")] Checking = 3,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_DOWNLOADING")] Downloading = 4,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_VERIFIED")] Verified = 5,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_STAGED")] Staged = 6,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_INSTALLING")] Installing = 7,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_INSTALLED")] Installed = 8,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_RESTARTING")] Restarting = 9,
+    /// <summary>
+    /// Authenticated after daemon install.
+    /// </summary>
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_RECONNECTED")] Reconnected = 10,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_FAILED")] Failed = 11,
+    [pbr::OriginalName("HEALTH_UPDATE_STAGE_ROLLED_BACK")] RolledBack = 12,
   }
 
   #endregion
@@ -3542,6 +3681,12 @@ namespace Savecraft.V1 {
 
   /// <summary>
   /// Periodic keepalive from source. Hub updates lastSeen but does not relay to UI.
+  /// Authenticated desktops may attach health on the first connected heartbeat,
+  /// then about every 5 minutes or on significant state changes (watch, backlog,
+  /// install, reconnect). Coalesce changes, at most once per 60 seconds per
+  /// process even across reconnects. No extra frames, backlog or catch-up sends.
+  /// Sample bounded cached state without waiting on parser, watcher, delivery
+  /// or updater work. If unavailable, send the ordinary empty heartbeat.
   /// </summary>
   [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
   public sealed partial class SourceHeartbeat : pb::IMessage<SourceHeartbeat>
@@ -3578,6 +3723,7 @@ namespace Savecraft.V1 {
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public SourceHeartbeat(SourceHeartbeat other) : this() {
+      health_ = other.health_ != null ? other.health_.Clone() : null;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -3585,6 +3731,18 @@ namespace Savecraft.V1 {
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public SourceHeartbeat Clone() {
       return new SourceHeartbeat(this);
+    }
+
+    /// <summary>Field number for the "health" field.</summary>
+    public const int HealthFieldNumber = 1;
+    private global::Savecraft.V1.SourceHealth health_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.SourceHealth Health {
+      get { return health_; }
+      set {
+        health_ = value;
+      }
     }
 
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
@@ -3602,6 +3760,7 @@ namespace Savecraft.V1 {
       if (ReferenceEquals(other, this)) {
         return true;
       }
+      if (!object.Equals(Health, other.Health)) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -3609,6 +3768,7 @@ namespace Savecraft.V1 {
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override int GetHashCode() {
       int hash = 1;
+      if (health_ != null) hash ^= Health.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -3627,6 +3787,10 @@ namespace Savecraft.V1 {
     #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
       output.WriteRawMessage(this);
     #else
+      if (health_ != null) {
+        output.WriteRawTag(10);
+        output.WriteMessage(Health);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -3637,6 +3801,10 @@ namespace Savecraft.V1 {
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (health_ != null) {
+        output.WriteRawTag(10);
+        output.WriteMessage(Health);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -3647,6 +3815,9 @@ namespace Savecraft.V1 {
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public int CalculateSize() {
       int size = 0;
+      if (health_ != null) {
+        size += 1 + pb::CodedOutputStream.ComputeMessageSize(Health);
+      }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
       }
@@ -3658,6 +3829,12 @@ namespace Savecraft.V1 {
     public void MergeFrom(SourceHeartbeat other) {
       if (other == null) {
         return;
+      }
+      if (other.health_ != null) {
+        if (health_ == null) {
+          Health = new global::Savecraft.V1.SourceHealth();
+        }
+        Health.MergeFrom(other.Health);
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -3678,6 +3855,13 @@ namespace Savecraft.V1 {
           default:
             _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
             break;
+          case 10: {
+            if (health_ == null) {
+              Health = new global::Savecraft.V1.SourceHealth();
+            }
+            input.ReadMessage(Health);
+            break;
+          }
         }
       }
     #endif
@@ -3697,6 +3881,13 @@ namespace Savecraft.V1 {
           default:
             _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
             break;
+          case 10: {
+            if (health_ == null) {
+              Health = new global::Savecraft.V1.SourceHealth();
+            }
+            input.ReadMessage(Health);
+            break;
+          }
         }
       }
     }
@@ -12667,7 +12858,11 @@ namespace Savecraft.V1 {
   }
 
   /// <summary>
-  /// Server notifies source that a newer binary is available.
+  /// Authenticated release notice. For manifest-aware desktops, version selects
+  /// /daemon/v{version}/manifest.json and its .sig at the pinned install origin.
+  /// Verify signature, exact version and platform there, including same-version
+  /// Windows tray repair. The remaining fields are for legacy daemon downloads
+  /// (2.5.4), never overrides of the pinned origin.
   /// </summary>
   [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
   public sealed partial class SourceUpdateAvailable : pb::IMessage<SourceUpdateAvailable>
@@ -16480,6 +16675,2132 @@ namespace Savecraft.V1 {
           }
           case 26: {
             DisplayName = input.ReadString();
+            break;
+          }
+        }
+      }
+    }
+    #endif
+
+  }
+
+  /// <summary>
+  /// At most 4096 bytes per uncompressed Message including heartbeat framing.
+  /// Ignore invalid or oversized health without losing the keepalive. No identity
+  /// beyond the authenticated connection. Only public release versions matching
+  /// [0-9]{1,18}(\.[0-9]{1,18})* (full match, max 32 ASCII bytes). Omit invalid
+  /// values. Only staging builds and their staging receiver may also use
+  /// 0.0.0-dev.RUN.SHA for daemon_version, tray_version and their update targets.
+  /// RUN is 1-9 decimal digits without leading zeros. SHA is seven lowercase hex
+  /// digits. Compare staging releases by RUN alone. Plugin versions stay numeric.
+  /// Missing fields/rows, UNSPECIFIED and unrecognized enums are unknown,
+  /// never zero, healthy or a reason to clear a counter. Explicit zero is known.
+  ///
+  /// All *_total counters are cumulative since daemon process start, including
+  /// across reconnects. All uint64 health values must fit in 53 bits for exact
+  /// decoding in both Go and JavaScript. Saturate counters at 9007199254740991.
+  /// Stop reporting at that sequence limit. Within one source and marker,
+  /// ignore duplicate or older sequences. Compute deltas only between known, nondecreasing
+  /// samples of the same counter. A new marker starts a new baseline.
+  /// </summary>
+  [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
+  public sealed partial class SourceHealth : pb::IMessage<SourceHealth>
+  #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      , pb::IBufferMessage
+  #endif
+  {
+    private static readonly pb::MessageParser<SourceHealth> _parser = new pb::MessageParser<SourceHealth>(() => new SourceHealth());
+    private pb::UnknownFieldSet _unknownFields;
+    private int _hasBits0;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pb::MessageParser<SourceHealth> Parser { get { return _parser; } }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pbr::MessageDescriptor Descriptor {
+      get { return global::Savecraft.V1.ProtocolReflection.Descriptor.MessageTypes[50]; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    pbr::MessageDescriptor pb::IMessage.Descriptor {
+      get { return Descriptor; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public SourceHealth() {
+      OnConstruction();
+    }
+
+    partial void OnConstruction();
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public SourceHealth(SourceHealth other) : this() {
+      _hasBits0 = other._hasBits0;
+      resetMarker_ = other.resetMarker_;
+      reportSequence_ = other.reportSequence_;
+      daemonVersion_ = other.daemonVersion_;
+      trayVersion_ = other.trayVersion_;
+      plugins_ = other.plugins_.Clone();
+      os_ = other.os_;
+      arch_ = other.arch_;
+      uptimeSeconds_ = other.uptimeSeconds_;
+      residentMemoryBytes_ = other.residentMemoryBytes_;
+      watchState_ = other.watchState_;
+      watchedGames_ = other.watchedGames_;
+      pendingWork_ = other.pendingWork_;
+      oldestPendingAgeSeconds_ = other.oldestPendingAgeSeconds_;
+      outcomes_ = other.outcomes_.Clone();
+      confirmedUploadsTotal_ = other.confirmedUploadsTotal_;
+      reconnectsTotal_ = other.reconnectsTotal_;
+      daemonUpdate_ = other.daemonUpdate_ != null ? other.daemonUpdate_.Clone() : null;
+      trayUpdate_ = other.trayUpdate_ != null ? other.trayUpdate_.Clone() : null;
+      retryingWork_ = other.retryingWork_;
+      failedWork_ = other.failedWork_;
+      _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public SourceHealth Clone() {
+      return new SourceHealth(this);
+    }
+
+    /// <summary>Field number for the "reset_marker" field.</summary>
+    public const int ResetMarkerFieldNumber = 1;
+    private readonly static pb::ByteString ResetMarkerDefaultValue = pb::ByteString.Empty;
+
+    private pb::ByteString resetMarker_;
+    /// <summary>
+    /// Both required for a usable report. Fresh 16 random bytes once per process,
+    /// never persisted by the desktop or used as a source ID or metric label.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public pb::ByteString ResetMarker {
+      get { return resetMarker_ ?? ResetMarkerDefaultValue; }
+      set {
+        resetMarker_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "reset_marker" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasResetMarker {
+      get { return resetMarker_ != null; }
+    }
+    /// <summary>Clears the value of the "reset_marker" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearResetMarker() {
+      resetMarker_ = null;
+    }
+
+    /// <summary>Field number for the "report_sequence" field.</summary>
+    public const int ReportSequenceFieldNumber = 2;
+    private readonly static ulong ReportSequenceDefaultValue = 0UL;
+
+    private ulong reportSequence_;
+    /// <summary>
+    /// Starts at 1, strictly increasing per report, gaps allowed. Never wrap.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong ReportSequence {
+      get { if ((_hasBits0 & 1) != 0) { return reportSequence_; } else { return ReportSequenceDefaultValue; } }
+      set {
+        _hasBits0 |= 1;
+        reportSequence_ = value;
+      }
+    }
+    /// <summary>Gets whether the "report_sequence" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasReportSequence {
+      get { return (_hasBits0 & 1) != 0; }
+    }
+    /// <summary>Clears the value of the "report_sequence" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearReportSequence() {
+      _hasBits0 &= ~1;
+    }
+
+    /// <summary>Field number for the "daemon_version" field.</summary>
+    public const int DaemonVersionFieldNumber = 3;
+    private readonly static string DaemonVersionDefaultValue = "";
+
+    private string daemonVersion_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string DaemonVersion {
+      get { return daemonVersion_ ?? DaemonVersionDefaultValue; }
+      set {
+        daemonVersion_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "daemon_version" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasDaemonVersion {
+      get { return daemonVersion_ != null; }
+    }
+    /// <summary>Clears the value of the "daemon_version" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearDaemonVersion() {
+      daemonVersion_ = null;
+    }
+
+    /// <summary>Field number for the "tray_version" field.</summary>
+    public const int TrayVersionFieldNumber = 4;
+    private readonly static string TrayVersionDefaultValue = "";
+
+    private string trayVersion_;
+    /// <summary>
+    /// Observed Windows tray, omit if unknown.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string TrayVersion {
+      get { return trayVersion_ ?? TrayVersionDefaultValue; }
+      set {
+        trayVersion_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "tray_version" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasTrayVersion {
+      get { return trayVersion_ != null; }
+    }
+    /// <summary>Clears the value of the "tray_version" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearTrayVersion() {
+      trayVersion_ = null;
+    }
+
+    /// <summary>Field number for the "plugins" field.</summary>
+    public const int PluginsFieldNumber = 5;
+    private static readonly pb::FieldCodec<global::Savecraft.V1.HealthPlugin> _repeated_plugins_codec
+        = pb::FieldCodec.ForMessage(42, global::Savecraft.V1.HealthPlugin.Parser);
+    private readonly pbc::RepeatedField<global::Savecraft.V1.HealthPlugin> plugins_ = new pbc::RepeatedField<global::Savecraft.V1.HealthPlugin>();
+    /// <summary>
+    /// At most 32 rows, one per distinct catalog game.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public pbc::RepeatedField<global::Savecraft.V1.HealthPlugin> Plugins {
+      get { return plugins_; }
+    }
+
+    /// <summary>Field number for the "os" field.</summary>
+    public const int OsFieldNumber = 6;
+    private readonly static global::Savecraft.V1.HealthOS OsDefaultValue = global::Savecraft.V1.HealthOS.Unspecified;
+
+    private global::Savecraft.V1.HealthOS os_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthOS Os {
+      get { if ((_hasBits0 & 2) != 0) { return os_; } else { return OsDefaultValue; } }
+      set {
+        _hasBits0 |= 2;
+        os_ = value;
+      }
+    }
+    /// <summary>Gets whether the "os" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasOs {
+      get { return (_hasBits0 & 2) != 0; }
+    }
+    /// <summary>Clears the value of the "os" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearOs() {
+      _hasBits0 &= ~2;
+    }
+
+    /// <summary>Field number for the "arch" field.</summary>
+    public const int ArchFieldNumber = 7;
+    private readonly static global::Savecraft.V1.HealthArch ArchDefaultValue = global::Savecraft.V1.HealthArch.Unspecified;
+
+    private global::Savecraft.V1.HealthArch arch_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthArch Arch {
+      get { if ((_hasBits0 & 4) != 0) { return arch_; } else { return ArchDefaultValue; } }
+      set {
+        _hasBits0 |= 4;
+        arch_ = value;
+      }
+    }
+    /// <summary>Gets whether the "arch" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasArch {
+      get { return (_hasBits0 & 4) != 0; }
+    }
+    /// <summary>Clears the value of the "arch" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearArch() {
+      _hasBits0 &= ~4;
+    }
+
+    /// <summary>Field number for the "uptime_seconds" field.</summary>
+    public const int UptimeSecondsFieldNumber = 8;
+    private readonly static ulong UptimeSecondsDefaultValue = 0UL;
+
+    private ulong uptimeSeconds_;
+    /// <summary>
+    /// Whole elapsed seconds since daemon start.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong UptimeSeconds {
+      get { if ((_hasBits0 & 8) != 0) { return uptimeSeconds_; } else { return UptimeSecondsDefaultValue; } }
+      set {
+        _hasBits0 |= 8;
+        uptimeSeconds_ = value;
+      }
+    }
+    /// <summary>Gets whether the "uptime_seconds" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasUptimeSeconds {
+      get { return (_hasBits0 & 8) != 0; }
+    }
+    /// <summary>Clears the value of the "uptime_seconds" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearUptimeSeconds() {
+      _hasBits0 &= ~8;
+    }
+
+    /// <summary>Field number for the "resident_memory_bytes" field.</summary>
+    public const int ResidentMemoryBytesFieldNumber = 9;
+    private readonly static ulong ResidentMemoryBytesDefaultValue = 0UL;
+
+    private ulong residentMemoryBytes_;
+    /// <summary>
+    /// Current daemon RSS (Linux) or working set (Windows).
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong ResidentMemoryBytes {
+      get { if ((_hasBits0 & 16) != 0) { return residentMemoryBytes_; } else { return ResidentMemoryBytesDefaultValue; } }
+      set {
+        _hasBits0 |= 16;
+        residentMemoryBytes_ = value;
+      }
+    }
+    /// <summary>Gets whether the "resident_memory_bytes" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasResidentMemoryBytes {
+      get { return (_hasBits0 & 16) != 0; }
+    }
+    /// <summary>Clears the value of the "resident_memory_bytes" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearResidentMemoryBytes() {
+      _hasBits0 &= ~16;
+    }
+
+    /// <summary>Field number for the "watch_state" field.</summary>
+    public const int WatchStateFieldNumber = 10;
+    private readonly static global::Savecraft.V1.HealthWatchState WatchStateDefaultValue = global::Savecraft.V1.HealthWatchState.Unspecified;
+
+    private global::Savecraft.V1.HealthWatchState watchState_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthWatchState WatchState {
+      get { if ((_hasBits0 & 32) != 0) { return watchState_; } else { return WatchStateDefaultValue; } }
+      set {
+        _hasBits0 |= 32;
+        watchState_ = value;
+      }
+    }
+    /// <summary>Gets whether the "watch_state" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasWatchState {
+      get { return (_hasBits0 & 32) != 0; }
+    }
+    /// <summary>Clears the value of the "watch_state" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearWatchState() {
+      _hasBits0 &= ~32;
+    }
+
+    /// <summary>Field number for the "watched_games" field.</summary>
+    public const int WatchedGamesFieldNumber = 11;
+    private readonly static uint WatchedGamesDefaultValue = 0;
+
+    private uint watchedGames_;
+    /// <summary>
+    /// Distinct games with active watches.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint WatchedGames {
+      get { if ((_hasBits0 & 64) != 0) { return watchedGames_; } else { return WatchedGamesDefaultValue; } }
+      set {
+        _hasBits0 |= 64;
+        watchedGames_ = value;
+      }
+    }
+    /// <summary>Gets whether the "watched_games" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasWatchedGames {
+      get { return (_hasBits0 & 64) != 0; }
+    }
+    /// <summary>Clears the value of the "watched_games" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearWatchedGames() {
+      _hasBits0 &= ~64;
+    }
+
+    /// <summary>Field number for the "pending_work" field.</summary>
+    public const int PendingWorkFieldNumber = 12;
+    private readonly static uint PendingWorkDefaultValue = 0;
+
+    private uint pendingWork_;
+    /// <summary>
+    /// Outstanding logical work items including in-flight and scheduled retries.
+    /// Count once per item. Exclude terminal failures.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint PendingWork {
+      get { if ((_hasBits0 & 128) != 0) { return pendingWork_; } else { return PendingWorkDefaultValue; } }
+      set {
+        _hasBits0 |= 128;
+        pendingWork_ = value;
+      }
+    }
+    /// <summary>Gets whether the "pending_work" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasPendingWork {
+      get { return (_hasBits0 & 128) != 0; }
+    }
+    /// <summary>Clears the value of the "pending_work" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearPendingWork() {
+      _hasBits0 &= ~128;
+    }
+
+    /// <summary>Field number for the "oldest_pending_age_seconds" field.</summary>
+    public const int OldestPendingAgeSecondsFieldNumber = 13;
+    private readonly static ulong OldestPendingAgeSecondsDefaultValue = 0UL;
+
+    private ulong oldestPendingAgeSeconds_;
+    /// <summary>
+    /// Whole seconds since oldest pending item entered work, including retry
+    /// backoff. Omit when empty. Ages and uptime use elapsed time, not UTC.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong OldestPendingAgeSeconds {
+      get { if ((_hasBits0 & 256) != 0) { return oldestPendingAgeSeconds_; } else { return OldestPendingAgeSecondsDefaultValue; } }
+      set {
+        _hasBits0 |= 256;
+        oldestPendingAgeSeconds_ = value;
+      }
+    }
+    /// <summary>Gets whether the "oldest_pending_age_seconds" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasOldestPendingAgeSeconds {
+      get { return (_hasBits0 & 256) != 0; }
+    }
+    /// <summary>Clears the value of the "oldest_pending_age_seconds" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearOldestPendingAgeSeconds() {
+      _hasBits0 &= ~256;
+    }
+
+    /// <summary>Field number for the "outcomes" field.</summary>
+    public const int OutcomesFieldNumber = 14;
+    private static readonly pb::FieldCodec<global::Savecraft.V1.HealthOutcome> _repeated_outcomes_codec
+        = pb::FieldCodec.ForMessage(114, global::Savecraft.V1.HealthOutcome.Parser);
+    private readonly pbc::RepeatedField<global::Savecraft.V1.HealthOutcome> outcomes_ = new pbc::RepeatedField<global::Savecraft.V1.HealthOutcome>();
+    /// <summary>
+    /// At most 16 rows, at most one per known category.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public pbc::RepeatedField<global::Savecraft.V1.HealthOutcome> Outcomes {
+      get { return outcomes_; }
+    }
+
+    /// <summary>Field number for the "confirmed_uploads_total" field.</summary>
+    public const int ConfirmedUploadsTotalFieldNumber = 15;
+    private readonly static ulong ConfirmedUploadsTotalDefaultValue = 0UL;
+
+    private ulong confirmedUploadsTotal_;
+    /// <summary>
+    /// Count each accepted upload once on positive PushSaveResult with resolved
+    /// save UUID, never on parse, socket write or duplicate acknowledgement.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong ConfirmedUploadsTotal {
+      get { if ((_hasBits0 & 512) != 0) { return confirmedUploadsTotal_; } else { return ConfirmedUploadsTotalDefaultValue; } }
+      set {
+        _hasBits0 |= 512;
+        confirmedUploadsTotal_ = value;
+      }
+    }
+    /// <summary>Gets whether the "confirmed_uploads_total" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasConfirmedUploadsTotal {
+      get { return (_hasBits0 & 512) != 0; }
+    }
+    /// <summary>Clears the value of the "confirmed_uploads_total" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearConfirmedUploadsTotal() {
+      _hasBits0 &= ~512;
+    }
+
+    /// <summary>Field number for the "reconnects_total" field.</summary>
+    public const int ReconnectsTotalFieldNumber = 16;
+    private readonly static ulong ReconnectsTotalDefaultValue = 0UL;
+
+    private ulong reconnectsTotal_;
+    /// <summary>
+    /// Successful authenticated connections after the first in this process.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong ReconnectsTotal {
+      get { if ((_hasBits0 & 1024) != 0) { return reconnectsTotal_; } else { return ReconnectsTotalDefaultValue; } }
+      set {
+        _hasBits0 |= 1024;
+        reconnectsTotal_ = value;
+      }
+    }
+    /// <summary>Gets whether the "reconnects_total" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasReconnectsTotal {
+      get { return (_hasBits0 & 1024) != 0; }
+    }
+    /// <summary>Clears the value of the "reconnects_total" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearReconnectsTotal() {
+      _hasBits0 &= ~1024;
+    }
+
+    /// <summary>Field number for the "daemon_update" field.</summary>
+    public const int DaemonUpdateFieldNumber = 17;
+    private global::Savecraft.V1.HealthUpdate daemonUpdate_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthUpdate DaemonUpdate {
+      get { return daemonUpdate_; }
+      set {
+        daemonUpdate_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "tray_update" field.</summary>
+    public const int TrayUpdateFieldNumber = 18;
+    private global::Savecraft.V1.HealthUpdate trayUpdate_;
+    /// <summary>
+    /// Windows only, can progress independently.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthUpdate TrayUpdate {
+      get { return trayUpdate_; }
+      set {
+        trayUpdate_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "retrying_work" field.</summary>
+    public const int RetryingWorkFieldNumber = 19;
+    private readonly static uint RetryingWorkDefaultValue = 0;
+
+    private uint retryingWork_;
+    /// <summary>
+    /// Subset of pending work in retry.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint RetryingWork {
+      get { if ((_hasBits0 & 2048) != 0) { return retryingWork_; } else { return RetryingWorkDefaultValue; } }
+      set {
+        _hasBits0 |= 2048;
+        retryingWork_ = value;
+      }
+    }
+    /// <summary>Gets whether the "retrying_work" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasRetryingWork {
+      get { return (_hasBits0 & 2048) != 0; }
+    }
+    /// <summary>Clears the value of the "retrying_work" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearRetryingWork() {
+      _hasBits0 &= ~2048;
+    }
+
+    /// <summary>Field number for the "failed_work" field.</summary>
+    public const int FailedWorkFieldNumber = 20;
+    private readonly static uint FailedWorkDefaultValue = 0;
+
+    private uint failedWork_;
+    /// <summary>
+    /// Currently parked terminal failures.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public uint FailedWork {
+      get { if ((_hasBits0 & 4096) != 0) { return failedWork_; } else { return FailedWorkDefaultValue; } }
+      set {
+        _hasBits0 |= 4096;
+        failedWork_ = value;
+      }
+    }
+    /// <summary>Gets whether the "failed_work" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasFailedWork {
+      get { return (_hasBits0 & 4096) != 0; }
+    }
+    /// <summary>Clears the value of the "failed_work" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearFailedWork() {
+      _hasBits0 &= ~4096;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override bool Equals(object other) {
+      return Equals(other as SourceHealth);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Equals(SourceHealth other) {
+      if (ReferenceEquals(other, null)) {
+        return false;
+      }
+      if (ReferenceEquals(other, this)) {
+        return true;
+      }
+      if (ResetMarker != other.ResetMarker) return false;
+      if (ReportSequence != other.ReportSequence) return false;
+      if (DaemonVersion != other.DaemonVersion) return false;
+      if (TrayVersion != other.TrayVersion) return false;
+      if(!plugins_.Equals(other.plugins_)) return false;
+      if (Os != other.Os) return false;
+      if (Arch != other.Arch) return false;
+      if (UptimeSeconds != other.UptimeSeconds) return false;
+      if (ResidentMemoryBytes != other.ResidentMemoryBytes) return false;
+      if (WatchState != other.WatchState) return false;
+      if (WatchedGames != other.WatchedGames) return false;
+      if (PendingWork != other.PendingWork) return false;
+      if (OldestPendingAgeSeconds != other.OldestPendingAgeSeconds) return false;
+      if(!outcomes_.Equals(other.outcomes_)) return false;
+      if (ConfirmedUploadsTotal != other.ConfirmedUploadsTotal) return false;
+      if (ReconnectsTotal != other.ReconnectsTotal) return false;
+      if (!object.Equals(DaemonUpdate, other.DaemonUpdate)) return false;
+      if (!object.Equals(TrayUpdate, other.TrayUpdate)) return false;
+      if (RetryingWork != other.RetryingWork) return false;
+      if (FailedWork != other.FailedWork) return false;
+      return Equals(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override int GetHashCode() {
+      int hash = 1;
+      if (HasResetMarker) hash ^= ResetMarker.GetHashCode();
+      if (HasReportSequence) hash ^= ReportSequence.GetHashCode();
+      if (HasDaemonVersion) hash ^= DaemonVersion.GetHashCode();
+      if (HasTrayVersion) hash ^= TrayVersion.GetHashCode();
+      hash ^= plugins_.GetHashCode();
+      if (HasOs) hash ^= Os.GetHashCode();
+      if (HasArch) hash ^= Arch.GetHashCode();
+      if (HasUptimeSeconds) hash ^= UptimeSeconds.GetHashCode();
+      if (HasResidentMemoryBytes) hash ^= ResidentMemoryBytes.GetHashCode();
+      if (HasWatchState) hash ^= WatchState.GetHashCode();
+      if (HasWatchedGames) hash ^= WatchedGames.GetHashCode();
+      if (HasPendingWork) hash ^= PendingWork.GetHashCode();
+      if (HasOldestPendingAgeSeconds) hash ^= OldestPendingAgeSeconds.GetHashCode();
+      hash ^= outcomes_.GetHashCode();
+      if (HasConfirmedUploadsTotal) hash ^= ConfirmedUploadsTotal.GetHashCode();
+      if (HasReconnectsTotal) hash ^= ReconnectsTotal.GetHashCode();
+      if (daemonUpdate_ != null) hash ^= DaemonUpdate.GetHashCode();
+      if (trayUpdate_ != null) hash ^= TrayUpdate.GetHashCode();
+      if (HasRetryingWork) hash ^= RetryingWork.GetHashCode();
+      if (HasFailedWork) hash ^= FailedWork.GetHashCode();
+      if (_unknownFields != null) {
+        hash ^= _unknownFields.GetHashCode();
+      }
+      return hash;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override string ToString() {
+      return pb::JsonFormatter.ToDiagnosticString(this);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void WriteTo(pb::CodedOutputStream output) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      output.WriteRawMessage(this);
+    #else
+      if (HasResetMarker) {
+        output.WriteRawTag(10);
+        output.WriteBytes(ResetMarker);
+      }
+      if (HasReportSequence) {
+        output.WriteRawTag(16);
+        output.WriteUInt64(ReportSequence);
+      }
+      if (HasDaemonVersion) {
+        output.WriteRawTag(26);
+        output.WriteString(DaemonVersion);
+      }
+      if (HasTrayVersion) {
+        output.WriteRawTag(34);
+        output.WriteString(TrayVersion);
+      }
+      plugins_.WriteTo(output, _repeated_plugins_codec);
+      if (HasOs) {
+        output.WriteRawTag(48);
+        output.WriteEnum((int) Os);
+      }
+      if (HasArch) {
+        output.WriteRawTag(56);
+        output.WriteEnum((int) Arch);
+      }
+      if (HasUptimeSeconds) {
+        output.WriteRawTag(64);
+        output.WriteUInt64(UptimeSeconds);
+      }
+      if (HasResidentMemoryBytes) {
+        output.WriteRawTag(72);
+        output.WriteUInt64(ResidentMemoryBytes);
+      }
+      if (HasWatchState) {
+        output.WriteRawTag(80);
+        output.WriteEnum((int) WatchState);
+      }
+      if (HasWatchedGames) {
+        output.WriteRawTag(88);
+        output.WriteUInt32(WatchedGames);
+      }
+      if (HasPendingWork) {
+        output.WriteRawTag(96);
+        output.WriteUInt32(PendingWork);
+      }
+      if (HasOldestPendingAgeSeconds) {
+        output.WriteRawTag(104);
+        output.WriteUInt64(OldestPendingAgeSeconds);
+      }
+      outcomes_.WriteTo(output, _repeated_outcomes_codec);
+      if (HasConfirmedUploadsTotal) {
+        output.WriteRawTag(120);
+        output.WriteUInt64(ConfirmedUploadsTotal);
+      }
+      if (HasReconnectsTotal) {
+        output.WriteRawTag(128, 1);
+        output.WriteUInt64(ReconnectsTotal);
+      }
+      if (daemonUpdate_ != null) {
+        output.WriteRawTag(138, 1);
+        output.WriteMessage(DaemonUpdate);
+      }
+      if (trayUpdate_ != null) {
+        output.WriteRawTag(146, 1);
+        output.WriteMessage(TrayUpdate);
+      }
+      if (HasRetryingWork) {
+        output.WriteRawTag(152, 1);
+        output.WriteUInt32(RetryingWork);
+      }
+      if (HasFailedWork) {
+        output.WriteRawTag(160, 1);
+        output.WriteUInt32(FailedWork);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(output);
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (HasResetMarker) {
+        output.WriteRawTag(10);
+        output.WriteBytes(ResetMarker);
+      }
+      if (HasReportSequence) {
+        output.WriteRawTag(16);
+        output.WriteUInt64(ReportSequence);
+      }
+      if (HasDaemonVersion) {
+        output.WriteRawTag(26);
+        output.WriteString(DaemonVersion);
+      }
+      if (HasTrayVersion) {
+        output.WriteRawTag(34);
+        output.WriteString(TrayVersion);
+      }
+      plugins_.WriteTo(ref output, _repeated_plugins_codec);
+      if (HasOs) {
+        output.WriteRawTag(48);
+        output.WriteEnum((int) Os);
+      }
+      if (HasArch) {
+        output.WriteRawTag(56);
+        output.WriteEnum((int) Arch);
+      }
+      if (HasUptimeSeconds) {
+        output.WriteRawTag(64);
+        output.WriteUInt64(UptimeSeconds);
+      }
+      if (HasResidentMemoryBytes) {
+        output.WriteRawTag(72);
+        output.WriteUInt64(ResidentMemoryBytes);
+      }
+      if (HasWatchState) {
+        output.WriteRawTag(80);
+        output.WriteEnum((int) WatchState);
+      }
+      if (HasWatchedGames) {
+        output.WriteRawTag(88);
+        output.WriteUInt32(WatchedGames);
+      }
+      if (HasPendingWork) {
+        output.WriteRawTag(96);
+        output.WriteUInt32(PendingWork);
+      }
+      if (HasOldestPendingAgeSeconds) {
+        output.WriteRawTag(104);
+        output.WriteUInt64(OldestPendingAgeSeconds);
+      }
+      outcomes_.WriteTo(ref output, _repeated_outcomes_codec);
+      if (HasConfirmedUploadsTotal) {
+        output.WriteRawTag(120);
+        output.WriteUInt64(ConfirmedUploadsTotal);
+      }
+      if (HasReconnectsTotal) {
+        output.WriteRawTag(128, 1);
+        output.WriteUInt64(ReconnectsTotal);
+      }
+      if (daemonUpdate_ != null) {
+        output.WriteRawTag(138, 1);
+        output.WriteMessage(DaemonUpdate);
+      }
+      if (trayUpdate_ != null) {
+        output.WriteRawTag(146, 1);
+        output.WriteMessage(TrayUpdate);
+      }
+      if (HasRetryingWork) {
+        output.WriteRawTag(152, 1);
+        output.WriteUInt32(RetryingWork);
+      }
+      if (HasFailedWork) {
+        output.WriteRawTag(160, 1);
+        output.WriteUInt32(FailedWork);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(ref output);
+      }
+    }
+    #endif
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int CalculateSize() {
+      int size = 0;
+      if (HasResetMarker) {
+        size += 1 + pb::CodedOutputStream.ComputeBytesSize(ResetMarker);
+      }
+      if (HasReportSequence) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(ReportSequence);
+      }
+      if (HasDaemonVersion) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(DaemonVersion);
+      }
+      if (HasTrayVersion) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(TrayVersion);
+      }
+      size += plugins_.CalculateSize(_repeated_plugins_codec);
+      if (HasOs) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) Os);
+      }
+      if (HasArch) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) Arch);
+      }
+      if (HasUptimeSeconds) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(UptimeSeconds);
+      }
+      if (HasResidentMemoryBytes) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(ResidentMemoryBytes);
+      }
+      if (HasWatchState) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) WatchState);
+      }
+      if (HasWatchedGames) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt32Size(WatchedGames);
+      }
+      if (HasPendingWork) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt32Size(PendingWork);
+      }
+      if (HasOldestPendingAgeSeconds) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(OldestPendingAgeSeconds);
+      }
+      size += outcomes_.CalculateSize(_repeated_outcomes_codec);
+      if (HasConfirmedUploadsTotal) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(ConfirmedUploadsTotal);
+      }
+      if (HasReconnectsTotal) {
+        size += 2 + pb::CodedOutputStream.ComputeUInt64Size(ReconnectsTotal);
+      }
+      if (daemonUpdate_ != null) {
+        size += 2 + pb::CodedOutputStream.ComputeMessageSize(DaemonUpdate);
+      }
+      if (trayUpdate_ != null) {
+        size += 2 + pb::CodedOutputStream.ComputeMessageSize(TrayUpdate);
+      }
+      if (HasRetryingWork) {
+        size += 2 + pb::CodedOutputStream.ComputeUInt32Size(RetryingWork);
+      }
+      if (HasFailedWork) {
+        size += 2 + pb::CodedOutputStream.ComputeUInt32Size(FailedWork);
+      }
+      if (_unknownFields != null) {
+        size += _unknownFields.CalculateSize();
+      }
+      return size;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(SourceHealth other) {
+      if (other == null) {
+        return;
+      }
+      if (other.HasResetMarker) {
+        ResetMarker = other.ResetMarker;
+      }
+      if (other.HasReportSequence) {
+        ReportSequence = other.ReportSequence;
+      }
+      if (other.HasDaemonVersion) {
+        DaemonVersion = other.DaemonVersion;
+      }
+      if (other.HasTrayVersion) {
+        TrayVersion = other.TrayVersion;
+      }
+      plugins_.Add(other.plugins_);
+      if (other.HasOs) {
+        Os = other.Os;
+      }
+      if (other.HasArch) {
+        Arch = other.Arch;
+      }
+      if (other.HasUptimeSeconds) {
+        UptimeSeconds = other.UptimeSeconds;
+      }
+      if (other.HasResidentMemoryBytes) {
+        ResidentMemoryBytes = other.ResidentMemoryBytes;
+      }
+      if (other.HasWatchState) {
+        WatchState = other.WatchState;
+      }
+      if (other.HasWatchedGames) {
+        WatchedGames = other.WatchedGames;
+      }
+      if (other.HasPendingWork) {
+        PendingWork = other.PendingWork;
+      }
+      if (other.HasOldestPendingAgeSeconds) {
+        OldestPendingAgeSeconds = other.OldestPendingAgeSeconds;
+      }
+      outcomes_.Add(other.outcomes_);
+      if (other.HasConfirmedUploadsTotal) {
+        ConfirmedUploadsTotal = other.ConfirmedUploadsTotal;
+      }
+      if (other.HasReconnectsTotal) {
+        ReconnectsTotal = other.ReconnectsTotal;
+      }
+      if (other.daemonUpdate_ != null) {
+        if (daemonUpdate_ == null) {
+          DaemonUpdate = new global::Savecraft.V1.HealthUpdate();
+        }
+        DaemonUpdate.MergeFrom(other.DaemonUpdate);
+      }
+      if (other.trayUpdate_ != null) {
+        if (trayUpdate_ == null) {
+          TrayUpdate = new global::Savecraft.V1.HealthUpdate();
+        }
+        TrayUpdate.MergeFrom(other.TrayUpdate);
+      }
+      if (other.HasRetryingWork) {
+        RetryingWork = other.RetryingWork;
+      }
+      if (other.HasFailedWork) {
+        FailedWork = other.FailedWork;
+      }
+      _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(pb::CodedInputStream input) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      input.ReadRawMessage(this);
+    #else
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
+            break;
+          case 10: {
+            ResetMarker = input.ReadBytes();
+            break;
+          }
+          case 16: {
+            ReportSequence = input.ReadUInt64();
+            break;
+          }
+          case 26: {
+            DaemonVersion = input.ReadString();
+            break;
+          }
+          case 34: {
+            TrayVersion = input.ReadString();
+            break;
+          }
+          case 42: {
+            plugins_.AddEntriesFrom(input, _repeated_plugins_codec);
+            break;
+          }
+          case 48: {
+            Os = (global::Savecraft.V1.HealthOS) input.ReadEnum();
+            break;
+          }
+          case 56: {
+            Arch = (global::Savecraft.V1.HealthArch) input.ReadEnum();
+            break;
+          }
+          case 64: {
+            UptimeSeconds = input.ReadUInt64();
+            break;
+          }
+          case 72: {
+            ResidentMemoryBytes = input.ReadUInt64();
+            break;
+          }
+          case 80: {
+            WatchState = (global::Savecraft.V1.HealthWatchState) input.ReadEnum();
+            break;
+          }
+          case 88: {
+            WatchedGames = input.ReadUInt32();
+            break;
+          }
+          case 96: {
+            PendingWork = input.ReadUInt32();
+            break;
+          }
+          case 104: {
+            OldestPendingAgeSeconds = input.ReadUInt64();
+            break;
+          }
+          case 114: {
+            outcomes_.AddEntriesFrom(input, _repeated_outcomes_codec);
+            break;
+          }
+          case 120: {
+            ConfirmedUploadsTotal = input.ReadUInt64();
+            break;
+          }
+          case 128: {
+            ReconnectsTotal = input.ReadUInt64();
+            break;
+          }
+          case 138: {
+            if (daemonUpdate_ == null) {
+              DaemonUpdate = new global::Savecraft.V1.HealthUpdate();
+            }
+            input.ReadMessage(DaemonUpdate);
+            break;
+          }
+          case 146: {
+            if (trayUpdate_ == null) {
+              TrayUpdate = new global::Savecraft.V1.HealthUpdate();
+            }
+            input.ReadMessage(TrayUpdate);
+            break;
+          }
+          case 152: {
+            RetryingWork = input.ReadUInt32();
+            break;
+          }
+          case 160: {
+            FailedWork = input.ReadUInt32();
+            break;
+          }
+        }
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalMergeFrom(ref pb::ParseContext input) {
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
+            break;
+          case 10: {
+            ResetMarker = input.ReadBytes();
+            break;
+          }
+          case 16: {
+            ReportSequence = input.ReadUInt64();
+            break;
+          }
+          case 26: {
+            DaemonVersion = input.ReadString();
+            break;
+          }
+          case 34: {
+            TrayVersion = input.ReadString();
+            break;
+          }
+          case 42: {
+            plugins_.AddEntriesFrom(ref input, _repeated_plugins_codec);
+            break;
+          }
+          case 48: {
+            Os = (global::Savecraft.V1.HealthOS) input.ReadEnum();
+            break;
+          }
+          case 56: {
+            Arch = (global::Savecraft.V1.HealthArch) input.ReadEnum();
+            break;
+          }
+          case 64: {
+            UptimeSeconds = input.ReadUInt64();
+            break;
+          }
+          case 72: {
+            ResidentMemoryBytes = input.ReadUInt64();
+            break;
+          }
+          case 80: {
+            WatchState = (global::Savecraft.V1.HealthWatchState) input.ReadEnum();
+            break;
+          }
+          case 88: {
+            WatchedGames = input.ReadUInt32();
+            break;
+          }
+          case 96: {
+            PendingWork = input.ReadUInt32();
+            break;
+          }
+          case 104: {
+            OldestPendingAgeSeconds = input.ReadUInt64();
+            break;
+          }
+          case 114: {
+            outcomes_.AddEntriesFrom(ref input, _repeated_outcomes_codec);
+            break;
+          }
+          case 120: {
+            ConfirmedUploadsTotal = input.ReadUInt64();
+            break;
+          }
+          case 128: {
+            ReconnectsTotal = input.ReadUInt64();
+            break;
+          }
+          case 138: {
+            if (daemonUpdate_ == null) {
+              DaemonUpdate = new global::Savecraft.V1.HealthUpdate();
+            }
+            input.ReadMessage(DaemonUpdate);
+            break;
+          }
+          case 146: {
+            if (trayUpdate_ == null) {
+              TrayUpdate = new global::Savecraft.V1.HealthUpdate();
+            }
+            input.ReadMessage(TrayUpdate);
+            break;
+          }
+          case 152: {
+            RetryingWork = input.ReadUInt32();
+            break;
+          }
+          case 160: {
+            FailedWork = input.ReadUInt32();
+            break;
+          }
+        }
+      }
+    }
+    #endif
+
+  }
+
+  [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
+  public sealed partial class HealthPlugin : pb::IMessage<HealthPlugin>
+  #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      , pb::IBufferMessage
+  #endif
+  {
+    private static readonly pb::MessageParser<HealthPlugin> _parser = new pb::MessageParser<HealthPlugin>(() => new HealthPlugin());
+    private pb::UnknownFieldSet _unknownFields;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pb::MessageParser<HealthPlugin> Parser { get { return _parser; } }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pbr::MessageDescriptor Descriptor {
+      get { return global::Savecraft.V1.ProtocolReflection.Descriptor.MessageTypes[51]; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    pbr::MessageDescriptor pb::IMessage.Descriptor {
+      get { return Descriptor; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthPlugin() {
+      OnConstruction();
+    }
+
+    partial void OnConstruction();
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthPlugin(HealthPlugin other) : this() {
+      gameId_ = other.gameId_;
+      version_ = other.version_;
+      _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthPlugin Clone() {
+      return new HealthPlugin(this);
+    }
+
+    /// <summary>Field number for the "game_id" field.</summary>
+    public const int GameIdFieldNumber = 1;
+    private readonly static string GameIdDefaultValue = "";
+
+    private string gameId_;
+    /// <summary>
+    /// Only public catalog game IDs, [a-z0-9][a-z0-9-]{0,31}. No local names.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string GameId {
+      get { return gameId_ ?? GameIdDefaultValue; }
+      set {
+        gameId_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "game_id" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasGameId {
+      get { return gameId_ != null; }
+    }
+    /// <summary>Clears the value of the "game_id" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearGameId() {
+      gameId_ = null;
+    }
+
+    /// <summary>Field number for the "version" field.</summary>
+    public const int VersionFieldNumber = 2;
+    private readonly static string VersionDefaultValue = "";
+
+    private string version_;
+    /// <summary>
+    /// Installed plugin release.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string Version {
+      get { return version_ ?? VersionDefaultValue; }
+      set {
+        version_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "version" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasVersion {
+      get { return version_ != null; }
+    }
+    /// <summary>Clears the value of the "version" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearVersion() {
+      version_ = null;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override bool Equals(object other) {
+      return Equals(other as HealthPlugin);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Equals(HealthPlugin other) {
+      if (ReferenceEquals(other, null)) {
+        return false;
+      }
+      if (ReferenceEquals(other, this)) {
+        return true;
+      }
+      if (GameId != other.GameId) return false;
+      if (Version != other.Version) return false;
+      return Equals(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override int GetHashCode() {
+      int hash = 1;
+      if (HasGameId) hash ^= GameId.GetHashCode();
+      if (HasVersion) hash ^= Version.GetHashCode();
+      if (_unknownFields != null) {
+        hash ^= _unknownFields.GetHashCode();
+      }
+      return hash;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override string ToString() {
+      return pb::JsonFormatter.ToDiagnosticString(this);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void WriteTo(pb::CodedOutputStream output) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      output.WriteRawMessage(this);
+    #else
+      if (HasGameId) {
+        output.WriteRawTag(10);
+        output.WriteString(GameId);
+      }
+      if (HasVersion) {
+        output.WriteRawTag(18);
+        output.WriteString(Version);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(output);
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (HasGameId) {
+        output.WriteRawTag(10);
+        output.WriteString(GameId);
+      }
+      if (HasVersion) {
+        output.WriteRawTag(18);
+        output.WriteString(Version);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(ref output);
+      }
+    }
+    #endif
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int CalculateSize() {
+      int size = 0;
+      if (HasGameId) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(GameId);
+      }
+      if (HasVersion) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(Version);
+      }
+      if (_unknownFields != null) {
+        size += _unknownFields.CalculateSize();
+      }
+      return size;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(HealthPlugin other) {
+      if (other == null) {
+        return;
+      }
+      if (other.HasGameId) {
+        GameId = other.GameId;
+      }
+      if (other.HasVersion) {
+        Version = other.Version;
+      }
+      _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(pb::CodedInputStream input) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      input.ReadRawMessage(this);
+    #else
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
+            break;
+          case 10: {
+            GameId = input.ReadString();
+            break;
+          }
+          case 18: {
+            Version = input.ReadString();
+            break;
+          }
+        }
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalMergeFrom(ref pb::ParseContext input) {
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
+            break;
+          case 10: {
+            GameId = input.ReadString();
+            break;
+          }
+          case 18: {
+            Version = input.ReadString();
+            break;
+          }
+        }
+      }
+    }
+    #endif
+
+  }
+
+  /// <summary>
+  /// Attribute each event to exactly one category. Never use error text as a key.
+  /// </summary>
+  [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
+  public sealed partial class HealthOutcome : pb::IMessage<HealthOutcome>
+  #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      , pb::IBufferMessage
+  #endif
+  {
+    private static readonly pb::MessageParser<HealthOutcome> _parser = new pb::MessageParser<HealthOutcome>(() => new HealthOutcome());
+    private pb::UnknownFieldSet _unknownFields;
+    private int _hasBits0;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pb::MessageParser<HealthOutcome> Parser { get { return _parser; } }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pbr::MessageDescriptor Descriptor {
+      get { return global::Savecraft.V1.ProtocolReflection.Descriptor.MessageTypes[52]; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    pbr::MessageDescriptor pb::IMessage.Descriptor {
+      get { return Descriptor; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthOutcome() {
+      OnConstruction();
+    }
+
+    partial void OnConstruction();
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthOutcome(HealthOutcome other) : this() {
+      _hasBits0 = other._hasBits0;
+      category_ = other.category_;
+      retriesTotal_ = other.retriesTotal_;
+      failuresTotal_ = other.failuresTotal_;
+      _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthOutcome Clone() {
+      return new HealthOutcome(this);
+    }
+
+    /// <summary>Field number for the "category" field.</summary>
+    public const int CategoryFieldNumber = 1;
+    private readonly static global::Savecraft.V1.HealthCategory CategoryDefaultValue = global::Savecraft.V1.HealthCategory.Unspecified;
+
+    private global::Savecraft.V1.HealthCategory category_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthCategory Category {
+      get { if ((_hasBits0 & 1) != 0) { return category_; } else { return CategoryDefaultValue; } }
+      set {
+        _hasBits0 |= 1;
+        category_ = value;
+      }
+    }
+    /// <summary>Gets whether the "category" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasCategory {
+      get { return (_hasBits0 & 1) != 0; }
+    }
+    /// <summary>Clears the value of the "category" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearCategory() {
+      _hasBits0 &= ~1;
+    }
+
+    /// <summary>Field number for the "retries_total" field.</summary>
+    public const int RetriesTotalFieldNumber = 2;
+    private readonly static ulong RetriesTotalDefaultValue = 0UL;
+
+    private ulong retriesTotal_;
+    /// <summary>
+    /// Additional attempts actually started.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong RetriesTotal {
+      get { if ((_hasBits0 & 2) != 0) { return retriesTotal_; } else { return RetriesTotalDefaultValue; } }
+      set {
+        _hasBits0 |= 2;
+        retriesTotal_ = value;
+      }
+    }
+    /// <summary>Gets whether the "retries_total" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasRetriesTotal {
+      get { return (_hasBits0 & 2) != 0; }
+    }
+    /// <summary>Clears the value of the "retries_total" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearRetriesTotal() {
+      _hasBits0 &= ~2;
+    }
+
+    /// <summary>Field number for the "failures_total" field.</summary>
+    public const int FailuresTotalFieldNumber = 3;
+    private readonly static ulong FailuresTotalDefaultValue = 0UL;
+
+    private ulong failuresTotal_;
+    /// <summary>
+    /// Failed attempts, including retryable ones.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public ulong FailuresTotal {
+      get { if ((_hasBits0 & 4) != 0) { return failuresTotal_; } else { return FailuresTotalDefaultValue; } }
+      set {
+        _hasBits0 |= 4;
+        failuresTotal_ = value;
+      }
+    }
+    /// <summary>Gets whether the "failures_total" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasFailuresTotal {
+      get { return (_hasBits0 & 4) != 0; }
+    }
+    /// <summary>Clears the value of the "failures_total" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearFailuresTotal() {
+      _hasBits0 &= ~4;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override bool Equals(object other) {
+      return Equals(other as HealthOutcome);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Equals(HealthOutcome other) {
+      if (ReferenceEquals(other, null)) {
+        return false;
+      }
+      if (ReferenceEquals(other, this)) {
+        return true;
+      }
+      if (Category != other.Category) return false;
+      if (RetriesTotal != other.RetriesTotal) return false;
+      if (FailuresTotal != other.FailuresTotal) return false;
+      return Equals(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override int GetHashCode() {
+      int hash = 1;
+      if (HasCategory) hash ^= Category.GetHashCode();
+      if (HasRetriesTotal) hash ^= RetriesTotal.GetHashCode();
+      if (HasFailuresTotal) hash ^= FailuresTotal.GetHashCode();
+      if (_unknownFields != null) {
+        hash ^= _unknownFields.GetHashCode();
+      }
+      return hash;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override string ToString() {
+      return pb::JsonFormatter.ToDiagnosticString(this);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void WriteTo(pb::CodedOutputStream output) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      output.WriteRawMessage(this);
+    #else
+      if (HasCategory) {
+        output.WriteRawTag(8);
+        output.WriteEnum((int) Category);
+      }
+      if (HasRetriesTotal) {
+        output.WriteRawTag(16);
+        output.WriteUInt64(RetriesTotal);
+      }
+      if (HasFailuresTotal) {
+        output.WriteRawTag(24);
+        output.WriteUInt64(FailuresTotal);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(output);
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (HasCategory) {
+        output.WriteRawTag(8);
+        output.WriteEnum((int) Category);
+      }
+      if (HasRetriesTotal) {
+        output.WriteRawTag(16);
+        output.WriteUInt64(RetriesTotal);
+      }
+      if (HasFailuresTotal) {
+        output.WriteRawTag(24);
+        output.WriteUInt64(FailuresTotal);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(ref output);
+      }
+    }
+    #endif
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int CalculateSize() {
+      int size = 0;
+      if (HasCategory) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) Category);
+      }
+      if (HasRetriesTotal) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(RetriesTotal);
+      }
+      if (HasFailuresTotal) {
+        size += 1 + pb::CodedOutputStream.ComputeUInt64Size(FailuresTotal);
+      }
+      if (_unknownFields != null) {
+        size += _unknownFields.CalculateSize();
+      }
+      return size;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(HealthOutcome other) {
+      if (other == null) {
+        return;
+      }
+      if (other.HasCategory) {
+        Category = other.Category;
+      }
+      if (other.HasRetriesTotal) {
+        RetriesTotal = other.RetriesTotal;
+      }
+      if (other.HasFailuresTotal) {
+        FailuresTotal = other.FailuresTotal;
+      }
+      _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(pb::CodedInputStream input) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      input.ReadRawMessage(this);
+    #else
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
+            break;
+          case 8: {
+            Category = (global::Savecraft.V1.HealthCategory) input.ReadEnum();
+            break;
+          }
+          case 16: {
+            RetriesTotal = input.ReadUInt64();
+            break;
+          }
+          case 24: {
+            FailuresTotal = input.ReadUInt64();
+            break;
+          }
+        }
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalMergeFrom(ref pb::ParseContext input) {
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
+            break;
+          case 8: {
+            Category = (global::Savecraft.V1.HealthCategory) input.ReadEnum();
+            break;
+          }
+          case 16: {
+            RetriesTotal = input.ReadUInt64();
+            break;
+          }
+          case 24: {
+            FailuresTotal = input.ReadUInt64();
+            break;
+          }
+        }
+      }
+    }
+    #endif
+
+  }
+
+  /// <summary>
+  /// Latest observed component install or update state. Stages may be skipped
+  /// between reports. Never infer installation or reconnect from a download.
+  /// </summary>
+  [global::System.Diagnostics.DebuggerDisplayAttribute("{ToString(),nq}")]
+  public sealed partial class HealthUpdate : pb::IMessage<HealthUpdate>
+  #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      , pb::IBufferMessage
+  #endif
+  {
+    private static readonly pb::MessageParser<HealthUpdate> _parser = new pb::MessageParser<HealthUpdate>(() => new HealthUpdate());
+    private pb::UnknownFieldSet _unknownFields;
+    private int _hasBits0;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pb::MessageParser<HealthUpdate> Parser { get { return _parser; } }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public static pbr::MessageDescriptor Descriptor {
+      get { return global::Savecraft.V1.ProtocolReflection.Descriptor.MessageTypes[53]; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    pbr::MessageDescriptor pb::IMessage.Descriptor {
+      get { return Descriptor; }
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthUpdate() {
+      OnConstruction();
+    }
+
+    partial void OnConstruction();
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthUpdate(HealthUpdate other) : this() {
+      _hasBits0 = other._hasBits0;
+      targetVersion_ = other.targetVersion_;
+      stage_ = other.stage_;
+      failureCategory_ = other.failureCategory_;
+      _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public HealthUpdate Clone() {
+      return new HealthUpdate(this);
+    }
+
+    /// <summary>Field number for the "target_version" field.</summary>
+    public const int TargetVersionFieldNumber = 1;
+    private readonly static string TargetVersionDefaultValue = "";
+
+    private string targetVersion_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public string TargetVersion {
+      get { return targetVersion_ ?? TargetVersionDefaultValue; }
+      set {
+        targetVersion_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+      }
+    }
+    /// <summary>Gets whether the "target_version" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasTargetVersion {
+      get { return targetVersion_ != null; }
+    }
+    /// <summary>Clears the value of the "target_version" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearTargetVersion() {
+      targetVersion_ = null;
+    }
+
+    /// <summary>Field number for the "stage" field.</summary>
+    public const int StageFieldNumber = 2;
+    private readonly static global::Savecraft.V1.HealthUpdateStage StageDefaultValue = global::Savecraft.V1.HealthUpdateStage.Unspecified;
+
+    private global::Savecraft.V1.HealthUpdateStage stage_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthUpdateStage Stage {
+      get { if ((_hasBits0 & 1) != 0) { return stage_; } else { return StageDefaultValue; } }
+      set {
+        _hasBits0 |= 1;
+        stage_ = value;
+      }
+    }
+    /// <summary>Gets whether the "stage" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasStage {
+      get { return (_hasBits0 & 1) != 0; }
+    }
+    /// <summary>Clears the value of the "stage" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearStage() {
+      _hasBits0 &= ~1;
+    }
+
+    /// <summary>Field number for the "failure_category" field.</summary>
+    public const int FailureCategoryFieldNumber = 3;
+    private readonly static global::Savecraft.V1.HealthCategory FailureCategoryDefaultValue = global::Savecraft.V1.HealthCategory.Unspecified;
+
+    private global::Savecraft.V1.HealthCategory failureCategory_;
+    /// <summary>
+    /// Only when FAILED.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::Savecraft.V1.HealthCategory FailureCategory {
+      get { if ((_hasBits0 & 2) != 0) { return failureCategory_; } else { return FailureCategoryDefaultValue; } }
+      set {
+        _hasBits0 |= 2;
+        failureCategory_ = value;
+      }
+    }
+    /// <summary>Gets whether the "failure_category" field is set</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool HasFailureCategory {
+      get { return (_hasBits0 & 2) != 0; }
+    }
+    /// <summary>Clears the value of the "failure_category" field</summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void ClearFailureCategory() {
+      _hasBits0 &= ~2;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override bool Equals(object other) {
+      return Equals(other as HealthUpdate);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool Equals(HealthUpdate other) {
+      if (ReferenceEquals(other, null)) {
+        return false;
+      }
+      if (ReferenceEquals(other, this)) {
+        return true;
+      }
+      if (TargetVersion != other.TargetVersion) return false;
+      if (Stage != other.Stage) return false;
+      if (FailureCategory != other.FailureCategory) return false;
+      return Equals(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override int GetHashCode() {
+      int hash = 1;
+      if (HasTargetVersion) hash ^= TargetVersion.GetHashCode();
+      if (HasStage) hash ^= Stage.GetHashCode();
+      if (HasFailureCategory) hash ^= FailureCategory.GetHashCode();
+      if (_unknownFields != null) {
+        hash ^= _unknownFields.GetHashCode();
+      }
+      return hash;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public override string ToString() {
+      return pb::JsonFormatter.ToDiagnosticString(this);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void WriteTo(pb::CodedOutputStream output) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      output.WriteRawMessage(this);
+    #else
+      if (HasTargetVersion) {
+        output.WriteRawTag(10);
+        output.WriteString(TargetVersion);
+      }
+      if (HasStage) {
+        output.WriteRawTag(16);
+        output.WriteEnum((int) Stage);
+      }
+      if (HasFailureCategory) {
+        output.WriteRawTag(24);
+        output.WriteEnum((int) FailureCategory);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(output);
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalWriteTo(ref pb::WriteContext output) {
+      if (HasTargetVersion) {
+        output.WriteRawTag(10);
+        output.WriteString(TargetVersion);
+      }
+      if (HasStage) {
+        output.WriteRawTag(16);
+        output.WriteEnum((int) Stage);
+      }
+      if (HasFailureCategory) {
+        output.WriteRawTag(24);
+        output.WriteEnum((int) FailureCategory);
+      }
+      if (_unknownFields != null) {
+        _unknownFields.WriteTo(ref output);
+      }
+    }
+    #endif
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int CalculateSize() {
+      int size = 0;
+      if (HasTargetVersion) {
+        size += 1 + pb::CodedOutputStream.ComputeStringSize(TargetVersion);
+      }
+      if (HasStage) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) Stage);
+      }
+      if (HasFailureCategory) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) FailureCategory);
+      }
+      if (_unknownFields != null) {
+        size += _unknownFields.CalculateSize();
+      }
+      return size;
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(HealthUpdate other) {
+      if (other == null) {
+        return;
+      }
+      if (other.HasTargetVersion) {
+        TargetVersion = other.TargetVersion;
+      }
+      if (other.HasStage) {
+        Stage = other.Stage;
+      }
+      if (other.HasFailureCategory) {
+        FailureCategory = other.FailureCategory;
+      }
+      _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
+    }
+
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public void MergeFrom(pb::CodedInputStream input) {
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+      input.ReadRawMessage(this);
+    #else
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, input);
+            break;
+          case 10: {
+            TargetVersion = input.ReadString();
+            break;
+          }
+          case 16: {
+            Stage = (global::Savecraft.V1.HealthUpdateStage) input.ReadEnum();
+            break;
+          }
+          case 24: {
+            FailureCategory = (global::Savecraft.V1.HealthCategory) input.ReadEnum();
+            break;
+          }
+        }
+      }
+    #endif
+    }
+
+    #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    void pb::IBufferMessage.InternalMergeFrom(ref pb::ParseContext input) {
+      uint tag;
+      while ((tag = input.ReadTag()) != 0) {
+      if ((tag & 7) == 4) {
+        // Abort on any end group tag.
+        return;
+      }
+      switch(tag) {
+          default:
+            _unknownFields = pb::UnknownFieldSet.MergeFieldFrom(_unknownFields, ref input);
+            break;
+          case 10: {
+            TargetVersion = input.ReadString();
+            break;
+          }
+          case 16: {
+            Stage = (global::Savecraft.V1.HealthUpdateStage) input.ReadEnum();
+            break;
+          }
+          case 24: {
+            FailureCategory = (global::Savecraft.V1.HealthCategory) input.ReadEnum();
             break;
           }
         }

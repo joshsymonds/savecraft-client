@@ -77,6 +77,7 @@ func (d *Daemon) StorePendingUpdate(result *CheckResult) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pendingUpdate = result
+	d.checked(result, result.checkFailure())
 }
 
 func (d *Daemon) componentFailure(ctx context.Context, version, message string, err error) {
@@ -104,63 +105,6 @@ type TrayCheckError struct {
 func (e *TrayCheckError) Error() string { return "tray check: " + e.Cause.Error() }
 func (e *TrayCheckError) Unwrap() error { return e.Cause }
 
-// One check, install or manual restart, joined on shutdown. Protected by mu.
-type updateFlight struct {
-	done     chan struct{}
-	applying string
-	queued   bool
-	version  string
-}
-
-// Coalesce pushes into one recheck. Only discard replays if every queued
-// notice names the release actually applied. A push never selects an artifact.
-func (d *Daemon) beginUpdate(notice *pb.SourceUpdateAvailable) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.update.done == nil {
-		d.update = updateFlight{done: make(chan struct{})}
-		return true
-	}
-	if notice != nil {
-		if !d.update.queued {
-			d.update.version = notice.Version
-		} else if d.update.version != notice.Version {
-			d.update.version = ""
-		}
-		d.update.queued = true
-	}
-	return false
-}
-
-// Keep the reservation through a queued check so shutdown joins both.
-// Checking the queue and releasing the reservation must be atomic.
-func (d *Daemon) finishUpdate(ctx context.Context) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	active := d.update
-	replay := active.applying != "" && active.applying == active.version
-	if active.queued && !replay && ctx.Err() == nil {
-		d.update = updateFlight{done: active.done}
-		go d.runCheck(ctx, true)
-		return
-	}
-	close(active.done)
-	d.update = updateFlight{}
-}
-
-func (d *Daemon) startCheck(ctx context.Context, notice *pb.SourceUpdateAvailable) {
-	if d.updater != nil && d.beginUpdate(notice) {
-		go d.runCheck(ctx, notice != nil)
-	}
-}
-
-func (d *Daemon) runCheck(ctx context.Context, push bool) {
-	defer d.finishUpdate(ctx)
-	if ctx.Err() == nil {
-		d.reconcileComponents(ctx, push)
-	}
-}
-
 func (d *Daemon) waitForUpdates() {
 	d.mu.RLock()
 	done := d.update.done
@@ -171,30 +115,54 @@ func (d *Daemon) waitForUpdates() {
 }
 
 func (d *Daemon) checkSelfUpdate(ctx context.Context) {
-	if d.updater != nil && d.beginUpdate(nil) {
-		d.runCheck(ctx, false)
+	if d.updater != nil && d.beginUpdate() {
+		d.runCheck(ctx, updateCheck{})
 	}
 }
 
-func (d *Daemon) checkedRelease(ctx context.Context) (*CheckResult, error) {
-	result, err := d.updater.Check(ctx, d.cfg.Version, runtime.GOOS+"-"+runtime.GOARCH)
+// Failed checks are recorded here. Callers publish successful observations
+// only after deciding whether to accept the selection.
+func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResult, error) {
+	d.checking(target)
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	var result *CheckResult
+	var err error
+	if target == "" {
+		result, err = d.updater.Check(ctx, d.cfg.Version, platform)
+	} else {
+		result, err = d.updater.CheckVersion(ctx, d.cfg.Version, platform, target)
+	}
+	if ctx.Err() != nil {
+		d.health.discardCheck(nil)
+		return nil, fmt.Errorf("check release: %w", ctx.Err())
+	}
 	if failure, ok := errors.AsType[*TrayCheckError](err); ok {
 		if d.cfg.TrayBinaryPath == "" {
 			return result, nil
 		}
 		d.mu.Lock()
+		if d.olderOffer(failure.Version) {
+			d.mu.Unlock()
+			d.health.discardCheck(err)
+			return nil, ErrUpToDate
+		}
 		d.stopApplyTimer()
-		d.pendingUpdate = &CheckResult{trayFailure: failure}
+		d.pendingUpdate = &CheckResult{trayFailure: failure, retryTarget: target}
 		d.recovered.TrayVersion = failure.Version
 		d.mu.Unlock()
 		d.componentFailure(ctx, failure.Version, "tray check failed. "+d.componentAdvice(ctx, trayComponent, err), err)
 		if result == nil || result.Daemon == nil {
+			d.checked(nil, failure)
 			return nil, failure
 		}
-		return &CheckResult{Daemon: result.Daemon, trayFailure: failure}, nil
+		return &CheckResult{Daemon: result.Daemon, trayFailure: failure, retryTarget: target}, nil
 	}
 	if err != nil && !errors.Is(err, ErrUpToDate) {
-		d.componentFailure(ctx, d.cfg.Version, "release check failed", err)
+		d.checked(nil, err)
+		if target == "" {
+			target = d.cfg.Version
+		}
+		d.componentFailure(ctx, target, "release check failed", err)
 		return nil, &operationError{"check release", err}
 	}
 	if result != nil && d.cfg.TrayBinaryPath == "" {
@@ -203,15 +171,33 @@ func (d *Daemon) checkedRelease(ctx context.Context) (*CheckResult, error) {
 	return result, nil
 }
 
-func (d *Daemon) reconcileComponents(ctx context.Context, push bool) {
-	result, checkErr := d.checkedRelease(ctx)
+func (d *Daemon) reconcileComponents(ctx context.Context, target string) {
+	result, checkErr := d.checkedRelease(ctx, target)
 	if checkErr != nil {
 		return
 	}
 	d.mu.Lock()
+	push := target != ""
+	// A stable miss or an older release cannot retire a checked candidate.
+	if d.olderOffer(result.version()) && (target == "" || d.olderOffer(target)) {
+		d.mu.Unlock()
+		d.health.discardCheck(result.checkFailure())
+		return
+	}
+	// A newer notice arrived during verification. If unsupported,
+	// reverify this fallback before applying it.
+	if d.update.preferNewer(target) {
+		d.mu.Unlock()
+		d.health.discardCheck(result.checkFailure())
+		return
+	}
+	d.checked(result, result.checkFailure())
 	d.stopApplyTimer()
 	d.pendingUpdate = result
 	if result.version() == "" {
+		if push && target == d.cfg.Version {
+			d.trayChecked = true
+		}
 		d.clearUpdate()
 		d.mu.Unlock()
 		return
@@ -224,19 +210,27 @@ func (d *Daemon) reconcileComponents(ctx context.Context, push bool) {
 		push = delay <= 0
 	}
 	if !push {
-		d.autoApplyTimer = time.AfterFunc(delay, func() {
-			if ctx.Err() == nil {
-				if _, err := d.ApplyPendingUpdate(ctx); err != nil {
-					d.log.DebugContext(ctx, "automatic update deferred", slog.Any("error", err))
-				}
-			}
-		})
+		d.scheduleApply(ctx, delay)
 	}
 	d.mu.Unlock()
 	if push {
-		if err := d.installComponents(ctx, result); err != nil {
-			d.log.DebugContext(ctx, "pushed update remains pending")
+		d.applyPush(ctx, result)
+	}
+}
+
+func (d *Daemon) applyPush(ctx context.Context, result *CheckResult) {
+	err := d.installComponents(ctx, result)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err == nil {
+		if result.Tray != nil {
+			d.trayChecked = true
 		}
+		return
+	}
+	d.log.DebugContext(ctx, "pushed update remains pending")
+	if !d.update.restarting && d.pendingUpdate != nil && d.pendingUpdate.Daemon != nil {
+		d.scheduleApply(ctx, time.Until(d.retryAfter))
 	}
 }
 
@@ -244,6 +238,7 @@ func (d *Daemon) stopApplyTimer() {
 	if d.autoApplyTimer != nil {
 		d.autoApplyTimer.Stop()
 		d.autoApplyTimer = nil
+		d.update.due = nil
 	}
 }
 
@@ -257,7 +252,7 @@ func (d *Daemon) clearUpdate() {
 // RequestRestart acknowledges accepted work without holding the HTTP request
 // open through downloads. A tray-only repair still owes the caller a restart.
 func (d *Daemon) RequestRestart(ctx context.Context, plain func() error) error {
-	if !d.beginUpdate(nil) {
+	if !d.beginUpdate() {
 		return errUpdateBusy
 	}
 	if ctx.Err() != nil {
@@ -299,7 +294,7 @@ func (d *Daemon) restartUnchanged(plain func() error, failure *TrayCheckError) e
 
 // ApplyPendingUpdate applies the pending selection synchronously.
 func (d *Daemon) ApplyPendingUpdate(ctx context.Context) (bool, error) {
-	if !d.beginUpdate(nil) {
+	if !d.beginUpdate() {
 		return true, errUpdateBusy
 	}
 	defer d.finishUpdate(ctx)
@@ -314,6 +309,12 @@ func (d *Daemon) applyPending(ctx context.Context) (bool, error) {
 	}
 	d.mu.Lock()
 	result := d.pendingUpdate
+	target := d.recovered.DaemonVersion
+	if result != nil {
+		target = result.retryTarget
+	} else if target == "" && d.recovered.TrayVersion == d.cfg.Version {
+		target = d.cfg.Version
+	}
 	d.stopApplyTimer()
 	// A verified daemon offer doesn't settle a failed tray check. Recheck
 	// both components on retry, even if the daemon still has a version.
@@ -323,10 +324,11 @@ func (d *Daemon) applyPending(ctx context.Context) (bool, error) {
 	if retry {
 		// Handoff carries version/status only. Re-establish trust on the new updater.
 		var err error
-		result, err = d.checkedRelease(ctx)
+		result, err = d.checkedRelease(ctx, target)
 		if err != nil {
 			return false, err
 		}
+		d.checked(result, result.checkFailure())
 		if result.version() == "" {
 			d.mu.Lock()
 			d.clearUpdate()
@@ -376,13 +378,13 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 		failures = append(failures, fmt.Errorf("%s: %w", component, err))
 	}
 	if result.Daemon != nil {
-		if err := d.updater.Apply(ctx, result.Daemon, d.cfg.BinaryPath); err != nil {
+		if err := d.applyObserved(ctx, result.Daemon, d.cfg.BinaryPath, false); err != nil {
 			failed.Daemon = result.Daemon
 			record("daemon", err)
 		}
 	}
 	if result.Tray != nil && d.cfg.TrayBinaryPath != "" {
-		if err := d.updater.Apply(ctx, result.Tray, d.cfg.TrayBinaryPath); err != nil {
+		if err := d.applyObserved(ctx, result.Tray, d.cfg.TrayBinaryPath, true); err != nil {
 			failed.Tray = result.Tray
 			record(trayComponent, err)
 		}
@@ -390,14 +392,22 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 	restarting := result.Daemon != nil && failed.Daemon == nil
 	if restarting {
 		d.prepareHandoff(result, failed.Tray)
+		d.health.observe(&d.health.daemon, release, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_RESTARTING, 0)
 		if err := d.restartFunc(d.cfg.BinaryPath, d.cfg.TrayBinaryPath); err != nil {
 			failed.Daemon = result.Daemon
 			restarting = false
+			d.health.observe(
+				&d.health.daemon,
+				release,
+				pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,
+				pb.HealthCategory_HEALTH_CATEGORY_UPDATE_RESTART,
+			)
 			record("restart", err)
 		}
 	}
 	if result.trayFailure != nil {
 		failed.trayFailure = result.trayFailure
+		failed.retryTarget = result.retryTarget
 		failures = append(failures, result.trayFailure)
 		messages = append(messages, "tray check failed")
 	}
@@ -429,6 +439,9 @@ func (d *Daemon) storeFailedUpdate(failed *CheckResult) {
 }
 
 func (d *Daemon) shutdownForUpdate(ctx context.Context) {
+	d.mu.Lock()
+	d.update.restarting = true
+	d.mu.Unlock()
 	if !d.gracefulUpdate {
 		d.sendShutdown(ctx)
 	}
@@ -470,11 +483,25 @@ const startupFailure = "replacement startup failed"
 func (d *Daemon) RestoreUpdates(ctx context.Context, recovery UpdateRecovery, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// A handoff carries retry status only. Never echo malformed values
+	// or let them displace a supported release.
+	if !ValidUpdateVersion(d.cfg.Version, recovery.DaemonVersion) {
+		recovery.DaemonVersion = ""
+	}
+	if !ValidUpdateVersion(d.cfg.Version, recovery.TrayVersion) {
+		recovery.TrayVersion = ""
+	}
 	d.recovered = recovery
 	if recovery.TrayVersion != "" {
 		d.updateFailure = "tray failed"
 	}
 	if err != nil {
+		d.health.observe(
+			&d.health.daemon,
+			recovery.DaemonVersion,
+			pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,
+			pb.HealthCategory_HEALTH_CATEGORY_UPDATE_RESTART,
+		)
 		d.retryVersion = recovery.DaemonVersion
 		d.retryAfter = time.Now().Add(autoApplyGracePeriod)
 		d.updateFailure = startupFailure

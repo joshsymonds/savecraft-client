@@ -84,7 +84,7 @@ func TestDeliverySlotPriority(t *testing.T) {
 			want := "turn3"
 			switch tc {
 			case "incremental newest", "incremental challenger":
-				if runtime.GOOS == "linux" {
+				if runtime.GOOS == linuxOS {
 					files.useReusableMetadata(t, d, a, b)
 				}
 				d.announceOnline(t.Context())

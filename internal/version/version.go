@@ -13,6 +13,14 @@ import (
 // IsNewer reports whether latest is strictly greater than current.
 // Equal or older (or unparseable) ⇒ false.
 func IsNewer(latest, current string) bool {
+	// A staging commit prefix can contain only digits. It identifies the
+	// build but must never affect its order within a workflow run.
+	if next := StagingRun(latest); next != 0 {
+		if running := StagingRun(current); running != 0 {
+			return next > running
+		}
+	}
+
 	parse := func(v string) []int {
 		parts := make([]int, 0, 3)
 		for s := range strings.SplitSeq(v, ".") {

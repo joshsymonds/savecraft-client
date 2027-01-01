@@ -37,7 +37,7 @@ func TestComponentPushUsesCheckedPair(t *testing.T) {
 	msg, err := proto.Marshal(
 		&pb.Message{
 			Payload: &pb.Message_SourceUpdateAvailable{
-				SourceUpdateAvailable: &pb.SourceUpdateAvailable{Version: "99", Url: "ignored"},
+				SourceUpdateAvailable: &pb.SourceUpdateAvailable{Version: "2", Url: "ignored"},
 			},
 		},
 	)
@@ -530,7 +530,7 @@ func TestComponentLaunchReplay(t *testing.T) {
 				d := New(Config{Version: "1"}, nil, nil, nil, newFakeWSClient(), nil, u, testLogger())
 				d.SetRestartFunc(func(string, string) error { return errors.New("launch failed") })
 				push := func() {
-					d.startCheck(t.Context(), &pb.SourceUpdateAvailable{Version: "2"})
+					d.startCheck(t.Context(), &pb.SourceUpdateAvailable{Version: u.checkResult.Daemon.Version})
 					d.waitForUpdates()
 				}
 				push()
@@ -594,4 +594,16 @@ func TestComponentTrayUnavailableAfterFailure(t *testing.T) {
 	if version, failure := d.UpdateStatus(); version != "" || failure != "" {
 		t.Fatalf("failed to clear repaired tray: %q %q", version, failure)
 	}
+}
+
+func (u *fakeUpdater) CheckVersion(ctx context.Context, current, platform, _ string) (*CheckResult, error) {
+	return u.Check(ctx, current, platform)
+}
+
+func (u *trayFailFakeUpdater) CheckVersion(ctx context.Context, current, platform, _ string) (*CheckResult, error) {
+	return u.Check(ctx, current, platform)
+}
+
+func (u *heldRelease) CheckVersion(ctx context.Context, current, platform, _ string) (*CheckResult, error) {
+	return u.Check(ctx, current, platform)
 }

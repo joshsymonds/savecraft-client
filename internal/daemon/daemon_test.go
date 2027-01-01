@@ -4281,8 +4281,9 @@ func TestPluginReloadChannel_ReloadsAndRescans(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- dmn.Run(ctx) }()
 
-	// Wait for daemon to start (it sends SourceOnline).
-	waitFor(t, func() bool { return len(ws.sentEventTypes()) > 0 })
+	// SourceOnline precedes asynchronous enrollment. A reload during startup
+	// can legitimately replace the initial scan, so wait for its upload.
+	waitFor(t, func() bool { return ws.sentProto("pushSave", 0) != nil })
 
 	// Send plugin reload event.
 	reloadCh <- "d2r"
@@ -4313,8 +4314,8 @@ func TestPluginReloadChannel_ReloadsAndRescans(t *testing.T) {
 		}
 		return count
 	}
-	// At least 2: initial scan + re-parse after reload.
-	waitFor(t, func() bool { return d2rRunCount() >= 2 })
+	// Require the reload to publish a new snapshot after the first one.
+	waitFor(t, func() bool { return d2rRunCount() >= 2 && ws.sentProto("pushSave", 1) != nil })
 
 	cancel()
 	<-errCh

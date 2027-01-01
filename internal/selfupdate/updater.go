@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/manifest"
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 	"github.com/joshsymonds/savecraft-client/internal/version"
@@ -54,8 +56,10 @@ type HTTPUpdater struct {
 	trayPath       string
 	checkedDaemon  daemon.UpdateInfo
 	checkedTray    daemon.UpdateInfo
-	activateTray   func(context.Context, string) error
-	restart        *Restart
+	// A stable poll must not invalidate a pending immutable selection.
+	targetDaemon, targetTray daemon.UpdateInfo
+	activateTray             func(context.Context, string) error
+	restart                  *Restart
 }
 
 // Option configures an HTTPUpdater.
@@ -84,7 +88,7 @@ func New(
 	installURL string, pubKey ed25519.PublicKey, cacheDir, currentVersion string, opts ...Option,
 ) *HTTPUpdater {
 	updater := &HTTPUpdater{
-		installURL:     installURL,
+		installURL:     strings.TrimRight(installURL, "/"),
 		pubKey:         pubKey,
 		manifestPubKey: signing.PublicKey(),
 		currentVersion: currentVersion,
@@ -99,11 +103,75 @@ func New(
 
 // Check returns the components that need replacement from a single verified release.
 func (u *HTTPUpdater) Check(ctx context.Context, currentVersion, platform string) (*daemon.CheckResult, error) {
-	manifestBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json", maxManifestBytes)
+	release, err := u.fetchManifest(ctx, u.installURL+"/daemon/manifest.json")
+	if err != nil {
+		return nil, err
+	}
+	if !daemon.ValidUpdateVersion(u.currentVersion, release.Version) {
+		return nil, daemon.ErrUpdateVersion
+	}
+	result, err := u.selectComponents(ctx, release, currentVersion, platform)
+	if result != nil {
+		u.checkedDaemon, u.checkedTray = checkedRecords(result)
+	}
+	return result, err
+}
+
+// CheckVersion resolves only an immutable release. A notice supplies no
+// download authority. Even a valid signature from another release won't do.
+func (u *HTTPUpdater) CheckVersion(ctx context.Context, current, platform, target string) (*daemon.CheckResult, error) {
+	if !daemon.ValidUpdateVersion(u.currentVersion, target) {
+		return nil, daemon.ErrUpdateVersion
+	}
+	if !atLeast(target, current) || !atLeast(target, u.currentVersion) {
+		return nil, ErrUpToDate
+	}
+	release, err := u.fetchManifest(ctx, u.installURL+"/daemon/v"+target+"/manifest.json")
+	if err != nil {
+		return nil, err
+	}
+	if release.Version != target {
+		return nil, daemon.ErrUpdateVersion
+	}
+	entry, ok := release.Platforms[platform]
+	if !ok {
+		return nil, ErrNoPlatform
+	}
+	tray, present := release.Tray[platform]
+	if (entry.Version != "" && entry.Version != target) || (tray.Version != "" && tray.Version != target) {
+		return nil, daemon.ErrUpdateVersion
+	}
+	if target == u.currentVersion && u.trayPath != "" && !present {
+		return nil, &daemon.TrayCheckError{Version: target, Cause: ErrNoPlatform}
+	}
+
+	// Keep the checked records for each channel separate. A partial
+	// success can still leave a verified daemon available for installation.
+	result, err := u.selectComponents(ctx, release, current, platform)
+	if result != nil {
+		u.targetDaemon, u.targetTray = checkedRecords(result)
+	}
+	return result, err
+}
+
+func checkedRecords(result *daemon.CheckResult) (binary, tray daemon.UpdateInfo) {
+	if result.Daemon != nil {
+		binary = *result.Daemon
+	}
+	if result.Tray != nil {
+		tray = *result.Tray
+	}
+	return binary, tray
+}
+
+func (u *HTTPUpdater) fetchManifest(ctx context.Context, url string) (*Manifest, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultUpdateTimeout)
+	defer cancel()
+	manifestBytes, err := u.fetchBytes(ctx, url, maxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("fetch manifest: %w", err)
 	}
-	sigBytes, err := u.fetchBytes(ctx, u.installURL+"/daemon/manifest.json.sig", ed25519.SignatureSize)
+	sigBytes, err := u.fetchBytes(ctx, url+".sig", ed25519.SignatureSize)
 	if err != nil {
 		// A missing/unreachable signature must never downgrade to "skip
 		// verification" — it is a hard failure.
@@ -117,7 +185,7 @@ func (u *HTTPUpdater) Check(ctx context.Context, currentVersion, platform string
 		return nil, fmt.Errorf("verify manifest: %w", err)
 	}
 
-	return u.selectComponents(ctx, &parsed, currentVersion, platform)
+	return &parsed, nil
 }
 
 func (u *HTTPUpdater) selectComponents(
@@ -134,7 +202,6 @@ func (u *HTTPUpdater) selectComponents(
 	release := parsed.Version
 	if hasDaemon && version.IsNewer(release, currentVersion) && version.IsNewer(release, u.currentVersion) {
 		daemonInfo.Version = release
-		u.checkedDaemon = daemonInfo
 		result.Daemon = &daemonInfo
 	}
 	trayInfo.Version = release
@@ -149,7 +216,6 @@ func (u *HTTPUpdater) selectComponents(
 		return result, failure
 	}
 	if needed {
-		u.checkedTray = trayInfo
 		result.Tray = &trayInfo
 	}
 	if result.Daemon == nil && result.Tray == nil {
@@ -214,7 +280,7 @@ func (u *HTTPUpdater) validateComponent(info *daemon.UpdateInfo, tray bool) erro
 	// Only the exact signed tray record, at the configured sibling path,
 	// may use the independent tray floor checked under the target lock.
 	if tray {
-		if *info != u.checkedTray {
+		if *info != u.checkedTray && *info != u.targetTray {
 			return fmt.Errorf("%w: refusing unchecked tray", daemon.ErrUpdateVersion)
 		}
 		return nil
@@ -280,7 +346,8 @@ func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binary
 func (u *HTTPUpdater) stageDaemon(ctx context.Context, info *daemon.UpdateInfo, path string) (bool, error) {
 	live := installedVersion(path, "main.version=")
 	if live != "" && !version.IsNewer(info.Version, live) {
-		if live == info.Version && *info == u.checkedDaemon && matchesDigest(ctx, path, info.SHA256) {
+		if live == info.Version && (*info == u.checkedDaemon || *info == u.targetDaemon) &&
+			matchesDigest(ctx, path, info.SHA256) {
 			return false, nil
 		}
 		return false, fmt.Errorf("%w: daemon release no newer than installed %q", daemon.ErrUpdateVersion, live)
@@ -306,6 +373,7 @@ func downloadFailure(part string, err error) error {
 }
 
 func (u *HTTPUpdater) downloadVerified(ctx context.Context, info *daemon.UpdateInfo) ([]byte, error) {
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_DOWNLOADING)
 	binaryBytes, err := u.fetchBytes(ctx, info.URL, maxComponentBytes)
 	if err != nil {
 		return nil, downloadFailure("binary", err)
@@ -321,6 +389,7 @@ func (u *HTTPUpdater) downloadVerified(ctx context.Context, info *daemon.UpdateI
 	if actualHex := hex.EncodeToString(actualHash[:]); actualHex != info.SHA256 {
 		return nil, fmt.Errorf("%w: got %s, want %s", daemon.ErrUpdateChecksum, actualHex, info.SHA256)
 	}
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_VERIFIED)
 	return binaryBytes, nil
 }
 
