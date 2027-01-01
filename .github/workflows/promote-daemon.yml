@@ -12,16 +12,20 @@ on:
         description: Exact candidate version without the v
         type: string
         required: true
+      revision:
+        description: Approved full candidate source commit (40 lowercase hex digits)
+        type: string
+        required: true
       candidate_sha256:
         description: Approved SHA256 of the signed candidate.json bytes
         type: string
         required: true
       evidence:
-        description: Public-safe opaque reference to the private approval
+        description: Fresh private fleet approval (Unix seconds followed by a dash and a new public-safe ID)
         type: string
         required: true
       confirm:
-        description: Type PROMOTE to attest the approval is current and rollout is not paused
+        description: Type PROMOTE to attest current private fleet approval for this candidate on Windows and Linux at 100% with no hold
         type: string
         required: true
 
@@ -30,8 +34,11 @@ permissions:
 
 jobs:
   promote:
-    if: github.ref == 'refs/heads/main' && (inputs.environment == 'production' || inputs.environment == 'staging')
-    environment: daemon-promotion-${{ inputs.environment }}
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'joshsymonds/savecraft-client' && github.repository_owner == 'joshsymonds' &&
+      github.actor == 'joshsymonds' && github.triggering_actor == 'joshsymonds' &&
+      github.run_attempt == '1' && (inputs.environment == 'production' || inputs.environment == 'staging')
     concurrency:
       group: daemon-publication-${{ inputs.environment == 'production' && 'savecraft-install' || 'savecraft-install-staging' }}
       cancel-in-progress: false
@@ -40,34 +47,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Install pinned Wrangler
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: install/worker
+
       - name: Verify approval and signed bytes, switch stable and finish production release
-        id: promote
         env:
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
+          REVISION: ${{ inputs.revision }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           EVIDENCE: ${{ inputs.evidence }}
           CONFIRM: ${{ inputs.confirm }}
-          DAEMON_PROMOTERS: ${{ vars.DAEMON_PROMOTERS }}
           RUN_BY: ${{ github.triggering_actor }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.DAEMON_PROMOTION_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DAEMON_PROMOTION_SECRET_ACCESS_KEY }}
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_MAX_ATTEMPTS: "4"
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GH_TOKEN: ${{ inputs.environment == 'production' && secrets.GITHUB_TOKEN || '' }}
         run: node scripts/daemon-release.mjs promote
-
-      - name: Announce marked notes only on first production publication
-        if: inputs.environment == 'production' && steps.promote.outputs.tag != ''
-        env:
-          TAG: ${{ steps.promote.outputs.tag }}
-          REVISION: ${{ steps.promote.outputs.revision }}
-          WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK }}
-          DISCORD_RELEASE_ROLE_ID: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
-        run: GITHUB_REF_NAME="$TAG" GITHUB_SHA="$REVISION" bash scripts/announce-release.sh

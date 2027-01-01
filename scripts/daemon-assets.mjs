@@ -109,14 +109,34 @@ export function verifyAssets(target, assets, key, revision) {
 
 // Storage returns null only for NoSuchKey. All writes are conditional, including
 // retries. Never retry a failed precondition with an unconditional PUT.
-function write(store, key, data, previous) {
+async function write(store, key, data, previous) {
     if (previous?.data.equals(data)) return;
-    store.put(key, data, previous?.etag);
-    requireValue(store.get(key)?.data.equals(data), 'Readback failed for ' + key);
+    await store.put(key, data, previous === null ? null : previous.etag);
+    requireValue((await store.get(key))?.data.equals(data), 'Readback failed for ' + key);
 }
 
-function stable(target, store, key) {
-    const pointer = store.get(channel);
+// getPlatformProxy does not expose a remote-session flag. With persistence
+// disabled, a local fallback is empty. Require existing signed channel bytes
+// from both R2 and the public origin before allowing even a reservation.
+export async function confirmRemote(target, store, key, download) {
+    const pointer = await store.get(channel);
+    // An interrupted promotion may have partially copied the legacy pair.
+    const prefix = pointer ? release(target.environment, JSON.parse(pointer.data).version).prefix : 'daemon/';
+    const path = prefix + manifest;
+    const data = (await store.get(path))?.data;
+    const sig = (await store.get(path + '.sig'))?.data;
+    requireValue(data && sig && data.equals(await download(path)) && sig.equals(await download(path + '.sig')),
+        'Unconfirmed remote R2 binding');
+    signature(key, data, sig, path);
+    const value = JSON.parse(data);
+    const current = release(target.environment, value.version);
+    requireValue((!pointer || prefix === current.prefix) &&
+        value.platforms?.['linux-amd64']?.url === target.origin + '/' + current.prefix + target.app + '-daemon-linux-amd64',
+        'Wrong remote R2 channel');
+}
+
+async function stable(target, store, key) {
+    const pointer = await store.get(channel);
     const current = pointer && JSON.parse(pointer.data);
     if (pointer) {
         requireValue(typeof current.candidateSha256 === 'string' && digest.test(current.candidateSha256), 'Invalid stable digest');
@@ -126,12 +146,12 @@ function stable(target, store, key) {
     // between them. Once switched, a partially copied legacy pair is repairable.
     const floors = {};
     for (const name of [manifest, setup]) {
-        const obj = store.get('daemon/' + name);
+        const obj = await store.get('daemon/' + name);
         if (!obj) continue;
         const value = JSON.parse(obj.data);
         if (name === setup) requireValue(typeof value.sha256 === 'string' && digest.test(value.sha256), 'Invalid setup digest');
         if (name === manifest && !pointer) {
-            signature(key, obj.data, store.get('daemon/' + name + '.sig')?.data, name);
+            signature(key, obj.data, (await store.get('daemon/' + name + '.sig'))?.data, name);
         }
         const delta = target.compare(value.version);
         requireValue(delta > 0 || (delta === 0 && current?.version === target.version),
@@ -141,9 +161,9 @@ function stable(target, store, key) {
     return { pointer, current, previous: current?.version ?? floors[manifest] ?? floors[setup] ?? null };
 }
 
-export function publishCandidate(target, assets, key, revision, store) {
+export async function publishCandidate(target, assets, key, revision, store, download) {
     const hash = verifyAssets(target, assets, key, revision);
-    const { current } = stable(target, store, key);
+    const { current } = await stable(target, store, key);
     if (current?.version === target.version) {
         requireValue(current.candidateSha256 === hash, 'Stable candidate conflict');
     }
@@ -151,52 +171,74 @@ export function publishCandidate(target, assets, key, revision, store) {
     // written by the previous pipeline with no signed receipt.
     const existing = {};
     for (const name of target.files) {
-        const obj = store.get(target.prefix + name);
+        const obj = await store.get(target.prefix + name);
         requireValue(!obj || obj.data.equals(assets[name]), 'Immutable candidate conflict for ' + name);
         existing[name] = obj;
     }
-    for (const name of target.files) write(store, target.prefix + name, assets[name], existing[name]);
+    for (const name of target.files) {
+        const path = target.prefix + name;
+        await write(store, path, assets[name], existing[name]);
+        requireValue(assets[name].equals(await download(path)), 'Served candidate differs for ' + name);
+    }
     return hash;
 }
 
-export function checkGate({ candidateSha256, evidence, confirm }) {
-    requireValue(confirm === 'PROMOTE' && digest.test(candidateSha256) &&
-        /^[a-zA-Z0-9][a-zA-Z0-9._-]{5,95}$/.test(evidence ?? ''), 'Missing or invalid approval');
+export function checkGate({ candidateSha256, revision, evidence, confirm }, now = Date.now()) {
+    const match = /^(\d{10})-([a-zA-Z0-9][a-zA-Z0-9._-]{5,79})$/.exec(evidence ?? '');
+    const age = now - Number(match?.[1]) * 1000;
+    requireValue(confirm === 'PROMOTE' && digest.test(candidateSha256) && /^[0-9a-f]{40}$/.test(revision) &&
+        age >= 0 && age <= 15 * 60 * 1000, 'Missing, expired or invalid approval');
+    return match[2];
 }
 
-export function promote(target, gate, key, revision, store, download, published = false) {
+export async function promote(target, gate, key, store, download, published = false) {
     checkGate(gate);
     const assets = {};
     for (const name of target.files) {
         const path = target.prefix + name;
-        const obj = store.get(path);
-        requireValue(obj && download(path).equals(obj.data), 'Missing or inconsistent candidate ' + name);
+        const obj = await store.get(path);
+        requireValue(obj && obj.data.equals(await download(path)), 'Missing or inconsistent candidate ' + name);
         assets[name] = obj.data;
     }
-    const source = target.environment === 'staging' ? JSON.parse(assets[receipt]).revision : revision;
-    const hash = verifyAssets(target, assets, key, source);
+    const hash = verifyAssets(target, assets, key, gate.revision);
     requireValue(hash === gate.candidateSha256, 'Candidate differs from approval');
-    const { pointer, current, previous } = stable(target, store, key);
+    const { pointer, current, previous } = await stable(target, store, key);
     const retry = current?.version === target.version;
     if (retry) {
         requireValue(current.candidateSha256 === hash, 'Stable candidate conflict');
     } else {
         requireValue(!published, 'Cannot replace a published version');
-        write(store, channel, json({ version: target.version, candidateSha256: hash, previous }), pointer);
     }
 
-    // New Workers resolve all aliases through the single pointer. Repair the
-    // pre-cutover copies too, including on same-version retries.
-    // The previous Worker already follows setup.json for the installer.
-    const aliases = [setup, target.installer, sums, ...target.components.flatMap(name => [name, name + '.sig']),
+    // Consume the opaque approval ID once per bucket, even on repair runs.
+    // A refreshed timestamp alone cannot authorize replay of the same ID.
+    const approval = 'channels/approvals/' + sha256(checkGate(gate));
+    await write(store, approval, json({ version: target.version, revision: gate.revision, candidateSha256: hash }), null);
+    checkGate(gate);
+    if (!retry) {
+        await write(store, channel, json({ version: target.version, candidateSha256: hash, previous }), pointer);
+    }
+
+    // The MSI-era Worker serves raw objects. Copy setup before advertising it.
+    // Intermediate Workers follow setup.json, so verify setup after both writes.
+    async function requireActive() {
+        const active = JSON.parse((await store.get(channel)).data);
+        requireValue(active.version === target.version && active.candidateSha256 === hash, 'Promotion superseded');
+    }
+    const aliases = [target.installer, setup, sums, ...target.components.flatMap(name => [name, name + '.sig']),
         manifest + '.sig', manifest];
     for (const name of aliases) {
         const path = 'daemon/' + name;
-        const obj = store.get(path);
-        const active = JSON.parse(store.get(channel).data);
-        requireValue(active.version === target.version && active.candidateSha256 === hash, 'Promotion superseded');
-        write(store, path, assets[name], obj);
-        requireValue(download(path).equals(assets[name]), 'Stable download differs for ' + name);
+        const obj = await store.get(path);
+        await requireActive();
+        await write(store, path, assets[name], obj);
+        if (name === target.installer) continue;
+        if (name === setup) {
+            requireValue(assets[target.installer].equals(await download('daemon/' + target.installer)),
+                'Stable setup differs');
+        }
+        requireValue(assets[name].equals(await download(path)), 'Stable download differs for ' + name);
     }
+    await requireActive();
     return { assets, previous: retry ? current.previous : previous };
 }
