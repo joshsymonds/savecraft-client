@@ -827,11 +827,15 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 		d.endAttempt(pending, time.Time{})
 		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_REJECTED)
 		pending.rejected = true
-		pending.problem = "check plugin output and save size"
-		if result.Error == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {
+		switch result.Error {
+		case pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT:
+			pending.problem = "save conflict, check cloud progress before saving again"
+		case pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED:
 			key := saveKey{canonicalGame(result.GameId), pending.candidate.saveName}
 			d.removedSaves[key] = filepath.Base(path.path)
 			pending.problem = "save removed on server"
+		default:
+			pending.problem = "check plugin output and save size"
 		}
 		d.mu.Unlock()
 		d.log.WarnContext(
