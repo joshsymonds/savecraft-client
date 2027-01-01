@@ -67,7 +67,7 @@ func TestHealthWire(t *testing.T) {
 		healthArch("arm64") == nil {
 		t.Fatal("platform mapping")
 	}
-	if (runtime.GOOS == "windows" || runtime.GOOS == "linux") && report.GetResidentMemoryBytes() == 0 {
+	if (runtime.GOOS == "windows" || runtime.GOOS == linuxOS) && report.GetResidentMemoryBytes() == 0 {
 		t.Fatal("missing current resident memory")
 	}
 }

@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	linuxOS        = "linux"
 	healthWindows  = "windows"
 	healthInterval = 5 * time.Minute
 	healthMinimum  = time.Minute
@@ -200,7 +201,7 @@ func publicVersion(v string, staging bool) *string {
 
 func healthOS(name string) *pb.HealthOS {
 	switch name {
-	case "linux":
+	case linuxOS:
 		return pb.HealthOS_HEALTH_OS_LINUX.Enum()
 	case healthWindows:
 		return pb.HealthOS_HEALTH_OS_WINDOWS.Enum()

@@ -1764,7 +1764,7 @@ func defaultSaveRoots() []string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		roots = append(roots, filepath.Clean(home))
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == linuxOS {
 		// Steam Deck / Linux removable media (Steam libraries on SD cards).
 		roots = append(roots, "/run/media", "/media", "/mnt")
 	}
