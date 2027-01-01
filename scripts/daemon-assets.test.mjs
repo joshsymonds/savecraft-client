@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { checkGate, checksums, confirmRemote, json, metadata, promote, publicKey, publishCandidate, release, sha256 } from './daemon-assets.mjs';
 import { authorize, download, githubRelease, githubState, prepare, signFiles } from './daemon-release.mjs';
-import { storage, withRemote, wranglerProxy } from './daemon-r2.mjs';
+import { sessionFailure, storage, withRemote, wranglerProxy } from './daemon-r2.mjs';
 
 const { privateKey } = generateKeyPairSync('ed25519');
 const jwk = privateKey.export({ format: 'jwk' });
@@ -394,6 +394,24 @@ test('R2 fails closed for missing preconditions, ambiguous replies and outages',
     assert.equal(calls, 0);
     await assert.rejects(store.put('key', Buffer.alloc(1), null), /write failed/);
     assert.equal(calls, 1);
+});
+
+test('release diagnostics emit only fixed categories for preview failures', () => {
+    const detail = 'private fixture detail';
+    for (const [reason, code, expected] of [
+        [detail, 10000, 'Preview authentication rejected'],
+        [detail, 10063, 'Preview subdomain unavailable'],
+        [detail, 10021, 'Preview validation failed'],
+        [detail, 10049, 'Preview expired'],
+        ['Failed to create a preview token', detail, 'Preview initialization failed'],
+        ['Failed to obtain a preview token', detail, 'Preview upload failed'],
+        ['Failed to start ProxyWorker or InspectorProxyWorker', detail, 'Local proxy startup failed'],
+        [detail, detail, 'Wrangler session unavailable'],
+    ]) {
+        const error = new Error(detail, { cause: { reason, cause: { code, message: detail } } });
+        assert.equal(sessionFailure(error), expected);
+    }
+    assert.equal(sessionFailure(null), 'Wrangler session unavailable');
 });
 
 test('transient remote binding refuses local fallback and disposes without a write', async t => {

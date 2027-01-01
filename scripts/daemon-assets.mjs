@@ -118,14 +118,17 @@ async function write(store, key, data, previous) {
 // getPlatformProxy does not expose a remote-session flag. With persistence
 // disabled, a local fallback is empty. Require existing signed channel bytes
 // from both R2 and the public origin before allowing even a reservation.
-export async function confirmRemote(target, store, key, download) {
+export async function confirmRemote(target, store, key, download, report = () => {}) {
     const pointer = await store.get(channel);
+    report('R2 selector lookup completed');
     // An interrupted promotion may have partially copied the legacy pair.
     const prefix = pointer ? release(target.environment, JSON.parse(pointer.data).version).prefix : 'daemon/';
     const path = prefix + manifest;
     const data = (await store.get(path))?.data;
     const sig = (await store.get(path + '.sig'))?.data;
-    requireValue(data && sig && data.equals(await download(path)) && sig.equals(await download(path + '.sig')),
+    requireValue(data && sig, 'Unconfirmed remote R2 binding');
+    report('R2 manifest pair present. Comparing with public HTTPS');
+    requireValue(data.equals(await download(path)) && sig.equals(await download(path + '.sig')),
         'Unconfirmed remote R2 binding');
     signature(key, data, sig, path);
     const value = JSON.parse(data);
