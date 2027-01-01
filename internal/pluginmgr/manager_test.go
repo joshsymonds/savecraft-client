@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,6 +23,7 @@ import (
 // --- Fakes ---
 
 type fakeRegistry struct {
+	key      ed25519.PrivateKey
 	manifest map[string]PluginInfo
 	files    map[string][]byte
 	fetchErr error
@@ -32,7 +35,18 @@ func (r *fakeRegistry) FetchManifest(
 	if r.fetchErr != nil {
 		return nil, r.fetchErr
 	}
-	return r.manifest, nil
+	if r.key == nil {
+		return r.manifest, nil
+	}
+	body, err := json.Marshal(map[string]map[string]PluginInfo{"plugins": r.manifest})
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := r.key.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("invalid fixture key")
+	}
+	return ParseSignedManifest(pub, body, signing.Sign(r.key, body))
 }
 
 func (r *fakeRegistry) Download(
@@ -654,7 +668,7 @@ func TestEnsurePlugin_LocalOverrideWithSig(t *testing.T) {
 
 	loader := &fakeLoader{}
 	mgr := NewManager(
-		nil, NewCache(t.TempDir()), loader, pub, testLogger(),
+		&fakeRegistry{manifest: map[string]PluginInfo{}}, NewCache(t.TempDir()), loader, pub, testLogger(),
 	)
 	mgr.SetLocalDir(localDir)
 
@@ -668,6 +682,17 @@ func TestEnsurePlugin_LocalOverrideWithSig(t *testing.T) {
 	}
 	if err := mgr.EnsurePlugin(t.Context(), "d2r"); err == nil {
 		t.Fatal("unchanged override accepted a mismatched signature")
+	}
+
+	if updates, err := mgr.CheckForUpdates(t.Context()); err == nil || !strings.Contains(err.Error(), "d2r") ||
+		len(updates) != 0 {
+		t.Fatalf("check accepted mismatched local signature: %v %v", updates, err)
+	}
+	if err := os.WriteFile(sigPath, sig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if updates, err := mgr.CheckForUpdates(t.Context()); err != nil || len(updates) != 0 {
+		t.Fatalf("signature repair changed the active parser: %v %v", updates, err)
 	}
 
 	loader.mu.Lock()
@@ -770,38 +795,6 @@ func TestCheckForUpdates_UpToDate(t *testing.T) {
 	}
 }
 
-func TestCheckForUpdates_DownloadFailure(t *testing.T) {
-	cacheDir := t.TempDir()
-	cache := NewCache(cacheDir)
-	if err := cache.Write("d2r", "1.0.0", []byte("w"), []byte("s")); err != nil {
-		t.Fatal(err)
-	}
-
-	reg := &fakeRegistry{
-		manifest: map[string]PluginInfo{
-			"d2r": {
-				GameID:  "d2r",
-				Version: "2.0.0",
-				SHA256:  "abc",
-				URL:     pluginURL,
-			},
-		},
-		// No files — download will fail.
-	}
-
-	mgr := NewManager(
-		reg, cache, &fakeLoader{}, nil, testLogger(),
-	)
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "d2r") {
-		t.Fatalf("expected d2r update failure, got %v", err)
-	}
-	// Download fails, so d2r should not be in updated list.
-	if len(updated) != 0 {
-		t.Errorf("updated = %v, want empty (download failed)", updated)
-	}
-}
-
 func TestCheckForUpdates_ManifestFetchError(t *testing.T) {
 	reg := &fakeRegistry{
 		fetchErr: fmt.Errorf("network error"),
@@ -816,128 +809,106 @@ func TestCheckForUpdates_ManifestFetchError(t *testing.T) {
 	}
 }
 
-func TestCheckForUpdates_UpdateSigDownloadFailure(t *testing.T) {
-	_, priv := generateTestKeys(t)
-	wasm := []byte("old wasm")
-	oldSig := signing.Sign(priv, wasm)
-
-	cacheDir := t.TempDir()
-	cache := NewCache(cacheDir)
-	if err := cache.Write("d2r", "1.0.0", wasm, oldSig); err != nil {
-		t.Fatal(err)
-	}
-
-	newWasm := []byte("new wasm v2")
-	_, newHash := signAndHash(t, priv, newWasm)
-
-	reg := &fakeRegistry{
-		manifest: map[string]PluginInfo{
-			"d2r": {
-				GameID:  "d2r",
-				Version: "2.0.0",
-				SHA256:  newHash,
-				URL:     pluginURL,
-			},
-		},
-		files: map[string][]byte{
-			// Wasm present, but sig missing — sig download fails.
-			pluginURL: newWasm,
-		},
-	}
-
-	mgr := NewManager(
-		reg, cache, &fakeLoader{}, nil, testLogger(),
-	)
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "d2r") {
-		t.Fatalf("expected d2r update failure, got %v", err)
-	}
-	if len(updated) != 0 {
-		t.Errorf("updated = %v, want empty (sig download failed)", updated)
-	}
+type updateRegistry struct {
+	fakeRegistry
+	requests    []string
+	downloadErr error
 }
 
-func TestCheckForUpdates_UpdateVerificationFailure(t *testing.T) {
-	pub, priv := generateTestKeys(t)
-	wasm := []byte("old wasm")
-	oldSig := signing.Sign(priv, wasm)
-
-	cacheDir := t.TempDir()
-	cache := NewCache(cacheDir)
-	if err := cache.Write("d2r", "1.0.0", wasm, oldSig); err != nil {
-		t.Fatal(err)
-	}
-
-	newWasm := []byte("new wasm v2")
-	badSig := make([]byte, ed25519.SignatureSize)
-	_, newHash := signAndHash(t, priv, newWasm)
-
-	reg := &fakeRegistry{
-		manifest: map[string]PluginInfo{
-			"d2r": {
-				GameID:  "d2r",
-				Version: "2.0.0",
-				SHA256:  newHash,
-				URL:     pluginURL,
-			},
-		},
-		files: map[string][]byte{
-			pluginURL:          newWasm,
-			pluginURL + ".sig": badSig,
-		},
-	}
-
-	mgr := NewManager(
-		reg, cache, &fakeLoader{}, pub, testLogger(),
-	)
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "d2r") {
-		t.Fatalf("expected d2r update failure, got %v", err)
-	}
-	if len(updated) != 0 {
-		t.Errorf("updated = %v, want empty (verification failed)", updated)
-	}
+func (r *updateRegistry) Download(ctx context.Context, url string) ([]byte, error) {
+	r.requests = append(r.requests, url)
+	data, err := r.fakeRegistry.Download(ctx, url)
+	r.downloadErr = err
+	return data, err
 }
 
-func TestCheckForUpdates_LoaderFailure(t *testing.T) {
+func TestCheckForUpdates_ColdUpdateFailure(t *testing.T) {
 	pub, priv := generateTestKeys(t)
-	wasm := []byte("old wasm")
-	oldSig := signing.Sign(priv, wasm)
+	old, next := []byte("old wasm"), []byte("new wasm v2")
+	oldSig := signing.Sign(priv, old)
+	nextSig, hash := signAndHash(t, priv, next)
+	const sigURL = pluginURL + ".sig"
+	both := []string{pluginURL, sigURL}
+	rejected := errors.New("loader rejected v2")
 
-	cacheDir := t.TempDir()
-	cache := NewCache(cacheDir)
-	if err := cache.Write("d2r", "1.0.0", wasm, oldSig); err != nil {
-		t.Fatal(err)
-	}
-
-	newWasm := []byte("new wasm v2")
-	newSig, newHash := signAndHash(t, priv, newWasm)
-
-	reg := &fakeRegistry{
-		manifest: map[string]PluginInfo{
-			"d2r": {
-				GameID:  "d2r",
-				Version: "2.0.0",
-				SHA256:  newHash,
-				URL:     pluginURL,
-			},
-		},
-		files: map[string][]byte{
-			pluginURL:          newWasm,
-			pluginURL + ".sig": newSig,
-		},
-	}
-
-	loader := &fakeLoader{
-		loadErr: map[string]error{"d2r": fmt.Errorf("load failed")},
-	}
-	mgr := NewManager(reg, cache, loader, pub, testLogger())
-	updated, err := mgr.CheckForUpdates(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "d2r") {
-		t.Fatalf("expected d2r update failure, got %v", err)
-	}
-	if len(updated) != 0 {
-		t.Errorf("updated = %v, want empty (loader failed)", updated)
+	for _, tc := range []struct {
+		name         string
+		missing      string
+		badSignature bool
+		loadErr      error
+		wantRequests []string
+	}{
+		{name: "DownloadFailure", missing: pluginURL, wantRequests: []string{pluginURL}},
+		{name: "UpdateSigDownloadFailure", missing: sigURL, wantRequests: both},
+		{name: "UpdateVerificationFailure", badSignature: true, wantRequests: both},
+		{name: "LoaderFailure", loadErr: rejected, wantRequests: both},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cache := NewCache(dir)
+			if err := cache.Write("d2r", "1.0.0", old, oldSig); err != nil {
+				t.Fatal(err)
+			}
+			reg := &updateRegistry{fakeRegistry: fakeRegistry{
+				manifest: map[string]PluginInfo{
+					"d2r": {GameID: "d2r", Version: "2.0.0", SHA256: hash, URL: pluginURL},
+				},
+				files: map[string][]byte{pluginURL: next, sigURL: nextSig},
+			}}
+			delete(reg.files, tc.missing)
+			if tc.badSignature {
+				reg.files[sigURL] = make([]byte, ed25519.SignatureSize)
+			}
+			loader := &fakeLoader{}
+			if tc.loadErr != nil {
+				loader.loadErr = map[string]error{"d2r": tc.loadErr}
+			}
+			mgr := NewManager(reg, cache, loader, pub, testLogger())
+			updated, err := mgr.CheckForUpdates(t.Context())
+			var failure *UpdateError
+			if !errors.As(err, &failure) || !strings.Contains(err.Error(), "d2r") ||
+				!slices.Equal(failure.FailedGames(), []string{"d2r"}) {
+				t.Fatalf("expected d2r update failure, got %v", err)
+			}
+			if len(updated) != 0 || len(mgr.active) != 0 {
+				t.Errorf("unexpected activations %v, active %v", updated, mgr.active)
+			}
+			if !slices.Equal(reg.requests, tc.wantRequests) {
+				t.Errorf("downloads = %v, want %v", reg.requests, tc.wantRequests)
+			}
+			causes := failure.Unwrap()
+			if len(causes) != 1 {
+				t.Fatalf("expected one cause, got %v", causes)
+			}
+			switch {
+			case tc.missing != "":
+				if reg.downloadErr == nil || !errors.Is(err, reg.downloadErr) {
+					t.Errorf("cause = %v, want download failure for %s", causes, tc.missing)
+				}
+			case tc.badSignature:
+				// signing.Verify returns a fresh error for each invalid signature.
+				if cause := errors.Unwrap(causes[0]); cause == nil || cause.Error() != "signature verification failed" {
+					t.Errorf("expected signature verification cause, got %v", causes)
+				}
+			case tc.loadErr != nil:
+				if !errors.Is(err, tc.loadErr) {
+					t.Errorf("cause = %v, want %v", causes, tc.loadErr)
+				}
+			}
+			if tc.loadErr != nil {
+				loads := loader.loadedBytes["d2r"]
+				if len(loader.loaded) != 1 || len(loads) != 1 || !bytes.Equal(loads[0], next) {
+					t.Errorf("expected one d2r v2 load, got %q", loader.loadedBytes)
+				}
+			} else if len(loader.loaded) != 0 {
+				t.Errorf("unexpected loader calls: %v", loader.loaded)
+			}
+			wasm, sig, version, readErr := NewCache(dir).Read("d2r")
+			if readErr != nil || version != "1.0.0" || !bytes.Equal(wasm, old) || !bytes.Equal(sig, oldSig) {
+				t.Errorf("expected intact signed v1, got version %q, wasm %q, signature %x, error %v",
+					version, wasm, sig, readErr)
+			}
+		})
 	}
 }
 
@@ -1434,7 +1405,7 @@ func TestEnsurePlugin_MissingFromManifest_LoadsVerifiedCache(t *testing.T) {
 	wasm := []byte("cached d2r wasm")
 	sig, hash := signAndHash(t, priv, wasm)
 	cache := NewCache(t.TempDir())
-	v1 := &fakeRegistry{manifest: map[string]PluginInfo{"d2r": {
+	v1 := &fakeRegistry{key: priv, manifest: map[string]PluginInfo{"d2r": {
 		Version: "1.0.0", SHA256: hash, URL: pluginURL, Unit: "directory", Members: []string{"world.sav"},
 	}}, files: map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig}}
 	if err := NewManager(v1, cache, &fakeLoader{}, pub, testLogger()).EnsurePlugin(t.Context(), "d2r"); err != nil {

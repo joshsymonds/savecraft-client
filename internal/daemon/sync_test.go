@@ -236,13 +236,15 @@ func TestCoalescedEditsAndLostReplies(t *testing.T) {
 		if len(newest.Sections) != 2 || newest.GetPushId() == old.GetPushId() {
 			t.Fatal("unsafe replay")
 		}
-		ackPush(t, f.d, f.ws, 1)
+		oldReply := ackBytes(t, old)
+		newestReply := ackBytes(t, newest)
+		f.d.handleCommand(t.Context(), oldReply)
 		if len(f.d.pending) != 1 {
 			t.Fatal("stale reply accepted")
 		}
-		ackPush(t, f.d, f.ws, 2)
-		ackPush(t, f.d, f.ws, 2)
-		ackPush(t, f.d, f.ws, 1)
+		f.d.handleCommand(t.Context(), newestReply)
+		f.d.handleCommand(t.Context(), newestReply)
+		f.d.handleCommand(t.Context(), oldReply)
 		f.checkSettled(t, "A")
 
 		f.edit("E")

@@ -1,10 +1,13 @@
 package pluginmgr
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,10 +33,11 @@ func NewCache(dir string) *Cache {
 const generationFile = "parser.cache"
 
 type generation struct {
-	Version   string         `json:"version"`
-	SHA256    string         `json:"sha256"`
-	Signature []byte         `json:"signature"`
-	Contract  *inputContract `json:"contract,omitempty"`
+	Version   string          `json:"version"`
+	SHA256    string          `json:"sha256"`
+	Signature []byte          `json:"signature"`
+	Contract  *inputContract  `json:"contract,omitempty"`
+	Manifest  *signedManifest `json:"manifest,omitempty"`
 	wasm      []byte
 }
 
@@ -45,48 +49,94 @@ type inputContract struct {
 	ExcludeDirs []string `json:"exclude_dirs,omitempty"` //nolint:tagliatelle // Existing cache headers use exclude_dirs.
 }
 
+// Locate the terminator before decoding. In particular, a sparse file
+// with no header must not become a file-sized allocation. A long input
+// contract can span buffers, so buffer size is not a format limit.
+func cacheHeader(file *os.File, size int64) (generation, int64, error) {
+	reader := bufio.NewReader(io.NewSectionReader(file, 0, size))
+	var offset int64
+	for {
+		part, err := reader.ReadSlice('\n')
+		offset += int64(len(part))
+		if bytes.IndexByte(part, 0) >= 0 || err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return generation{}, 0, errors.New("read cache header: missing or malformed record")
+		}
+		if err == nil {
+			break
+		}
+	}
+	var cached generation
+	decoder := json.NewDecoder(io.NewSectionReader(file, 0, offset))
+	if err := decoder.Decode(&cached); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return generation{}, 0, errors.New("read cache header: invalid metadata")
+	}
+	return cached, offset, nil
+}
+
+// Read only a validated extent. The digest check is a corruption check,
+// not authorization. The manager still verifies the manifest and signature.
+// A valid module requires its bytes in memory for verification and loading.
+func cachePayload(file *os.File, offset, size int64, digest string) ([]byte, error) {
+	if len(digest) != sha256.Size*2 {
+		return nil, errors.New("invalid cached wasm digest")
+	}
+	body := io.NewSectionReader(file, offset, size-offset)
+	h := sha256.New()
+	if n, err := io.Copy(h, body); err != nil || n != size-offset || fmt.Sprintf("%x", h.Sum(nil)) != digest {
+		return nil, errors.New("cached wasm incomplete or corrupt")
+	}
+	if info, err := file.Stat(); err != nil || info.Size() != size {
+		return nil, errors.New("cache changed during verification")
+	}
+	data := make([]byte, size-offset)
+	if _, err := file.ReadAt(data, offset); err != nil {
+		return nil, fmt.Errorf("read cached wasm: %w", err)
+	}
+	if info, err := file.Stat(); err != nil || info.Size() != size {
+		return nil, errors.New("cache changed during read")
+	}
+	return data, nil
+}
+
 // version reads only metadata for idle checks, even for a large WASM payload.
 func (c *Cache) version(gameID string) (string, error) {
-	dir := filepath.Join(c.dir, gameID)
-	file, err := os.Open(filepath.Clean(filepath.Join(dir, generationFile)))
-	if os.IsNotExist(err) {
-		data, readErr := os.ReadFile(filepath.Clean(filepath.Join(dir, "version.txt")))
-		if readErr != nil {
-			return "", fmt.Errorf("read cached version: %w", readErr)
-		}
-		return strings.TrimSpace(string(data)), nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("open cached generation: %w", err)
-	}
-	defer file.Close()
-	var header struct {
-		Version string `json:"version"`
-	}
-	if decodeErr := json.NewDecoder(file).Decode(&header); decodeErr != nil {
-		return "", fmt.Errorf("read cache header: %w", decodeErr)
-	}
-	return header.Version, nil
+	cached, err := c.readGeneration(gameID, false)
+	return cached.Version, err
 }
 
 func (c *Cache) read(gameID string) (generation, error) {
+	return c.readGeneration(gameID, true)
+}
+
+func (c *Cache) readGeneration(gameID string, payload bool) (generation, error) {
 	dir := filepath.Join(c.dir, gameID)
-	data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, generationFile)))
+	file, err := os.Open(filepath.Clean(filepath.Join(dir, generationFile)))
 	if os.IsNotExist(err) {
-		return readFlatCache(dir)
+		if payload {
+			return readFlatCache(dir)
+		}
+		data, readErr := os.ReadFile(filepath.Clean(filepath.Join(dir, "version.txt")))
+		if readErr != nil {
+			return generation{}, fmt.Errorf("read cached version: %w", readErr)
+		}
+		return generation{Version: strings.TrimSpace(string(data))}, nil
 	}
 	if err != nil {
-		return generation{}, fmt.Errorf("read cached generation: %w", err)
+		return generation{}, fmt.Errorf("open cached generation: %w", err)
 	}
-	header, wasm, ok := bytes.Cut(data, []byte{'\n'})
-	if !ok {
-		return generation{}, fmt.Errorf("missing cache header")
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return generation{}, errors.New("invalid cached generation")
 	}
-	var cached generation
-	if decodeErr := json.Unmarshal(header, &cached); decodeErr != nil {
-		return generation{}, fmt.Errorf("read cache header: %w", decodeErr)
+	cached, offset, err := cacheHeader(file, info.Size())
+	if err != nil || !payload {
+		return cached, err
 	}
-	cached.wasm = wasm
+	cached.wasm, err = cachePayload(file, offset, info.Size(), cached.SHA256)
+	if err != nil {
+		return generation{}, err
+	}
 	return cached, nil
 }
 

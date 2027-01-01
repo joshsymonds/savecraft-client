@@ -2,6 +2,7 @@
 package watcher
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,7 +50,6 @@ type FSWatcher struct {
 	// check after losing a subtree that may have been empty.
 	changes, ready map[string]map[string]bool
 	subtrees       map[string]func(string) bool
-	filters        map[string]func(string) bool
 	errors         chan error
 	registration   sync.Mutex
 	timers         map[string]*time.Timer   // path → active debounce timer
@@ -107,7 +107,6 @@ func New(opts ...Option) (*FSWatcher, error) {
 		changes:            make(map[string]map[string]bool),
 		ready:              make(map[string]map[string]bool),
 		subtrees:           make(map[string]func(string) bool),
-		filters:            make(map[string]func(string) bool),
 		errors:             make(chan error, 1),
 		timers:             make(map[string]*time.Timer),
 		pending:            make(map[string]daemon.FileOp),
@@ -202,7 +201,7 @@ func (w *FSWatcher) releaseDroppedDirUnitDirs(root string, dirs []string) {
 		// but a later legitimate re-add under the same path must not be
 		// silently treated as "already watched" either way.
 		delete(w.dirUnitRootOf, dir)
-		if newSet[dir] {
+		if _, shared := w.owners[dir]; shared || newSet[dir] {
 			continue
 		}
 		if removeErr := w.inner.Remove(dir); removeErr != nil {
@@ -253,29 +252,28 @@ func isDirUnitExcluded(name string, excludeDirs []string) bool {
 	return false
 }
 
-// Remove stops watching a directory and clears associated state. For a path registered via AddDirectoryUnit, every recursively
-// added subdirectory is unwatched too.
+// Remove clears a root's state and releases native watches that are no
+// longer needed by another root.
 func (w *FSWatcher) Remove(path string) error {
 	w.registration.Lock()
 	defer w.registration.Unlock()
 	w.mu.Lock()
 	delete(w.owners, path)
-	delete(w.filters, path)
 	delete(w.subtrees, path)
 	dirs, isDirUnit := w.dirUnits[path]
-	dirs = slices.Clone(dirs)
-	w.mu.Unlock()
 	if isDirUnit {
-		return w.removeDirectoryUnit(path, dirs)
+		w.cancelDirectoryLocked(path)
+		delete(w.dirUnits, path)
+		delete(w.dirUnitExcludes, path)
+		// A nested plain owner keeps its native watch and file timers.
+		dirs = slices.DeleteFunc(dirs, func(dir string) bool {
+			delete(w.dirUnitRootOf, dir)
+			_, shared := w.owners[dir]
+			return shared
+		})
+	} else if _, member := w.dirUnitRootOf[path]; !member {
+		dirs = []string{path}
 	}
-
-	if err := w.inner.Remove(path); err != nil {
-		return fmt.Errorf("unwatch %s: %w", path, err)
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	for filePath, timer := range w.timers {
 		if filepath.Dir(filePath) == path || filePath == path {
 			timer.Stop()
@@ -283,42 +281,15 @@ func (w *FSWatcher) Remove(path string) error {
 			delete(w.pending, filePath)
 		}
 	}
+	w.mu.Unlock()
 
-	return nil
-}
-
-// removeDirectoryUnit unwatches every subdirectory previously registered by
-// AddDirectoryUnit for root and clears its per-directory quiescence timer
-// and the per-file dedup state of every member beneath it.
-func (w *FSWatcher) removeDirectoryUnit(root string, dirs []string) error {
 	var firstErr error
 	for _, dir := range dirs {
 		if err := w.inner.Remove(dir); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("unwatch %s: %w", dir, err)
 		}
 	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	w.cancelDirectoryLocked(root)
-	delete(w.dirUnits, root)
-	delete(w.dirUnitExcludes, root)
-	for _, dir := range dirs {
-		delete(w.dirUnitRootOf, dir)
-	}
-	for filePath, timer := range w.timers {
-		if pathUnderAnyDir(filePath, dirs) {
-			timer.Stop()
-			delete(w.timers, filePath)
-			delete(w.pending, filePath)
-		}
-	}
-
-	if firstErr != nil {
-		return firstErr
-	}
-	return nil
+	return firstErr
 }
 
 func (w *FSWatcher) cancelDirectoryLocked(root string) {
@@ -329,15 +300,6 @@ func (w *FSWatcher) cancelDirectoryLocked(root string) {
 	delete(w.dirUnitGenerations, root)
 	delete(w.changes, root)
 	delete(w.ready, root)
-}
-
-func pathUnderAnyDir(filePath string, dirs []string) bool {
-	for _, dir := range dirs {
-		if filepath.Dir(filePath) == dir || filePath == dir {
-			return true
-		}
-	}
-	return false
 }
 
 // Events returns the channel of debounced, deduplicated file events.
@@ -403,31 +365,6 @@ func (w *FSWatcher) handleFSEvent(ev fsnotify.Event) {
 		op = daemon.FileCreate
 	}
 	w.scheduleFileDebounce(ev.Name, op)
-}
-
-// SetSubtreeFilter limits registration and dynamic attachment to directories
-// that can contain at least one eligible member.
-func (w *FSWatcher) SetSubtreeFilter(root string, include func(string) bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if include == nil {
-		delete(w.subtrees, root)
-	} else {
-		w.subtrees[root] = include
-	}
-}
-
-// SetFilter installs an immutable name predicate before registering a root.
-// Dynamic subdirectories are still attached even when their names do not
-// match a member glob.
-func (w *FSWatcher) SetFilter(root string, allow func(string) bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if allow == nil {
-		delete(w.filters, root)
-	} else {
-		w.filters[root] = allow
-	}
 }
 
 // Errors is a level-triggered request to reconcile every enrolled game.
@@ -570,6 +507,8 @@ func (w *FSWatcher) replayDirUnitFiles(dirs []string) {
 }
 
 func (w *FSWatcher) handleRemove(path string) {
+	w.registration.Lock()
+	defer w.registration.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if t := w.timers[path]; t != nil {
@@ -579,14 +518,7 @@ func (w *FSWatcher) handleRemove(path string) {
 	}
 
 	if owner, ok := w.dirUnitRootOf[path]; ok {
-		// A subtree rename may not generate individual member removals.
-		w.dirUnits[owner] = slices.DeleteFunc(w.dirUnits[owner], func(d string) bool {
-			if d == path || strings.HasPrefix(d, path+string(filepath.Separator)) {
-				delete(w.dirUnitRootOf, d)
-				return true
-			}
-			return false
-		})
+		w.dropSubtreeLocked(owner, path)
 		if owner != path {
 			w.admitLocked(path, true)
 			return
@@ -596,6 +528,26 @@ func (w *FSWatcher) handleRemove(path string) {
 		return
 	}
 	w.emit(daemon.FileEvent{Path: path, Op: daemon.FileRemove})
+}
+
+// A rename drops the watch on path itself, but moving an ancestor
+// leaves the descendant inodes watched. Release them before forgetting
+// their names. On deletion fsnotify may have dropped them already.
+func (w *FSWatcher) dropSubtreeLocked(root, path string) {
+	prefix := path + string(filepath.Separator)
+	w.dirUnits[root] = slices.DeleteFunc(w.dirUnits[root], func(dir string) bool {
+		if dir != path && !strings.HasPrefix(dir, prefix) {
+			return false
+		}
+		delete(w.dirUnitRootOf, dir)
+		if dir != path {
+			err := w.inner.Remove(dir)
+			if err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) && !errors.Is(err, os.ErrNotExist) {
+				w.report(err)
+			}
+		}
+		return true
+	})
 }
 
 // scheduleDirectoryUnitEvent (re)starts the per-root quiescence timer for a

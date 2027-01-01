@@ -32,7 +32,7 @@ func buildUninstallCommand(cfg svcmgr.Config) *cobra.Command {
 	)
 	if runtime.GOOS == osLinux {
 		cmd.Flags().BoolVar(&noService, "no-service", false,
-			"Confirm a manual installation without a service. Requires systemd to confirm no user unit.")
+			"Confirm a manual installation without a service. Checks for a user unit where systemd is available.")
 	}
 	return cmd
 }
@@ -59,7 +59,7 @@ func uninstallResult(out io.Writer, err error) error {
 	if errors.Is(err, svcmgr.ErrUnverifiedService) {
 		return &commandError{
 			advice: "Local removal incomplete. Retry under the original login and XDG settings. " +
-				"Use uninstall --no-service only if you installed without a service.",
+				"Check user manager access if systemd is present. Only manual installs support uninstall --no-service.",
 			cause: err,
 		}
 	}

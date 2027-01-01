@@ -297,10 +297,11 @@ func (d *Daemon) allowGlobLink(name string) bool {
 const maxPathCommands = 64
 
 type pathCommand struct {
-	session uint64
-	update  *pb.ConfigUpdate
-	probe   *pb.TestPath
-	rescan  *pb.RescanGame
+	session    uint64
+	generation uint64
+	update     *pb.ConfigUpdate
+	probe      *pb.TestPath
+	rescan     *pb.RescanGame
 	// Loop-owned. Receipts can overtake a lookup.
 	removed map[string]bool
 	parked  map[string][]string
@@ -310,9 +311,35 @@ type pathCommand struct {
 }
 
 func (d *Daemon) queuePath(ctx context.Context, cmd *pathCommand) {
+	if cmd.update != nil {
+		d.mu.RLock()
+		cmd.generation = d.enrollmentGeneration
+		unlinking := d.awaitingUnlink
+		d.mu.RUnlock()
+		if unlinking {
+			return
+		}
+	}
 	if d.prepared == nil || cmd.rescan != nil && len(d.paths) == 0 {
 		d.resolveCommand(ctx, cmd)
 		d.commitCommand(ctx, cmd)
+		return
+	}
+	// Share a retry within a run of rescans, never across an enrollment
+	// or probe that needs to observe commands in wire order.
+	if cmd.rescan != nil {
+		for i := len(d.paths) - 1; i >= 0 && d.paths[i].rescan != nil; i-- {
+			if d.paths[i].rescan.GameId == cmd.rescan.GameId {
+				return
+			}
+		}
+	}
+	// Keep receiving receipts and pairing messages at capacity. A further
+	// path command would break the bound, so reconnect for a fresh config
+	// without issuing out-of-order replies.
+	if len(d.paths) >= maxPathCommands {
+		d.log.WarnContext(ctx, "path command queue full, reconnecting")
+		d.reconnect()
 		return
 	}
 	d.paths = append(d.paths, cmd)
@@ -321,13 +348,26 @@ func (d *Daemon) queuePath(ctx context.Context, cmd *pathCommand) {
 	}
 }
 
+// A blocked OS lookup can outlive its socket. Release the entire queue
+// immediately and stop the old lookup at its next cancellation check.
+func (d *Daemon) retirePaths() {
+	if d.cancelPath != nil {
+		d.cancelPath()
+		d.cancelPath = nil
+	}
+	d.paths = nil
+}
+
 func (d *Daemon) startPath(ctx context.Context) {
 	cmd := d.paths[0]
 	prepared := d.prepared
+	ctx, cancel := context.WithCancel(ctx)
+	d.cancelPath = cancel
 	go func() {
+		defer cancel()
 		d.resolveCommand(context.WithValue(ctx, commandSession{}, cmd.session), cmd)
 		select {
-		case prepared <- d.finishPath:
+		case prepared <- func(loop context.Context) { d.finishPath(loop, cmd) }:
 		case <-ctx.Done():
 		}
 	}()
@@ -339,14 +379,23 @@ func (d *Daemon) resolveCommand(ctx context.Context, cmd *pathCommand) {
 	}
 	switch {
 	case cmd.update != nil:
+		d.mu.RLock()
+		retired := cmd.generation != d.enrollmentGeneration
+		d.mu.RUnlock()
+		if retired {
+			return
+		}
 		cmd.next, cmd.results = d.resolveEnrollment(ctx, cmd.session, cmd.update)
 	case cmd.probe != nil:
 		d.handleTestPath(ctx, cmd.probe.GameId, cmd.probe.Path)
 	}
 }
 
-func (d *Daemon) finishPath(ctx context.Context) {
-	cmd := d.paths[0]
+func (d *Daemon) finishPath(ctx context.Context, cmd *pathCommand) {
+	if len(d.paths) == 0 || d.paths[0] != cmd {
+		return // completion raced retirement
+	}
+	d.cancelPath = nil
 	d.paths[0] = nil
 	d.paths = d.paths[1:]
 	d.commitCommand(context.WithValue(ctx, commandSession{}, cmd.session), cmd)

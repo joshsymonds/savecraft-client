@@ -28,6 +28,10 @@ type pluginHeader struct {
 	SHA256    string         `json:"sha256"`
 	Signature []byte         `json:"signature"`
 	Contract  pluginContract `json:"contract,omitzero"`
+	Manifest  *struct {
+		Body      []byte `json:"body"`
+		Signature []byte `json:"signature"`
+	} `json:"manifest,omitempty"`
 }
 
 // Only recognize the input selection fields written by the plugin manager.
@@ -129,14 +133,18 @@ func verifyGeneration(src io.Reader, size, bodyLimit int64, key ed25519.PublicKe
 // including the legacy cache writer's final LF. Preserve other flat sets.
 var flatVersion = regexp.MustCompile(`^([0-9]{1,18}(\.[0-9]{1,18})*|0\.0\.0-dev\.[0-9]+\.[0-9a-f]{7})\n$`)
 
+var flatDigest = regexp.MustCompile(`^[0-9a-f]{64}\n?$`)
+
 func flatPluginFiles(game string, key ed25519.PublicKey) ([]removalFile, bool, error) {
 	var files []removalFile
 	for _, part := range []struct {
-		name  string
-		limit int64
+		name       string
+		min, limit int64
 	}{
-		{"parser.wasm", cleanupPayloadBytes}, {"parser.wasm.sig", ed25519.SignatureSize},
-		{"version.txt", cleanupHeaderBytes}, {"sha256.txt", sha256.Size*2 + 1},
+		{"parser.wasm", 1, cleanupPayloadBytes},
+		{"parser.wasm.sig", ed25519.SignatureSize, ed25519.SignatureSize},
+		{"version.txt", 2, cleanupHeaderBytes},
+		{"sha256.txt", sha256.Size * 2, sha256.Size*2 + 1},
 	} {
 		file, err := inspectFile(filepath.Join(game, part.name))
 		if errors.Is(err, errNonRegular) {
@@ -148,28 +156,40 @@ func flatPluginFiles(game string, key ed25519.PublicKey) ([]removalFile, bool, e
 		if file.info == nil {
 			return nil, len(files) != 0, nil
 		}
-		if file.info.Size() > part.limit {
+		if size := file.info.Size(); size < part.min || size > part.limit {
 			return nil, true, nil
 		}
 		files = append(files, file)
 	}
-	data := make([][]byte, len(files))
-	for index, file := range files {
-		content, err := file.read()
-		if err != nil {
-			return nil, false, err
-		}
-		data[index] = content
+	// Reject malformed sidecars before opening the potentially large parser.
+	version, err := files[2].read()
+	if err != nil {
+		return nil, false, err
 	}
-	if !flatVersion.Match(data[2]) {
+	if !flatVersion.Match(version) {
 		return nil, true, nil
 	}
-	header := pluginHeader{
-		Signature: data[1],
-		Version:   strings.TrimSuffix(string(data[2]), "\n"),
-		SHA256:    strings.TrimSuffix(string(data[3]), "\n"),
+	digest, err := files[3].read()
+	if err != nil {
+		return nil, false, err
 	}
-	if !header.authentic(key, data[0]) {
+	if !flatDigest.Match(digest) {
+		return nil, true, nil
+	}
+	signature, err := files[1].read()
+	if err != nil {
+		return nil, false, err
+	}
+	payload, err := files[0].read()
+	if err != nil {
+		return nil, false, err
+	}
+	header := pluginHeader{
+		Signature: signature,
+		Version:   strings.TrimSuffix(string(version), "\n"),
+		SHA256:    strings.TrimSuffix(string(digest), "\n"),
+	}
+	if !header.authentic(key, payload) {
 		return nil, true, nil
 	}
 	return files, false, nil

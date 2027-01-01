@@ -21,7 +21,7 @@ func TestUpdatePluginsCommand(t *testing.T) {
 		{"updated", 200, `{"updated":["d2r","rimworld"]}`, "Updated: d2r, rimworld\n", ""},
 		{"current", 200, `{"updated":[]}`, "All plugins are up to date.\n", ""},
 		{"failure", 200, `{"error":"plugin update failed"}`, "", "retry the plugin update"},
-		{"partial", 500, `{"updated":["d2r"],"failed":["rimworld"],"error":"plugin update failed"}`, "Updated: d2r\n", "Failed: rimworld"},
+		{"partial", 500, `{"updated":["d2r"],"failed":["CANARY"],"error":"plugin update failed"}`, "Updated: d2r\nFailed: CANARY\n", "retry the plugin update"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits atomic.Int32
@@ -56,8 +56,14 @@ func TestUpdatePluginsCommand(t *testing.T) {
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			cmd.SetArgs([]string{})
 			err = executeCommand(cmd, "1.2.3")
+			if tc.failure == "" && diagnostics.Len() != 0 {
+				t.Errorf("unexpected diagnostics on success: %q", diagnostics.String())
+			}
+			if strings.Contains(diagnostics.String(), "CANARY") {
+				t.Error("local plugin identifier reached stderr")
+			}
 			if hits.Load() != 1 || (err != nil) != (tc.failure != "") || output.String() != tc.output ||
-				!strings.Contains(diagnostics.String(), tc.failure) {
+				(tc.failure != "" && !strings.Contains(diagnostics.String(), tc.failure)) {
 				t.Fatalf(
 					"hits %d, output %q, diagnostics %q, err %v",
 					hits.Load(),

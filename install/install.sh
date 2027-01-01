@@ -167,8 +167,13 @@ download() {
 # ---------------------------------------------------------------------------
 register_service() {
     info "Registering daemon as OS service..."
-    "${BIN_DIR}/${BINARY_NAME}" install \
-        || die "Failed to register daemon as OS service"
+    # Keep the locks in the installer only. A systemctl helper can outlive
+    # a registration timeout and must not keep the next installer blocked.
+    (
+        exec {profile_fd}<&-
+        if [[ -n ${legacy_fd:-} ]]; then exec {legacy_fd}<&-; fi
+        "${BIN_DIR}/${BINARY_NAME}" install
+    ) || die "Failed to register daemon as OS service"
     ok "Daemon registered as OS service"
 }
 
@@ -196,6 +201,12 @@ secure_config() {
     fi
 }
 
+# EnvironmentFile overrides the unit's Environment. A migrated profile must
+# inherit the new writable config root, even if the old file named its own.
+copy_legacy_profile() {
+    sed '/^[[:space:]]*XDG_CONFIG_HOME[[:space:]]*=/d' "$1" >"$TMP_ENV"
+}
+
 # ---------------------------------------------------------------------------
 # create_env_template — write a commented env file if one doesn't exist
 # ---------------------------------------------------------------------------
@@ -204,7 +215,7 @@ create_env_template() {
     if [[ -e $target ]]; then
         if [[ $legacy != "$target" ]]; then
             TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
-            cat "$legacy" >"$TMP_ENV"
+            copy_legacy_profile "$legacy"
             mv -T "$TMP_ENV" "$target"
             TMP_ENV=""
         fi
@@ -213,7 +224,7 @@ create_env_template() {
 
     TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
     if [[ -f $legacy && $legacy != "$target" ]]; then
-        cat "$legacy" >"$TMP_ENV"
+        copy_legacy_profile "$legacy"
     else
         {
             echo "# Savecraft Daemon configuration"
@@ -290,7 +301,14 @@ setting() {
     fi
     value=$(sed -n "s/^[[:space:]]*$1=[[:space:]]*//p" "$file" | tail -1 | sed 's/[[:space:]]*$//') || return 1
     case "$value" in
-        \"*\" | \'*\') value=${value:1:-1} ;;
+        \"*\")
+            value=${value:1:-1}
+            # Match systemd's double-quoted escapes without expanding the path.
+            if [[ $1 == SAVECRAFT_CACHE_DIR ]]; then
+                value=$(sed -E 's/\\(["\\$`])/\1/g' <<<"$value") || return 1
+            fi
+            ;;
+        \'*\') value=${value:1:-1} ;;
     esac
     printf '%s' "$value"
 }
@@ -300,30 +318,35 @@ field() {
     sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$2"
 }
 
+# Set response and status in wait_for_link only for this user service launch.
 local_get() {
+    local raw headers
     if command -v curl >/dev/null; then
-        curl -q --noproxy '*' --max-time 2 -s -w '\n%{http_code}' "$1" 2>/dev/null
+        raw=$(curl -q --noproxy '*' --max-time 2 -si "$1" 2>/dev/null) || return 1
     else
-        local response
-        if response=$(wget --no-proxy --max-redirect=0 -T 2 -t 1 -S -O - "$1" 2>&1); then
-            printf '%s\n200\n' "$response"
-        elif [[ $response =~ HTTP/[0-9.]+[[:space:]]+(404|503)[[:space:]] ]]; then
-            printf '%s\n' "${BASH_REMATCH[1]}"
-        else
-            return 1
-        fi
+        # Wget exits 8 on HTTP errors. Keep the headers for pending 404/503 replies.
+        raw=$(wget --no-proxy --max-redirect=0 -T 2 -t 1 -q --save-headers --content-on-error -O - "$1") \
+            || [[ $? == 8 ]] || return 1
     fi
+    headers=${raw%%$'\r\n\r\n'*}
+    [[ $headers != "$raw" && $headers$'\r\n' == *$'\r\nX-Savecraft-Invocation: '"$2"$'\r\n'* ]] || return 1
+    [[ $headers =~ ^HTTP/[0-9.]+[[:space:]]([0-9]{3})[[:space:]] ]] || return 1
+    status=${BASH_REMATCH[1]}
+    response=${raw#*$'\r\n\r\n'}
 }
 
 wait_for_link() {
-    local base_url=$1 expected=$2 response state version link_url expires_at code
+    local base_url=$1 expected=$2 response status state version link_url expires_at code invocation
+    # A successful restart can precede a bind failure on another user's port.
+    invocation=$(systemctl --user show -p InvocationID --value "$BINARY_NAME.service") || return 1
+    [[ $invocation =~ ^[0-9a-f]{32}$ && $invocation != 00000000000000000000000000000000 ]] || return 1
     local deadline=$((SECONDS + 30)) attempt pending=false
     for ((attempt = 0; attempt < 15 && SECONDS < deadline; attempt++)); do
         if ((attempt)); then sleep 1; fi
         ((SECONDS < deadline)) || break
         pending=false
-        response=$(local_get "$base_url/boot") || continue
-        [[ ${response##*$'\n'} == 200 ]] || continue
+        local_get "$base_url/boot" "$invocation" || continue
+        [[ $status == 200 ]] || continue
         version=$(field version "$response")
         [[ $version == "$expected" ]] || continue
         state=$(field state "$response")
@@ -339,8 +362,8 @@ wait_for_link() {
 
         # A 404 from an older daemon is ambiguous. Expiry is refreshed by
         # the daemon. Re-pairing would detach a previously linked account.
-        response=$(local_get "$base_url/link") || continue
-        if [[ ${response##*$'\n'} == 200 ]]; then
+        local_get "$base_url/link" "$invocation" || continue
+        if [[ $status == 200 ]]; then
             link_url=$(field linkUrl "$response")
             code=$(field linkCode "$response")
             expires_at=$(field expiresAt "$response")
@@ -350,7 +373,7 @@ wait_for_link() {
                 return
             fi
         fi
-        [[ $state == running && ${response##*$'\n'} =~ ^(404|503)$ ]] || continue
+        [[ $state == running && $status =~ ^(404|503)$ ]] || continue
         pending=true
     done
     [[ $pending == true ]] || return 1
@@ -429,10 +452,11 @@ validate_profile() {
     profile=$(profile_source)
     plugins=$(setting SAVECRAFT_CACHE_DIR "${SAVECRAFT_CACHE_DIR:-}" "$profile")
     plugins=${plugins:-$DATA_DIR/plugins}
+    while [[ $plugins != / && $plugins == */ ]]; do plugins=${plugins%/}; done
     check_directory "$plugins/updates"
     local root
     for root in "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$BIN_DIR" "$CONFIG_DIR" "$CACHE_DIR" "$DATA_DIR"; do
-        [[ $plugins != / && $plugins != */ && $plugins != *//* && $root/ != "$plugins/"* ]] \
+        [[ $plugins != / && $plugins != *//* && $root/ != "$plugins/"* ]] \
             || die "Use an absolute, dedicated SAVECRAFT_CACHE_DIR"
     done
     local entry
@@ -569,7 +593,12 @@ main() {
     if [[ -n ${SAVECRAFT_CACHE_DIR:-} ]] && ! profile_matches '^[[:space:]]*SAVECRAFT_CACHE_DIR=' "$CONFIG_DIR/env"; then
         TMP_ENV=$(mktemp "$CONFIG_DIR/.env.XXXXXXXX")
         cat "$CONFIG_DIR/env" >"$TMP_ENV"
-        printf '\nSAVECRAFT_CACHE_DIR=%s\n' "$plugins" >>"$TMP_ENV"
+        local encoded=$plugins
+        if [[ $plugins == *[[:space:]] || $plugins == *\"* || $plugins == *\\* ]]; then
+            encoded=$(sed -E 's/["\\]/\\&/g' <<<"$plugins")
+            encoded="\"$encoded\""
+        fi
+        printf '\nSAVECRAFT_CACHE_DIR=%s\n' "$encoded" >>"$TMP_ENV"
         mv -T "$TMP_ENV" "$CONFIG_DIR/env"
         TMP_ENV=""
     fi

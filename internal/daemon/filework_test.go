@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -120,7 +121,7 @@ type stalledListing struct {
 }
 
 func (s *stalledListing) ReadDir(path string) ([]fs.DirEntry, error) {
-	if path == palworldSaveDir {
+	if path == filepath.FromSlash(palworldSaveDir) {
 		if s.skip == 0 {
 			close(s.started)
 			<-s.release
@@ -143,7 +144,12 @@ func TestFileWorkerShutdownDuringListing(t *testing.T) {
 				go func() { done <- f.d.eventLoop(ctx) }()
 				synctest.Wait()
 				f.event(t)
-				<-tree.started
+				synctest.Wait()
+				select {
+				case <-tree.started:
+				default:
+					t.Fatal("worker did not reach directory listing")
+				}
 				cancel()
 				synctest.Wait()
 				select {

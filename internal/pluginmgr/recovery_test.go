@@ -42,7 +42,7 @@ func TestLegacyContractAfterRestart(t *testing.T) {
 			if unit == "directory" {
 				v1.Unit, v1.Members, v1.ExcludeDirs = unit, []string{"world.sav"}, []string{"backup"}
 			}
-			reg := &fakeRegistry{manifest: map[string]PluginInfo{"game": v1}}
+			reg := &fakeRegistry{key: priv, manifest: map[string]PluginInfo{"game": v1}}
 			mgr := NewManager(reg, cache, &fakeLoader{}, pub, testLogger())
 			if err := mgr.EnsurePlugin(t.Context(), "game"); err != nil {
 				t.Fatal(err)
@@ -98,6 +98,7 @@ func TestRetainedContractAndRetag(t *testing.T) {
 	sig, hash := signAndHash(t, priv, wasm)
 	cache := NewCache(t.TempDir())
 	reg := &fakeRegistry{
+		key: priv,
 		manifest: map[string]PluginInfo{
 			"game": {Version: "1", SHA256: hash, URL: pluginURL, Unit: "directory", Members: []string{"a"}},
 		},
@@ -200,7 +201,7 @@ func TestReadOnlyFlatCacheMigratesWithoutReload(t *testing.T) {
 	makeCacheReadOnly(t, dir)
 	info := PluginInfo{Version: "1", SHA256: hash, Unit: "directory",
 		Members: []string{"world.sav"}, ExcludeDirs: []string{"backup"}}
-	reg := &countingRegistry{fakeRegistry: fakeRegistry{manifest: map[string]PluginInfo{"game": info}}}
+	reg := &countingRegistry{fakeRegistry: fakeRegistry{key: priv, manifest: map[string]PluginInfo{"game": info}}}
 	loader := &fakeLoader{}
 	var logs bytes.Buffer
 	mgr := NewManager(reg, cache, loader, pub, warningLogger(&logs))
@@ -234,8 +235,11 @@ func TestRetagReadOnlyCacheRetainsVerifiedParser(t *testing.T) {
 	wasm := []byte("parser")
 	sig, hash := signAndHash(t, priv, wasm)
 	cache := NewCache(t.TempDir())
-	v1 := &fakeRegistry{manifest: map[string]PluginInfo{"game": {Version: "1", SHA256: hash, URL: pluginURL}},
-		files: map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig}}
+	v1 := &fakeRegistry{
+		key:      priv,
+		manifest: map[string]PluginInfo{"game": {Version: "1", SHA256: hash, URL: pluginURL}},
+		files:    map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig},
+	}
 	if err := NewManager(v1, cache, &fakeLoader{}, pub, testLogger()).EnsurePlugin(t.Context(), "game"); err != nil {
 		t.Fatal(err)
 	}
@@ -255,5 +259,62 @@ func TestRetagReadOnlyCacheRetainsVerifiedParser(t *testing.T) {
 	}
 	if got, err := mgr.CheckForUpdates(t.Context()); err != nil || len(got) != 0 || !cache.HasVersion("game", "2") {
 		t.Fatalf("retag retry: %v %v", got, err)
+	}
+}
+
+func TestFallbackRequiresSignedInputContract(t *testing.T) {
+	ctx := t.Context()
+	pub, priv := generateTestKeys(t)
+	wasm := []byte("directory parser")
+	sig, hash := signAndHash(t, priv, wasm)
+	info := PluginInfo{Version: "1", SHA256: hash, URL: pluginURL, Unit: "directory",
+		Members: []string{"world.sav"}, ExcludeDirs: []string{"private"}}
+	reg := &fakeRegistry{key: priv, manifest: map[string]PluginInfo{"game": info},
+		files: map[string][]byte{pluginURL: wasm, pluginURL + ".sig": sig}}
+	cache := NewCache(t.TempDir())
+	if err := NewManager(reg, cache, &fakeLoader{}, pub, testLogger()).EnsurePlugin(ctx, "game"); err != nil {
+		t.Fatal(err)
+	}
+	empty := &fakeRegistry{key: priv, manifest: map[string]PluginInfo{}}
+	for name, damage := range map[string]func(*generation){
+		"missing members":    func(g *generation) { g.Contract.Members = nil },
+		"changed unit":       func(g *generation) { g.Contract.Unit = "file" },
+		"missing exclusions": func(g *generation) { g.Contract.ExcludeDirs = nil },
+		"missing proof":      func(g *generation) { g.Manifest = nil },
+		"invalid signature":  func(g *generation) { g.Manifest.Signature[0] ^= 1 },
+		"altered manifest and contract": func(g *generation) {
+			g.Contract.Members = []string{"notes.txt"}
+			g.Manifest.Body = bytes.ReplaceAll(g.Manifest.Body, []byte("world.sav"), []byte("notes.txt"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cached, err := cache.read("game")
+			if err != nil {
+				t.Fatal(err)
+			}
+			damage(&cached)
+			disk := NewCache(t.TempDir())
+			stage, err := disk.stage("game", cached)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.promote(); err != nil {
+				t.Fatal(err)
+			}
+			loader := &fakeLoader{}
+			mgr := NewManager(empty, disk, loader, pub, testLogger())
+			if err := mgr.EnsurePlugin(ctx, "game"); err == nil || len(loader.loaded) != 0 {
+				t.Fatalf("accepted damaged input selection: %v loads=%v", err, loader.loaded)
+			}
+			if cached.Manifest == nil {
+				// A legacy contract can migrate when a matching live offer returns.
+				if err := NewManager(reg, disk, loader, pub, testLogger()).EnsurePlugin(ctx, "game"); err != nil {
+					t.Fatal(err)
+				}
+				if err := NewManager(empty, disk, loader, pub, testLogger()).EnsurePlugin(ctx, "game"); err != nil {
+					t.Fatalf("failed to restore migrated contract: %v", err)
+				}
+			}
+		})
 	}
 }

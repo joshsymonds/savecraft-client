@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -17,14 +18,19 @@ import (
 )
 
 type parserRegistry struct {
+	key       ed25519.PrivateKey
 	version   string
 	wasm, sig []byte
 }
 
 func (r *parserRegistry) FetchManifest(context.Context) (map[string]pluginmgr.PluginInfo, error) {
-	return map[string]pluginmgr.PluginInfo{"echo": {
-		Version: r.version, SHA256: fmt.Sprintf("%x", sha256.Sum256(r.wasm)), URL: "echo",
-	}}, nil
+	body := fmt.Appendf(nil, `{"plugins":{"echo":{"version":%q,"sha256":"%x","url":"echo"}}}`,
+		r.version, sha256.Sum256(r.wasm))
+	pub, ok := r.key.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("invalid fixture key")
+	}
+	return pluginmgr.ParseSignedManifest(pub, body, signing.Sign(r.key, body))
 }
 
 func (r *parserRegistry) Download(_ context.Context, url string) ([]byte, error) {
@@ -74,7 +80,7 @@ func TestActivationRequiresWASICommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wr.Close(ctx)
-	reg := &parserRegistry{version: "1", wasm: buildPlugin(t, pluginPath("echo"))}
+	reg := &parserRegistry{key: priv, version: "1", wasm: buildPlugin(t, pluginPath("echo"))}
 	reg.sig = signing.Sign(priv, reg.wasm)
 	cache := pluginmgr.NewCache(t.TempDir())
 	mgr := pluginmgr.NewManager(reg, cache, wr, pub, slog.New(slog.DiscardHandler))
@@ -120,11 +126,17 @@ func TestActivationSurvivesFailedCompileAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	reg := &parserRegistry{version: "1", wasm: buildPlugin(t, pluginPath("echo"))}
+	reg := &parserRegistry{key: priv, version: "1", wasm: buildPlugin(t, pluginPath("echo"))}
 	reg.sig = signing.Sign(priv, reg.wasm)
-	// A custom section distinguishes v2 without changing the fixture's output.
-	v2 := bytes.Clone(reg.wasm)
-	v2 = append(v2, 0, 4, 2, 'v', '2', 1)
+	// Replace an equal-length literal to preserve the WASM data layout.
+	const (
+		v1Description = "Raw file content"
+		v2Description = "New file content"
+	)
+	v2 := bytes.Replace(reg.wasm, []byte(v1Description), []byte(v2Description), 1)
+	if bytes.Equal(v2, reg.wasm) {
+		t.Fatal("echo fixture missing v1 content description")
+	}
 	start := func() (*WazeroRunner, *pluginmgr.Manager) {
 		t.Helper()
 		wr, err := NewWazeroRunner(ctx, WithVerifier(pub))
@@ -149,22 +161,25 @@ func TestActivationSurvivesFailedCompileAndRestart(t *testing.T) {
 		}
 		return wr, mgr
 	}
-	run := func(wr *WazeroRunner, onStatus func(string)) {
+	run := func(wr *WazeroRunner, wantDescription string, onStatus func(string)) {
 		t.Helper()
 		state, err := wr.Run(ctx, "echo", "sample.sav", []byte("sample"), onStatus)
 		if err != nil || state.Summary != "sample" {
 			t.Fatalf("echo: %v, %v", state, err)
 		}
+		if got := state.Sections["content"].Description; got != wantDescription {
+			t.Fatalf("echo content description = %q, want %q", got, wantDescription)
+		}
 	}
 	wr, mgr := start()
-	run(wr, nil)
+	run(wr, v1Description, nil)
 	reg.version = "2"
 	reg.wasm = v2
 	reg.sig = signing.Sign(priv, reg.wasm)
 	if changes, err := mgr.CheckForUpdates(ctx); err == nil || len(changes) != 0 {
 		t.Fatalf("expected compile failure and no activation: %v, %v", changes, err)
 	}
-	run(wr, nil)
+	run(wr, v1Description, nil)
 	if err := wr.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +189,7 @@ func TestActivationSurvivesFailedCompileAndRestart(t *testing.T) {
 
 	// A fresh runner must still be able to start while v2 is broken.
 	wr, mgr = start()
-	run(wr, nil)
+	run(wr, v1Description, nil)
 	previous := wr.modules["echo"]
 	fail := errors.New("rename failed")
 	err = wr.LoadPluginWithCommit(ctx, "echo", reg.wasm, reg.sig, func() error { return fail })
@@ -182,7 +197,7 @@ func TestActivationSurvivesFailedCompileAndRestart(t *testing.T) {
 		t.Fatalf("failed promotion: %v", err)
 	}
 	v1 := &closeRecorder{CompiledModule: previous.compiled}
-	run(wr, func(string) {
+	run(wr, v1Description, func(string) {
 		// Wait until wazero has instantiated the real module before wrapping it.
 		previous.compiled = v1
 		changes, err := mgr.CheckForUpdates(ctx)
@@ -199,5 +214,5 @@ func TestActivationSurvivesFailedCompileAndRestart(t *testing.T) {
 	if wr.modules["echo"] == previous || !pluginmgr.NewCache(dir).HasVersion("echo", "2") {
 		t.Fatal("swap did not publish v2")
 	}
-	run(wr, nil)
+	run(wr, v2Description, nil)
 }

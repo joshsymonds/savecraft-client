@@ -131,7 +131,7 @@ func TestComponentPartialFailureRemainsVisible(t *testing.T) {
 	ws := newFakeWSClient()
 	u := &trayFailFakeUpdater{}
 	d := New(
-		Config{Version: "1", BinaryPath: "daemon", TrayBinaryPath: "/usr/local/bin/savecraft-tray"},
+		Config{Version: "0.1.0", BinaryPath: "daemon", TrayBinaryPath: "/usr/local/bin/savecraft-tray"},
 		nil,
 		nil,
 		nil,
@@ -140,26 +140,36 @@ func TestComponentPartialFailureRemainsVisible(t *testing.T) {
 		u,
 		testLogger(),
 	)
-	d.exitFunc = func(int) {}
-	d.StorePendingUpdate(&CheckResult{Daemon: &UpdateInfo{Version: "2"}, Tray: &UpdateInfo{Version: "2"}})
-	if handled, err := d.ApplyPendingUpdate(t.Context()); !handled || err == nil {
-		t.Error("partial failure reported as success")
+	checkRestart := recordUpdateRestart(t, d, ws, d.cfg)
+	const release = "0.2.0"
+	pair := &CheckResult{Daemon: &UpdateInfo{Version: release}, Tray: &UpdateInfo{Version: release}}
+	d.StorePendingUpdate(pair)
+	if handled, err := d.ApplyPendingUpdate(t.Context()); !handled || !errors.Is(err, ErrUpdateStorage) {
+		t.Errorf("missing tray failure: handled %t, err %v", handled, err)
 	}
-	if d.Status().UpdateFailure == "" || d.PendingVersion() != "2" ||
+	want := []applyCall{
+		{Info: pair.Daemon, BinaryPath: d.cfg.BinaryPath},
+		{Info: pair.Tray, BinaryPath: d.cfg.TrayBinaryPath},
+	}
+	if !slices.Equal(u.applyCalls, want) {
+		t.Fatalf("expected daemon and failing tray attempts, got %+v", u.applyCalls)
+	}
+	checkRestart()
+	if d.Status().UpdateFailure == "" || d.PendingVersion() != release ||
 		!slices.Contains(ws.sentEventTypes(), "sourceUpdateFailed") {
 		t.Error("missing tray failure")
 	}
 	inherited := d.Handoff()
-	if inherited.DaemonVersion != "2" || inherited.TrayVersion != "2" {
+	if inherited.DaemonVersion != release || inherited.TrayVersion != release {
 		t.Fatalf("handoff %+v", inherited)
 	}
-	retry := &fakeUpdater{checkResult: &CheckResult{Tray: &UpdateInfo{Version: "2", URL: "checked again"}}}
+	retry := &fakeUpdater{checkResult: &CheckResult{Tray: &UpdateInfo{Version: release, URL: "checked again"}}}
 	cfg := d.cfg
-	cfg.Version = "2"
+	cfg.Version = release
 	d = New(cfg, nil, nil, nil, newFakeWSClient(), nil, retry, testLogger())
 	inherited.DaemonVersion = ""
 	d.RestoreUpdates(t.Context(), inherited, nil)
-	if d.PendingVersion() != "2" || d.Status().UpdateFailure == "" {
+	if d.PendingVersion() != release || d.Status().UpdateFailure == "" {
 		t.Fatal("failure lost on replacement")
 	}
 	if _, err := d.ApplyPendingUpdate(t.Context()); err != nil {
@@ -441,21 +451,24 @@ func TestTrayCheckRestart(t *testing.T) {
 				}
 			}
 			checkBoot(true)
-			if err := client.Restart(ctx); err != nil {
-				t.Fatal(err)
+			for attempt := 1; attempt <= 2; attempt++ {
+				if err := client.Restart(ctx); err != nil {
+					t.Fatal(err)
+				}
+				d.waitForUpdates()
+				if restarts != attempt || len(u.applyCalls) != 0 || d.Handoff().TrayVersion != version {
+					t.Fatalf("restart count %d, installs %+v, handoff %+v", restarts, u.applyCalls, d.Handoff())
+				}
+				checkBoot(true)
 			}
-			d.waitForUpdates()
-			if restarts != 0 || len(u.applyCalls) != 0 {
-				t.Error("failed recheck restarted or installed")
-			}
-			checkBoot(true)
 			u.checkErr = nil
 			u.checkResult = &CheckResult{Tray: &UpdateInfo{Version: "2", URL: "fresh"}}
 			if err := client.Restart(ctx); err != nil {
 				t.Fatal(err)
 			}
 			d.waitForUpdates()
-			if restarts != 1 || len(u.applyCalls) != 1 || u.applyCalls[0].BinaryPath != "tray" ||
+			if restarts != 3 || len(u.applyCalls) != 1 || d.Handoff().TrayVersion != "" ||
+				u.applyCalls[0].BinaryPath != "tray" ||
 				u.applyCalls[0].Info.URL != "fresh" {
 				t.Fatalf("restart count %d, repairs %+v", restarts, u.applyCalls)
 			}

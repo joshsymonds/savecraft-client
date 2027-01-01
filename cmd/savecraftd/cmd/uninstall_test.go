@@ -183,6 +183,10 @@ func TestUninstallServiceAdvice(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", home)
+	// Simulate an unreachable manager even on hosts without systemd.
+	if err := os.WriteFile(filepath.Join(home, "systemctl"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"} {
 		t.Setenv(key, "")
 	}

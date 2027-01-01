@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,6 +24,19 @@ func unixFD(file *os.File) int {
 		return -1
 	}
 	return int(fd)
+}
+
+func (f removalFile) linkedConfig() (bool, error) {
+	return multipleLinks(f.info), nil
+}
+
+func multipleLinks(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return !ok || stat.Nlink != 1
+}
+
+func sharedEnv(name string, info os.FileInfo) bool {
+	return name == "env" && info.Mode().IsRegular() && multipleLinks(info)
 }
 
 func redirected(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink != 0 }
@@ -121,7 +135,7 @@ func (f removalFile) removeClaimed(dir *os.Root, name, stage string, from int, b
 		return fmt.Errorf("claim removal target: %w", moveErr)
 	}
 	info, err := private.Lstat(name)
-	if err == nil && !f.matches(info) {
+	if err == nil && (!f.matches(info) || sharedEnv(name, info)) {
 		err = errTargetChanged
 	}
 	if err == nil && beforeUnlink != nil {

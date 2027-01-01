@@ -3,7 +3,9 @@
 package svcmgr
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,10 +30,8 @@ func resolvePaths(cfg Config, home, exe string, vars map[string]string) unitPath
 	plugins := pluginmgr.DefaultCacheDir(cfg.AppName)
 	// EnvironmentFile takes precedence over Environment in a systemd unit.
 	if value, exists := vars["SAVECRAFT_CACHE_DIR"]; exists {
-		plugins = strings.TrimSpace(value)
-		if len(plugins) >= 2 && (plugins[0] == '\'' || plugins[0] == '"') && plugins[len(plugins)-1] == plugins[0] {
-			plugins = plugins[1 : len(plugins)-1]
-		}
+		// envfile.Read has already decoded the path, including quoted spaces.
+		plugins = value
 		if plugins == "" {
 			plugins = filepath.Join(data, cfg.AppName, "plugins")
 		}
@@ -40,7 +40,7 @@ func resolvePaths(cfg Config, home, exe string, vars map[string]string) unitPath
 		home: home, config: envfile.ConfigDir(cfg.AppName),
 		data:    data,
 		cache:   filepath.Join(xdgRoot("XDG_CACHE_HOME", home, ".cache"), cfg.AppName),
-		plugins: plugins, bin: filepath.Dir(exe), port: os.Getenv("SAVECRAFT_STATUS_PORT"),
+		plugins: strings.TrimRight(plugins, "/"), bin: filepath.Dir(exe), port: os.Getenv("SAVECRAFT_STATUS_PORT"),
 	}
 }
 
@@ -63,12 +63,54 @@ func (p unitPaths) path(dir, fallback string) string {
 
 // UnitFileContent renders a unit from the current process environment.
 func UnitFileContent(cfg Config, exePath string) string {
-	return resolvePaths(cfg, os.Getenv("HOME"), exePath, nil).render(cfg, exePath)
+	return resolvePaths(cfg, os.Getenv("HOME"), exePath, nil).serviceContent(cfg, exePath)
+}
+
+// Atomic updates need the parent directory. Keep a shared directory
+// read-only instead of granting the service access to unrelated files.
+func (p unitPaths) serviceContent(cfg Config, exe string) string {
+	if !dedicatedBin(exe) {
+		p.bin = ""
+	}
+	return p.render(cfg, exe)
+}
+
+func dedicatedBin(exe string) bool {
+	//nolint:gosec // Read-only inspection of the invoking executable's directory.
+	dir, err := os.Open(filepath.Dir(exe))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer dir.Close()
+	// Two images with at most three updater files apiece.
+	const maxEntries = 8
+	entries, err := dir.ReadDir(maxEntries + 1)
+	if err != nil {
+		return errors.Is(err, io.EOF)
+	}
+	const tray = "savecraft-tray"
+	daemon := filepath.Base(exe)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			return false
+		}
+		switch entry.Name() {
+		case daemon, daemon + ".update.lock", daemon + ".next.exe", daemon + ".rollback.next.exe",
+			tray, tray + ".update.lock", tray + ".next.exe", tray + ".rollback.next.exe":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (p unitPaths) render(cfg Config, exe string) string {
 	config := p.path(p.config, ".config/"+cfg.AppName)
 	cache := p.path(p.cache, ".cache/"+cfg.AppName)
+	var bin string
+	if p.bin != "" {
+		bin = " " + unitWord(literal(p.bin))
+	}
 	var buf strings.Builder
 	fmt.Fprintf(&buf, `[Unit]
 Description=%s
@@ -93,7 +135,7 @@ EnvironmentFile=-%s/env
 	fmt.Fprintf(&buf, `
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%s %s %s
+ReadWritePaths=%s %s%s
 ReadWritePaths=%s
 PrivateUsers=yes
 NoNewPrivileges=yes
@@ -102,7 +144,7 @@ RestrictAddressFamilies=AF_INET AF_INET6
 
 [Install]
 WantedBy=default.target
-`, unitWord(config), unitWord(cache), unitWord(literal(p.bin)), unitWord(literal(p.plugins)))
+`, unitWord(config), unitWord(cache), bin, unitWord(literal(p.plugins)))
 	return buf.String()
 }
 
@@ -137,7 +179,7 @@ func install(cfg Config, exePath string, run commandRunner) error {
 	if checkErr := checkLoginUnit(cfg, login, unitPath, exePath); checkErr != nil {
 		return checkErr
 	}
-	if publishErr := publishUnit(unitPath, paths.render(cfg, exePath)); publishErr != nil {
+	if publishErr := publishUnit(unitPath, paths.serviceContent(cfg, exePath)); publishErr != nil {
 		return publishErr
 	}
 	if linkErr := linkLoginUnit(cfg, login, unitPath, exePath, run); linkErr != nil {
@@ -257,18 +299,9 @@ func checkUnitFile(cfg Config, path, exe string, previousConfig bool) error {
 	if file.info == nil {
 		return nil
 	}
-	match, err := isRemovalUnit(cfg, exe, file)
+	match, err := matchesGeneratedUnit(cfg, exe, file, previousConfig)
 	if err != nil {
 		return fmt.Errorf("verify previous unit: %w", err)
-	}
-	if !match && previousConfig {
-		// A current-format unit written before XDG migration used ~/.config.
-		old := resolvePaths(cfg, os.Getenv("HOME"), exe, nil)
-		old.config = filepath.Join(old.home, ".config", cfg.AppName)
-		match, err = file.equals(old.render(cfg, exe))
-		if err != nil {
-			return fmt.Errorf("verify previous login unit: %w", err)
-		}
 	}
 	if !match {
 		return fmt.Errorf("unexpected previous unit at %s, inspect it before reinstalling", path)
@@ -370,7 +403,19 @@ func serviceStart(cfg Config, run commandRunner) error {
 }
 
 func serviceStop(cfg Config, run commandRunner) error {
-	return systemctlRun(run, actionStop, cfg.Name+".service")
+	err := systemctlRun(run, actionStop, cfg.Name+".service")
+	if err == nil {
+		return nil
+	}
+	// Manual installations can have neither a unit nor a user manager.
+	// Never mask a failed stop of an installed service with an API request.
+	unit := unitFilePath(cfg)
+	for _, path := range []string{unit, loginUnit(os.Getenv("HOME"), unit)} {
+		if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+			return err
+		}
+	}
+	return errors.Join(ErrNoUserUnit, err)
 }
 
 func serviceRestart(cfg Config, run commandRunner) error {

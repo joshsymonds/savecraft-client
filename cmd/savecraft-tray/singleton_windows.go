@@ -26,13 +26,43 @@ func checkLegacyTray() error {
 	return inspectLegacyTray(exe, nil)
 }
 
-func inspectLegacyTray(target string, installed processSet) error {
+func openLegacyMarker() (windows.Handle, error) {
 	// OpenMutex rejects a zero access mask. Request only wait access.
 	marker, err := windows.OpenMutex(windows.SYNCHRONIZE, false, windows.StringToUTF16Ptr(`Global\Savecraft_Tray`))
+	if err != nil {
+		return 0, fmt.Errorf("open legacy tray mutex: %w", err)
+	}
+	return marker, nil
+}
+
+func inspectLegacyTray(target string, installed processSet) error {
+	marker, err := openLegacyMarker()
 	if err == nil {
 		defer windows.CloseHandle(marker)
 	}
 	return checkLegacyMarker(target, installed, marker, err)
+}
+
+func checkReadyTray(exe string) error {
+	marker, err := openLegacyMarker()
+	if err == nil {
+		defer windows.CloseHandle(marker)
+	}
+	return checkReadyMarker(exe, marker, err)
+}
+
+func checkReadyMarker(exe string, marker windows.Handle, err error) error {
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return checkLegacyMarker(exe, nil, marker, err)
+	}
+	// The poll event identifies the installed path. Only exempt processes
+	// mapped to that exact image under this account.
+	tray := installedComponent{path: exe}
+	defer tray.close()
+	if err := tray.pin(); err != nil {
+		return err
+	}
+	return legacyProbe{target: exe, ready: &tray}.scan(nil)
 }
 
 func checkLegacyMarker(target string, installed processSet, marker windows.Handle, err error) error {
@@ -40,11 +70,11 @@ func checkLegacyMarker(target string, installed processSet, marker windows.Handl
 	case errors.Is(err, windows.ERROR_FILE_NOT_FOUND):
 		return nil
 	case err == nil:
-		err = scanLegacyTray(target, marker, installed)
+		err = legacyProbe{target: target, marker: marker}.scan(installed)
 	case errors.Is(err, windows.ERROR_ACCESS_DENIED):
 		// Another login's marker alone proves nothing about this user.
 		// A plausible local holder still blocks, but can never be closed.
-		err = scanLegacyTray(target, 0, nil)
+		err = legacyProbe{target: target}.scan(installed)
 	}
 	if err != nil {
 		return fmt.Errorf(

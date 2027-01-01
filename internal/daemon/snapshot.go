@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 )
 
 var errTooManySections = errors.New("more than 256 sections")
@@ -42,30 +44,47 @@ func sectionDigest(section Section) [32]byte {
 	return sum
 }
 
-func validateSnapshot(state *GameState) error {
-	if state.Sections == nil {
-		return errors.New("missing sections")
-	}
-	if len(state.Sections) > maxSnapshotSections {
-		return errTooManySections
-	}
+type parsedSnapshot struct {
+	*pb.PushSave
+	converted map[string]convertedSection
+}
+
+type convertedSection struct {
+	section *pb.GameSection
+	size    int // Canonical JSON bytes, including on a cache hit.
+}
+
+func validateSnapshot(state *GameState, converted map[string]convertedSection) error {
 	total := 0
 	for name, section := range state.Sections {
-		if strings.TrimSpace(name) == "" || !utf8.ValidString(name) || !utf8.ValidString(section.Description) ||
-			section.Data.Kind() != '{' {
-			return errors.New("invalid section")
+		entry := converted[name]
+		if entry.section == nil {
+			size, err := sectionSize(name, section)
+			if err != nil {
+				return err
+			}
+			entry.size = size
+			converted[name] = entry
 		}
-		// JS measures UTF-8 JSON.stringify(data) after protobuf decoding.
-		// RFC 8785 uses the same double precision and string escaping rules.
-		// Property order cannot change byte count. Never mutate parser data.
-		data := section.Data.Clone()
-		if err := data.Canonicalize(jsontext.ReorderRawObjects(false)); err != nil {
-			return fmt.Errorf("invalid section JSON: %w", err)
-		}
-		total += len(data)
+		total += entry.size
 		if total > maxSnapshotData {
 			return errDataTooLarge
 		}
 	}
 	return nil
+}
+
+func sectionSize(name string, section Section) (int, error) {
+	if strings.TrimSpace(name) == "" || !utf8.ValidString(name) || !utf8.ValidString(section.Description) ||
+		section.Data.Kind() != '{' {
+		return 0, errors.New("invalid section")
+	}
+	// JS measures UTF-8 JSON.stringify(data) after protobuf decoding.
+	// RFC 8785 uses the same double precision and string escaping rules.
+	// Property order cannot change byte count. Never mutate parser data.
+	data := section.Data.Clone()
+	if err := data.Canonicalize(jsontext.ReorderRawObjects(false)); err != nil {
+		return 0, fmt.Errorf("invalid section JSON: %w", err)
+	}
+	return len(data), nil
 }

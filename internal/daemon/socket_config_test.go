@@ -188,9 +188,12 @@ func (d *Daemon) handleConfigUpdate(ctx context.Context, update *pb.ConfigUpdate
 func (d *Daemon) storeGameCfg(gameID string, cfg GameConfig) {
 	d.mu.RLock()
 	next := maps.Clone(d.cfg.Games)
+	generation := d.enrollmentGeneration
 	d.mu.RUnlock()
 	next[gameID] = cfg
-	d.commitEnrollment(context.Background(), d.socketSession(), next, nil)
+	d.commitEnrollment(context.Background(), &pathCommand{
+		session: d.socketSession(), generation: generation, next: next,
+	})
 }
 
 func TestReplyAfterSocketReplacement(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -60,7 +61,7 @@ func Execute(version, serverURL, installURL, appName, statusPort, frontendURL st
 	root.AddCommand(buildServiceCommand("install", "Install the daemon as an OS service", svcCfg))
 	root.AddCommand(buildUninstallCommand(svcCfg))
 	root.AddCommand(buildServiceCommand("start", "Start the daemon OS service", svcCfg))
-	root.AddCommand(buildStopCommand(statusPort))
+	root.AddCommand(buildStopCommand(svcCfg, statusPort))
 	root.AddCommand(buildRepairCommand(appName, statusPort))
 	root.AddCommand(buildUpdatePluginsCommand(appName, statusPort))
 	root.AddCommand(buildSetupCommand(serverURL, appName, statusPort, version))
@@ -185,7 +186,8 @@ func buildUpdatePluginsCommand(appName, statusPort string) *cobra.Command {
 			if err != nil {
 				advice := "Check the daemon connection and retry the plugin update."
 				if resp != nil && len(resp.Failed) > 0 {
-					advice = "Failed: " + strings.Join(resp.Failed, ", ") + ". Retry the plugin update."
+					fmt.Fprintf(cmd.OutOrStdout(), "Failed: %s\n", strings.Join(resp.Failed, ", "))
+					advice = "Check network and disk access, then retry the plugin update."
 				}
 				return &commandError{advice, err}
 			}
@@ -199,14 +201,28 @@ func buildUpdatePluginsCommand(appName, statusPort string) *cobra.Command {
 	}
 }
 
-// buildStopCommand creates a cobra command that stops the daemon via the
-// local API /shutdown endpoint (cross-platform, no platform-specific stop).
-func buildStopCommand(statusPort string) *cobra.Command {
+func buildStopCommand(cfg svcmgr.Config, statusPort string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "Stop the running daemon via local API",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			client := localapi.NewClient("http://localhost:" + statusPort)
+		Short: "Stop the running daemon",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			message := "Daemon shutdown requested"
+			// A synchronous systemd stop job waits for the service cgroup
+			// and suppresses Restart=always across daemon handoffs.
+			if runtime.GOOS == osLinux {
+				err := svcmgr.Control(cfg, "stop")
+				if err == nil {
+					fmt.Fprintln(cmd.OutOrStdout(), "Daemon stopped")
+					return nil
+				}
+				if !errors.Is(err, svcmgr.ErrNoUserUnit) {
+					return fmt.Errorf("stop service: %w", err)
+				}
+			}
+			client, err := profileClient(cfg.AppName, statusPort)
+			if err != nil {
+				return err
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -215,7 +231,7 @@ func buildStopCommand(statusPort string) *cobra.Command {
 				return fmt.Errorf("stop daemon: %w", err)
 			}
 
-			fmt.Println("Daemon stopped")
+			fmt.Fprintln(cmd.OutOrStdout(), message)
 
 			return nil
 		},

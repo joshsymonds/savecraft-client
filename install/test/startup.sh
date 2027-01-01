@@ -25,56 +25,77 @@ openssl genpkey -algorithm ED25519 -out "$root/key"
 openssl pkeyutl -sign -rawin -inkey "$root/key" -in "$binary" -out "$binary.sig"
 SAVECRAFT_ED25519_PUBKEY=$(openssl pkey -in "$root/key" -pubout -outform DER | base64)
 export SAVECRAFT_ED25519_PUBKEY
+export UNIT_ID=0123456789abcdef0123456789abcdef FOREIGN_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 cat >"$root/systemctl" <<'STUB'
 #!/usr/bin/env bash
 touch "$HOME/service-called"
-[[ "$*" == "--user restart savecraft-daemon.service" && $SCENARIO != start_error ]]
-STUB
-cat >"$root/curl" <<'STUB'
-#!/usr/bin/env bash
-case "${!#}" in
- file://*)
-   if [[ -f "$HOME/incoming" ]]; then
-     flock -n "$XDG_CONFIG_HOME/savecraft" mv "$HOME/incoming" "$XDG_CONFIG_HOME/savecraft/env" || exit 8
-   fi
-   exec "$REAL_CURL" "$@";;
- */boot)
-   [[ ! -f "$HOME/deadline" ]] || exit 7
-   touch "$HOME/polled"
-   [[ ${!#} == http://localhost:19190/boot ]] || exit 9
-   case $SCENARIO in
-    registered) echo '{"version":"v2","state":"registered","linked":false}';;
-    old) echo '{"version":"v1","state":"running","linked":true}';;
-    error) echo '{"version":"v2","state":"error"}';;
-    linked) echo '{"version":"v2","state":"running","linked":true}';;
-    *) echo '{"version":"v2","state":"running","linked":false}';;
-   esac
-   echo 200;;
- */link)
-   touch "$HOME/polled"
-   if [[ $SCENARIO == disconnected ]]; then exit 7; fi
-   if [[ $SCENARIO == delayed ]]; then
-    if [[ ! -f "$HOME/once" ]]; then
-     touch "$HOME/once"
-     echo '{"linkCode":"OLD","linkUrl":"https://example.org/link/OLD","expiresAt":"2000-01-01T00:00:00Z"}'
-    elif [[ ! -f "$HOME/twice" ]]; then
-     touch "$HOME/twice"
-     printf '{}\n503\n'
-     exit
-    else
-     echo '{"linkCode":"NEW","linkUrl":"https://example.org/link/NEW","expiresAt":"2099-01-01T00:00:00Z"}'
-    fi
-    echo 200
-   else printf '{}\n404\n'; fi;;
- *) touch "$HOME/unexpected"; exit 1;;
+case "$*" in
+    "--user restart savecraft-daemon.service") [[ $SCENARIO != start_error ]] ;;
+    "--user show -p InvocationID --value savecraft-daemon.service") echo "$UNIT_ID" ;;
+    *) exit 1 ;;
 esac
 STUB
-REAL_CURL=$(PATH=${PATH#*:} command -v curl)
-export REAL_CURL
-printf '#!/bin/sh\nexit 0\n' >"$root/sleep"
-chmod +x "$root"/{systemctl,curl,sleep}
+chmod +x "$root/systemctl"
+
+# The installer's command substitutions run in subshells. Record their order
+# with builtins instead of launching a script and touch for every request.
+sleep() {
+    printf s >>"$HOME/polled"
+    if [[ $SCENARIO == deadline ]]; then SECONDS=$((SECONDS + 31)); fi
+}
+
+reply() {
+    local id=${3:-$UNIT_ID}
+    if [[ $SCENARIO == foreign_* ]]; then id=$FOREIGN_ID; fi
+    printf 'HTTP/1.1 %s Fixture\r\n' "$1"
+    if [[ $SCENARIO != legacy_daemon ]]; then printf 'X-Savecraft-Invocation: %s\r\n' "$id"; fi
+    printf '\r\n%s\n' "$2"
+}
+
+curl() {
+    case ${!#} in
+        file://*)
+            if [[ -f "$HOME/incoming" ]]; then
+                flock -n "$XDG_CONFIG_HOME/savecraft" mv "$HOME/incoming" "$XDG_CONFIG_HOME/savecraft/env" || return 8
+            fi
+            command curl -q "$@"
+            ;;
+        http://localhost:19190/boot)
+            printf b >>"$HOME/polled"
+            case $SCENARIO in
+                registered) reply 200 '{"version":"v2","state":"registered","linked":false}' ;;
+                old) reply 200 '{"version":"v1","state":"running","linked":true}' ;;
+                error) reply 200 '{"version":"v2","state":"error"}' ;;
+                linked | foreign_linked | legacy_daemon) reply 200 '{"version":"v2","state":"running","linked":true}' ;;
+                *) reply 200 '{"version":"v2","state":"running","linked":false}' ;;
+            esac
+            ;;
+        http://localhost:19190/link)
+            printf l >>"$HOME/polled"
+            case $SCENARIO in
+                disconnected) return 7 ;;
+                foreign_pending | switched_pending) reply 503 '{}' "$FOREIGN_ID" ;;
+                switched_offer) reply 200 '{"linkCode":"OTHER","linkUrl":"https://example.org/link/OTHER","expiresAt":"2099-01-01T00:00:00Z"}' "$FOREIGN_ID" ;;
+                delayed)
+                    case $(<"$HOME/polled") in
+                        bl) reply 200 '{"linkCode":"OLD","linkUrl":"https://example.org/link/OLD","expiresAt":"2000-01-01T00:00:00Z"}' ;;
+                        blsbl) reply 503 '{}' ;;
+                        *) reply 200 '{"linkCode":"NEW","linkUrl":"https://example.org/link/NEW","expiresAt":"2099-01-01T00:00:00Z"}' ;;
+                    esac
+                    ;;
+                *) reply 404 '{}' ;;
+            esac
+            ;;
+        *)
+            : >"$HOME/unexpected"
+            return 1
+            ;;
+    esac
+}
+export -f curl sleep reply
 envfile=$XDG_CONFIG_HOME/savecraft/env
 export SCENARIO=linked
+bash "$(dirname "$0")/xdg.sh" "$installer" "$root"
 # Single dots and repeated separators in roots must not turn the default plugin path into an invalid override.
 env -u SAVECRAFT_CACHE_DIR HOME="$HOME/" XDG_CONFIG_HOME="$HOME//settings/" \
     XDG_CACHE_HOME="$HOME/././/cache/./" XDG_DATA_HOME="$HOME//data/" \
@@ -193,15 +214,11 @@ printf '  SAVECRAFT_STATUS_PORT=19190\r\n' >>"$envfile"
 cp "$envfile" "$root/original"
 chmod 644 "$legacy" "$envfile"
 chmod 755 "${envfile%/*}"
-# Advance the shell clock past the deadline between pending and the next poll.
-cat >"$root/clock" <<'CLOCK'
-sleep() { SECONDS=$((SECONDS + 31)); touch "$HOME/deadline"; }
-CLOCK
-SCENARIO=pending BASH_ENV="$root/clock" bash "$installer" >"$root/log" 2>&1
-[[ -f "$HOME/deadline" ]]
-grep -qi pending "$root/log"
-rm "$HOME/deadline"
-for SCENARIO in linked delayed pending disconnected registered old error install_error start_error; do
+# A complete run has 15 boot/link pairs separated by 14 sleeps.
+full=$(printf 'bls%.0s' {1..14})bl
+for SCENARIO in linked delayed deadline pending disconnected registered old error install_error start_error \
+    foreign_linked foreign_pending legacy_daemon switched_pending switched_offer; do
+    : >"$HOME/polled"
     status=0
     bash "$installer" >"$root/log" 2>&1 || status=$?
     cat "$root/log"
@@ -214,9 +231,21 @@ for SCENARIO in linked delayed pending disconnected registered old error install
     [[ ! -e "$HOME/unexpected" && $(stat -c %a "$legacy") == 600 ]]
     case $SCENARIO in
         linked) [[ $status == 0 ]] && grep -q 'already linked' "$root/log" || exit 1 ;;
-        delayed) [[ $status == 0 ]] && grep -q '/link/NEW' "$root/log" || exit 1 ;;
-        pending) [[ $status == 0 ]] && grep -qi pending "$root/log" || exit 1 ;;
-        *) [[ $status != 0 ]] ;;
+        delayed)
+            [[ $status == 0 && $(<"$HOME/polled") == blsblsbl ]]
+            grep -q '/link/NEW' "$root/log"
+            if grep -q OLD "$root/log"; then exit 1; fi
+            ;;
+        pending | deadline) [[ $status == 0 ]] && grep -qi pending "$root/log" || exit 1 ;;
+        *)
+            [[ $status != 0 ]]
+            if grep -Eq 'Account confirmation pending|/link/OTHER' "$root/log"; then exit 1; fi
+            ;;
+    esac
+    case $SCENARIO in
+        deadline) [[ $(<"$HOME/polled") == bls ]] ;;
+        pending | disconnected | registered | switched_*) [[ $(<"$HOME/polled") == "$full" ]] ;;
+        old | foreign_* | legacy_daemon) [[ $(<"$HOME/polled") == "${full//l/}" ]] ;;
     esac
     if [[ $SCENARIO != linked ]]; then ! grep -q 'already linked' "$root/log" || exit 1; fi
 done
@@ -226,18 +255,21 @@ mkdir "$root/tools"
 for tool in bash stat uname flock mkdir chmod mktemp rm mv openssl sed tail touch cat grep; do
     ln -s "$(command -v "$tool")" "$root/tools/$tool"
 done
-cat >"$root/tools/wget" <<'STUB'
-#!/usr/bin/env bash
-case "${!#}" in
-    file://*) cat "${4#file://}" >"$3" ;;
-    */boot) echo '{"version":"v2","state":"running","linked":true}' ;;
-    *) exit 1 ;;
-esac
-STUB
-chmod +x "$root/tools/wget"
 ln -s "$root/systemctl" "$root/tools/systemctl"
-SCENARIO=linked PATH="$root/tools" bash "$installer" >"$root/log"
-grep -q 'already linked' "$root/log"
+wget() {
+    case ${!#} in
+        file://*) cat "${4#file://}" >"$3" ;;
+        */boot) reply 200 '{"version":"v2","state":"running","linked":true}' ;;
+        *) return 1 ;;
+    esac
+}
+(
+    unset -f curl
+    export -f wget
+    SCENARIO=linked PATH="$root/tools" bash "$installer" >"$root/log"
+    grep -q 'already linked' "$root/log"
+    if SCENARIO=foreign_linked PATH="$root/tools" bash "$installer" >"$root/log" 2>&1; then exit 1; fi
+)
 
 # Refuse a redirected or unrelated cache before creating anything in it.
 mkdir -p "$HOME/Documents/Taxes" "$HOME/Documents/Photos"

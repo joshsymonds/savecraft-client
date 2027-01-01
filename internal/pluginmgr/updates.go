@@ -2,7 +2,6 @@ package pluginmgr
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +9,21 @@ import (
 	"os"
 	"path/filepath"
 )
+
+type enrollmentKey struct{}
+
+// Enrollment ties retry demand to the current daemon configuration. An
+// unchanged parser can satisfy a failed readiness check without an activation.
+type Enrollment struct {
+	Enabled func(string) bool
+	Ready   func(string)
+}
+
+// WithEnrollment scopes a check to the daemon's live retry requests. Installed
+// plugins still receive updates regardless of enrollment.
+func WithEnrollment(ctx context.Context, enrollment Enrollment) context.Context {
+	return context.WithValue(ctx, enrollmentKey{}, enrollment)
+}
 
 // CheckForUpdates returns every successful activation, even if another
 // game fails. The caller must process successes before handling the error.
@@ -37,7 +51,12 @@ func (m *Manager) checkRegistryPlugins(ctx context.Context, failures *UpdateErro
 		return nil
 	}
 	var updated []Activation
+	enrollment, scoped := ctx.Value(enrollmentKey{}).(Enrollment)
 	for id := range m.pending {
+		if scoped && enrollment.Enabled != nil && !enrollment.Enabled(id) {
+			delete(m.pending, id)
+			continue
+		}
 		if _, available := m.manifest[id]; !available && m.localOverride(id) == "" {
 			failures.add(id, fmt.Errorf("requested plugin %s unavailable", id))
 		}
@@ -57,6 +76,8 @@ func (m *Manager) checkRegistryPlugins(ctx context.Context, failures *UpdateErro
 		}
 		if changed {
 			updated = append(updated, Activation{GameID: id, Version: info.Version})
+		} else if _, loaded := m.active[id]; loaded && enrollment.Ready != nil {
+			enrollment.Ready(id)
 		}
 	}
 	return updated
@@ -123,14 +144,16 @@ func (m *Manager) checkLocalPlugins(ctx context.Context, failures *UpdateError) 
 			failures.add(id, readErr)
 			continue
 		}
-		if m.localHashes[id] == fmt.Sprintf("%x", sha256.Sum256(wasm)) {
-			continue
-		}
+		previous := m.localHashes[id]
 		if loadErr := m.loadFromLocal(ctx, id, path, wasm); loadErr != nil {
 			failures.add(id, loadErr)
 			continue
 		}
-		updated = append(updated, Activation{GameID: id})
+		if previous != m.localHashes[id] {
+			updated = append(updated, Activation{GameID: id})
+		} else if enrollment, ok := ctx.Value(enrollmentKey{}).(Enrollment); ok && enrollment.Ready != nil {
+			enrollment.Ready(id)
+		}
 	}
 	return updated
 }

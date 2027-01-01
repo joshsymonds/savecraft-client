@@ -14,6 +14,30 @@ import (
 	"strings"
 )
 
+const cacheDirKey = "SAVECRAFT_CACHE_DIR"
+
+// Decode the single-line path and port settings shared with install.sh.
+// Only double-quoted Linux cache paths use systemd EnvironmentFile escapes.
+func decodeSetting(key, value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) < 2 || (value[0] != '"' && value[0] != '\'') || value[0] != value[len(value)-1] {
+		return value
+	}
+	inner := value[1 : len(value)-1]
+	if runtime.GOOS == "linux" && key == cacheDirKey && value[0] == '"' {
+		return strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\$`, `$`, "\\`", "`").Replace(inner)
+	}
+	return inner
+}
+
+func encodeSetting(key, value string) string {
+	if runtime.GOOS == "linux" && key == cacheDirKey &&
+		(strings.TrimSpace(value) != value || strings.ContainsAny(value, `\"`)) {
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
+	}
+	return value
+}
+
 // Read parses a KEY=VALUE file into a map. Comments (lines starting with #)
 // and blank lines are skipped. Returns an empty map if the file does not exist.
 func Read(path string) (map[string]string, error) {
@@ -43,11 +67,8 @@ func Read(path string) (map[string]string, error) {
 
 		// Match the installer for path and port assignments. Preserve
 		// unrelated values verbatim across credential rewrites.
-		if key == "SAVECRAFT_CACHE_DIR" || key == "SAVECRAFT_STATUS_PORT" {
-			value = strings.TrimSpace(value)
-			if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[0] == value[len(value)-1] {
-				value = value[1 : len(value)-1]
-			}
+		if key == cacheDirKey || key == "SAVECRAFT_STATUS_PORT" {
+			value = decodeSetting(key, value)
 		}
 		vars[key] = value
 	}
@@ -132,7 +153,7 @@ func Write(path string, vars map[string]string) error {
 	for _, key := range keys {
 		builder.WriteString(key)
 		builder.WriteByte('=')
-		builder.WriteString(vars[key])
+		builder.WriteString(encodeSetting(key, vars[key]))
 		builder.WriteByte('\n')
 	}
 

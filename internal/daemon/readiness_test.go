@@ -246,7 +246,7 @@ func TestRemovalDuringConfigLookup(t *testing.T) {
 				f.d.fs = tree
 				go func() { _ = f.d.eventLoop(t.Context()) }()
 				cmd := enrollmentCommand("/saves/d2r")
-				cmd.GetConfigUpdate().Games["other"] = &pb.GameConfig{SavePath: "/saves/d2r/*"}
+				cmd.GetConfigUpdate().Games["other"] = &pb.GameConfig{Enabled: true, SavePath: "/saves/d2r/*"}
 				sendPluginCommand(t, f.ws, cmd)
 				synctest.Wait()
 				select {

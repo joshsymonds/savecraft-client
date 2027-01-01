@@ -9,8 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/spf13/cobra"
 
@@ -70,39 +70,57 @@ func TestActivationDoesNotStopStartingReplacement(t *testing.T) {
 	}
 }
 
-func TestSupervisorReplacesDaemonBetweenMutexSamples(t *testing.T) {
-	var stops, probes atomic.Int32
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/boot":
-			switch probes.Add(1) {
-			case 1:
-				fmt.Fprint(w, `{"state":"starting"}`)
-			case 3:
-				if stops.Load() != 1 {
-					t.Error("replacement started before stale registration was stopped")
-				}
-				fmt.Fprint(w, `{"state":"starting"}`)
-			case 2:
-				fmt.Fprint(w, `{"state":"running","registrationId":"previous"}`)
-			default:
-				fmt.Fprint(w, `{"state":"running","registrationId":"current"}`)
-			}
-		case "/shutdown":
-			if probes.Load() != 2 || stops.Add(1) != 1 {
-				t.Error("shutdown must target the identified previous registration exactly once")
-				http.Error(w, "wrong generation", http.StatusConflict)
-				return
-			}
-			fmt.Fprint(w, `{"ok":true}`)
+type supervisedDaemon struct {
+	boot               localapi.BootResponse
+	stops              int
+	replacedBeforeStop bool
+	observedCurrent    bool
+}
+
+func (d *supervisedDaemon) Boot(context.Context) (*localapi.BootResponse, error) {
+	sample := d.boot
+	d.observedCurrent = sample.Generation == "current"
+	if sample.State == localapi.StateStarting {
+		d.boot.State = localapi.StateRunning
+		d.boot.Generation = "previous"
+		if d.stops != 0 {
+			d.boot.Generation = "current"
 		}
-	}))
-	defer api.Close()
-	present := func() (bool, error) { return true, nil }
-	active, err := awaitActivation(t.Context(), localapi.NewClient(api.URL), "current", present)
-	if err != nil || !active || stops.Load() != 1 || probes.Load() != 4 {
-		t.Fatalf("active %v, stops %d, probes %d, error %v", active, stops.Load(), probes.Load(), err)
 	}
+	return &sample, nil
+}
+
+func (d *supervisedDaemon) Retire(_ context.Context, generation string) error {
+	if generation != "previous" || d.boot.Generation != generation || d.stops != 0 {
+		return errors.New("shutdown must target the identified previous registration exactly once")
+	}
+	if d.replacedBeforeStop {
+		d.boot.Generation = "current"
+		return localapi.ErrRegistrationChanged
+	}
+	d.stops++
+	d.boot = localapi.BootResponse{State: localapi.StateStarting}
+	return nil
+}
+
+func TestSupervisorReplacesDaemonBetweenMutexSamples(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, before := range []bool{false, true} {
+			daemon := &supervisedDaemon{
+				boot:               localapi.BootResponse{State: localapi.StateStarting},
+				replacedBeforeStop: before,
+			}
+			present := func() (bool, error) { return true, nil }
+			active, err := awaitActivation(t.Context(), daemon, "current", present)
+			wantStops := 1
+			if before {
+				wantStops = 0
+			}
+			if err != nil || !active || daemon.stops != wantStops || !daemon.observedCurrent {
+				t.Fatalf("active %v, daemon %+v, error %v", active, daemon, err)
+			}
+		}
+	})
 }
 
 func TestWindowsLoginReloadsReplacedRegistration(t *testing.T) {

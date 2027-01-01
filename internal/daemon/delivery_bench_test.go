@@ -210,14 +210,24 @@ func BenchmarkDeliveryControlDelay(b *testing.B) {
 		}
 		ws.signalConnected()
 		wait(fs.start)
-		// Drain the announcement before timing the response.
-		select {
-		case data := <-socket.frames:
-			if msg, err := decodeProto(data); err != nil || msg.GetSourceOnline() == nil {
+		// A heartbeat can queue while the previous inventory finishes.
+		for {
+			select {
+			case data := <-socket.frames:
+				msg, err := decodeProto(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if msg.GetSourceHeartbeat() != nil {
+					continue
+				}
+				if msg.GetSourceOnline() == nil {
+					b.Fatalf("expected SourceOnline, got %T", msg.Payload)
+				}
+			case <-watchdog.C:
 				b.Fatal("missing announcement")
 			}
-		case <-watchdog.C:
-			b.Fatal("missing announcement")
+			break
 		}
 		b.StartTimer()
 		ws.receive(cmd)
@@ -246,6 +256,15 @@ func BenchmarkDeliveryControlDelay(b *testing.B) {
 }
 
 func BenchmarkDeliveryCompare(b *testing.B) {
+	benchmarkDeliveryCompare(b, false)
+}
+
+func BenchmarkDeliveryCompareMixed(b *testing.B) {
+	benchmarkDeliveryCompare(b, true)
+}
+
+func benchmarkDeliveryCompare(b *testing.B, mixed bool) {
+	b.Helper()
 	ws := newFakeWSClient()
 	ws.isConnected = true
 	runner := d2rRunner()
@@ -258,19 +277,31 @@ func BenchmarkDeliveryCompare(b *testing.B) {
 	runner.results["d2r"] = state
 	d.parseAndPush(b.Context(), "d2r", path, "A.d2s", []byte("first"), true)
 	confirmDelivery(b, d, ws, 0)
-	// The parser output stays identical, but each raw edit needs a fresh
+	// Even when the output stays identical, each raw edit needs a fresh
 	// authoritative push. Include the write and a matching storage receipt,
 	// excluding only the fixture's large wire decode.
 	ws.sent = nil
 	i := 0
+	overview := state.Sections["overview"]
+	levels := []jsontext.Value{jsontext.Value(`{"level":90}`), overview.Data}
+	inventory := d.convertedSections["inventory"].section
+	conversions := 0
 	b.ReportAllocs()
 	for b.Loop() {
+		if mixed {
+			overview.Data = levels[i%2]
+			state.Sections["overview"] = overview
+		}
 		runner.calls = runner.calls[:0]
 		ws.sent = ws.sent[:0]
 		d.parseAndPush(b.Context(), "d2r", path, "A.d2s", []byte(fmt.Sprint(i)), true)
 		pending := d.pending[gamePath{"d2r", path}]
 		if len(ws.sent) != 1 || pending == nil || pending.id == "" {
 			b.Fatal("edit did not send a new attempt")
+		}
+		if next := d.convertedSections["inventory"].section; next != inventory {
+			conversions++
+			inventory = next
 		}
 		id := pending.id
 		d.handlePushSaveResult(b.Context(), &pb.PushSaveResult{
@@ -281,6 +312,7 @@ func BenchmarkDeliveryCompare(b *testing.B) {
 		})
 		i++
 	}
+	b.ReportMetric(float64(conversions)/float64(b.N), "inventory-conversions/op")
 	p := ws.sentProto("pushSave", 0).GetPushSave()
 	if len(p.GetSections()) != len(state.Sections) || d.pending[gamePath{"d2r", path}] != nil {
 		b.Fatal("incomplete or unconfirmed edit")

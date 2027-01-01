@@ -50,9 +50,14 @@ func startSetupDaemon(
 
 const retireAdvice = "Credentials saved. Please exit the old daemon and rerun setup."
 
+type activationClient interface {
+	Boot(context.Context) (*localapi.BootResponse, error)
+	Retire(context.Context, string) error
+}
+
 // A previous setup may have saved the new identity but failed to stop
 // the old daemon. Compare the running profile on every such retry.
-func shutdownStaleDaemon(ctx context.Context, client *localapi.Client, generation string) (bool, error) {
+func shutdownStaleDaemon(ctx context.Context, client activationClient, generation string) (bool, error) {
 	boot, err := client.Boot(ctx)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errIdentifying, err)
@@ -63,7 +68,10 @@ func shutdownStaleDaemon(ctx context.Context, client *localapi.Client, generatio
 	if boot.Generation == "" && (boot.State == localapi.StateStarting || boot.State == localapi.StateRegistering) {
 		return false, errIdentifying
 	}
-	if err := client.Shutdown(ctx); err != nil {
+	if err := client.Retire(ctx, boot.Generation); err != nil {
+		if errors.Is(err, localapi.ErrRegistrationChanged) {
+			return false, errIdentifying
+		}
 		return false, fmt.Errorf("request shutdown: %w", err)
 	}
 	return true, nil
@@ -75,7 +83,7 @@ var errIdentifying = errors.New("waiting for daemon identity")
 // requested, only observe. Never send a second stop to a replacement.
 func awaitActivation(
 	ctx context.Context,
-	client *localapi.Client,
+	client activationClient,
 	generation string,
 	running func() (bool, error),
 ) (bool, error) {
@@ -110,7 +118,7 @@ func awaitActivation(
 	}
 }
 
-func hasGeneration(ctx context.Context, client *localapi.Client, generation string) bool {
+func hasGeneration(ctx context.Context, client activationClient, generation string) bool {
 	boot, err := client.Boot(ctx)
 	return err == nil && boot.Generation == generation
 }

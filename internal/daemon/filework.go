@@ -160,8 +160,12 @@ func (d *Daemon) processFile(ctx context.Context, job fileJob) {
 	if !job.directory {
 		root = filepath.Dir(job.path)
 	}
-	if err := d.checkRootResolution(root); err != nil {
-		d.jobFailure(ctx, job, err)
+	var rootErr error
+	if !waitFileIO(ctx, func() { rootErr = d.checkRootResolution(root) }) {
+		return
+	}
+	if rootErr != nil {
+		d.jobFailure(ctx, job, rootErr)
 		return
 	}
 	if job.directory {
@@ -179,28 +183,41 @@ func (d *Daemon) processFile(ctx context.Context, job fileJob) {
 	d.parseAndPush(ctx, job.game, job.path, filepath.Base(job.path), nil, job.quiet, job.generation)
 }
 
-// ReadDir cannot be interrupted. Only the metadata walk may outlive
-// shutdown. The single worker waits for it before starting any other work.
-func (d *Daemon) jobMembers(ctx context.Context, job fileJob) ([]string, error) {
-	var paths []string
-	var err error
+// Filesystem calls on a stalled volume can outlive shutdown. The worker
+// waits for each phase before starting another. On cancellation the phase
+// retains exclusive ownership of its results, including any read buffer.
+func waitFileIO(ctx context.Context, work func()) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		paths, err = d.listMembers(ctx, job.path, job.members, job.exclude)
+		work()
 	}()
 	select {
 	case <-ctx.Done():
-		return nil, fmt.Errorf("directory walk canceled: %w", ctx.Err())
+		return false
 	case <-done:
-		return paths, err
+		return ctx.Err() == nil
 	}
+}
+
+func (d *Daemon) jobMembers(ctx context.Context, job fileJob) ([]string, error) {
+	var paths []string
+	var err error
+	if !waitFileIO(ctx, func() {
+		paths, err = d.listMembers(ctx, job.path, job.members, job.exclude)
+	}) {
+		return nil, fmt.Errorf("directory walk canceled: %w", ctx.Err())
+	}
+	return paths, err
 }
 
 func (d *Daemon) checkRootResolution(root string) error {
 	resolved, err := d.fs.EvalSymlinks(root)
 	if err != nil {
-		return fmt.Errorf("resolve save root: %w", err)
+		return &operationError{"resolve save root", err}
 	}
 	if filepath.Clean(root) != filepath.Clean(resolved) && !d.resolvedAllowed(resolved) {
 		return fs.ErrPermission

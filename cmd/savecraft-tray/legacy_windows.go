@@ -12,6 +12,7 @@ type legacyProbe struct {
 	target string
 	marker windows.Handle
 	user   *windows.SID
+	ready  *installedComponent
 }
 
 func forEachProcess(visit func(uint32, string) error) error {
@@ -39,7 +40,7 @@ func forEachProcess(visit func(uint32, string) error) error {
 
 // Legacy discovery can veto startup or maintenance. Only the MSI guard
 // can authorize a shutdown, using the verified installed image handles.
-func scanLegacyTray(target string, marker windows.Handle, installed processSet) error {
+func (probe legacyProbe) scan(installed processSet) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return fmt.Errorf("identify current user: %w", err)
@@ -50,7 +51,7 @@ func scanLegacyTray(target string, marker windows.Handle, installed processSet) 
 	if err != nil {
 		return err
 	}
-	probe := legacyProbe{target, marker, user.User.Sid}
+	probe.user = user.User.Sid
 	return forEachProcess(func(pid uint32, name string) error {
 		if installed[pid] != 0 {
 			return nil
@@ -91,6 +92,11 @@ func (p legacyProbe) inspect(pid uint32, name string, hasWindow bool) error {
 		return nil
 	}
 	image := windows.UTF16ToString(path[:size])
+	if p.ready != nil && componentName(image, p.target) {
+		if err := p.ready.inspect(pid, name, p.user); err != nil || p.ready.running[pid] != 0 {
+			return err
+		}
+	}
 	return p.checkImage(pid, process, image)
 }
 

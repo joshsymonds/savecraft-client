@@ -91,7 +91,14 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		return handleWindowsInstall(env);
 	}
 
-	const key = `daemon/${path}`;
+	let key = `daemon/${path}`;
+	const currentSetup = path === `${env.APP_NAME}-setup.exe`;
+	if (currentSetup) {
+		// Keep the public URL stable even if a delayed compatibility PUT
+		// overwrites the unversioned copy during cutover.
+		const release = await readJson<InstallerMetadata>(env.INSTALL, 'daemon/setup.json');
+		if (release) key = `daemon/v${release.version}/${path}`;
+	}
 	const obj = await env.INSTALL.get(key);
 	if (!obj) {
 		return new Response('Not found\n', { status: 404 });
@@ -103,6 +110,7 @@ async function handleDaemon(path: string, env: Env): Promise<Response> {
 		headers: {
 			'content-type': contentType,
 			'content-length': obj.size.toString(),
+			...((currentSetup || path === 'setup.json') && { 'cache-control': 'no-store' }),
 			...(path.endsWith(`${env.APP_NAME}-setup.exe`) && {
 				'content-disposition': `attachment; filename="${env.APP_NAME}-setup.exe"`,
 			}),

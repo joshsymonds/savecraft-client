@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -16,6 +18,7 @@ const daemonStartupFailed = "daemon startup failed"
 
 const (
 	repairPath         = "/repair"
+	retirePath         = "/retire"
 	usePostError       = "use POST"
 	pluginUpdateFailed = "plugin update failed"
 )
@@ -64,6 +67,7 @@ func NewServer(addr string, logger *slog.Logger) *Server {
 	server.mux.HandleFunc("/link", server.handleLink)
 	server.mux.HandleFunc("/logs", server.handleLogs)
 	server.mux.HandleFunc("/shutdown", server.handleShutdown)
+	server.mux.HandleFunc(retirePath, server.handleShutdown)
 	server.mux.HandleFunc("/restart", server.handleRestart)
 	server.mux.HandleFunc(repairPath, server.handleRepair)
 	server.mux.HandleFunc("/update-plugins", server.handleUpdatePlugins)
@@ -185,6 +189,15 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, body any) {
 	}
 }
 
+// The Linux installer matches both responses to the user unit it restarted.
+func setInvocationHeader(w http.ResponseWriter) {
+	if runtime.GOOS == "linux" {
+		if id := os.Getenv("INVOCATION_ID"); id != "" {
+			w.Header().Set("X-Savecraft-Invocation", id)
+		}
+	}
+}
+
 func (s *Server) handleBoot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -211,6 +224,7 @@ func (s *Server) handleBoot(w http.ResponseWriter, r *http.Request) {
 		resp.PendingVersion, resp.UpdateFailure = update()
 	}
 
+	setInvocationHeader(w)
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
@@ -379,6 +393,7 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
+	setInvocationHeader(w)
 	s.writeJSON(w, status, resp)
 }
 
@@ -411,8 +426,19 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.RLock()
 	fn := s.shutdownFn
+	generation, state := s.generation, s.state
 	s.mu.RUnlock()
 
+	if r.URL.Path == retirePath {
+		// An empty ID can identify a running legacy registration, but also a
+		// replacement that hasn't loaded its registration yet.
+		expected := r.URL.Query()["registrationId"]
+		if len(expected) != 1 || expected[0] != generation ||
+			(generation == "" && (state == StateStarting || state == StateRegistering)) {
+			s.writeJSON(w, http.StatusPreconditionFailed, OKResponse{Error: "daemon registration changed"})
+			return
+		}
+	}
 	if fn == nil {
 		s.writeJSON(w, http.StatusServiceUnavailable, OKResponse{Error: "shutdown not available"})
 

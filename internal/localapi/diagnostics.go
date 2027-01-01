@@ -21,12 +21,20 @@ func DiagnosticVersion(version string) string {
 	return unknownValue
 }
 
+// Shared event names keep daemon logging and the diagnostic allowlist in sync.
+const (
+	daemonStartingEvent   = "daemon starting"
+	daemonShutdownEvent   = "daemon shutting down"
+	ComponentUpdateFailed = "component update failed"
+	SaveRejected          = "save rejected"
+)
+
 // Only recognized, literal event names may reach a diagnostic sink. Unknown
 // messages include stdlib log.Printf output, which may be entirely user data.
 // Derive advice locally even for legacy /logs responses.
 func diagnosticEvent(message string) (event, component, recovery string) {
 	switch message {
-	case "starting daemon", "daemon starting", "daemon shutting down", "loaded config from cache",
+	case "starting daemon", daemonStartingEvent, daemonShutdownEvent, "loaded config from cache",
 		"failed to save config cache", "failed to get hostname", "config update received", "close runner",
 		"restart failed", daemonStartupFailed:
 		return message, "daemon", "Check configuration and restart the daemon."
@@ -52,7 +60,8 @@ func diagnosticEvent(message string) (event, component, recovery string) {
 		"section data is not a JSON object, skipping", "failed to unmarshal section data", "failed to convert section data to proto struct",
 		"failed to marshal section for hashing":
 		return message, "parser", "Let the game finish saving and check for plugin updates."
-	case "push acknowledged",
+	case SaveRejected,
+		"push acknowledged",
 		"pushing save data",
 		"save write failed",
 		"save data unchanged, skipping push",
@@ -65,7 +74,8 @@ func diagnosticEvent(message string) (event, component, recovery string) {
 		"directory-unit member unreadable, skipping", "directory-unit member exceeds size cap, skipping",
 		"failed to build directory-unit archive", "watcher remove failed", "fsnotify error", "close watcher":
 		return message, "watcher", "Check the configured save folder and read permissions."
-	case "daemon update available",
+	case ComponentUpdateFailed,
+		"daemon update available",
 		"daemon update failed",
 		"tray update failed",
 		"daemon update already in progress; ignoring duplicate request",
@@ -123,6 +133,22 @@ func UpdateDiagnostic(step string) (category, advice string) {
 	}
 }
 
+// Never forward a numeric enum value or untrusted text from an older daemon.
+func rejectionDiagnostic(reason string) (category, advice string) {
+	switch reason {
+	case "PUSH_SAVE_ERROR_TOO_LARGE":
+		return reason, "Check the save size and plugin output."
+	case "PUSH_SAVE_ERROR_TOO_MANY_SECTIONS":
+		return reason, "Check the number of sections produced by the plugin."
+	case "PUSH_SAVE_ERROR_INVALID_INPUT":
+		return reason, "Check for plugin updates and retry the save."
+	case "PUSH_SAVE_ERROR_SAVE_REMOVED":
+		return reason, "Restore the removed save on the dashboard to resume uploads."
+	default:
+		return unknownValue, "Check the save on the dashboard and check for plugin updates."
+	}
+}
+
 func parseCategory(value string) string {
 	switch value {
 	case "corrupt_file", "resource_limit", "unsupported_version":
@@ -166,7 +192,7 @@ func (h *diagnosticHandler) Handle(ctx context.Context, raw slog.Record) error {
 			case "error_type":
 				category = attr.Value.String()
 			case "version":
-				if version == "" && raw.Message == "daemon starting" {
+				if version == "" && raw.Message == daemonStartingEvent {
 					version = DiagnosticVersion(attr.Value.String())
 				}
 			}
@@ -194,6 +220,8 @@ func safeEntry(at time.Time, level slog.Level, msg, version, category string) Lo
 		attrs["version"] = version
 	}
 	switch event {
+	case SaveRejected:
+		attrs["error_type"], recovery = rejectionDiagnostic(category)
 	case "plugin parse failed":
 		attrs["error_type"] = parseCategory(category)
 	case "daemon update failed", "tray update failed":

@@ -17,13 +17,14 @@ import (
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/manifest"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
 const (
 	defaultUpdateTimeout = 120 * time.Second
-	maxManifestBytes     = 1 << 20
+	maxManifestBytes     = updatefile.MaxManifestBytes
 	maxComponentBytes    = 128 << 20
 )
 
@@ -51,6 +52,7 @@ type HTTPUpdater struct {
 	cacheDir       string
 	client         *http.Client
 	trayPath       string
+	checkedDaemon  daemon.UpdateInfo
 	checkedTray    daemon.UpdateInfo
 	activateTray   func(context.Context, string) error
 	restart        *Restart
@@ -132,6 +134,7 @@ func (u *HTTPUpdater) selectComponents(
 	release := parsed.Version
 	if hasDaemon && version.IsNewer(release, currentVersion) && version.IsNewer(release, u.currentVersion) {
 		daemonInfo.Version = release
+		u.checkedDaemon = daemonInfo
 		result.Daemon = &daemonInfo
 	}
 	trayInfo.Version = release
@@ -227,11 +230,11 @@ func (u *HTTPUpdater) validateComponent(info *daemon.UpdateInfo, tray bool) erro
 	return nil
 }
 
-// SetRestart keeps the daemon stage reserved across the tray attempt,
+// SetRestart keeps the daemon target reserved across the tray attempt,
 // graceful shutdown and publication. Configure before starting checks.
 func (u *HTTPUpdater) SetRestart(r *Restart) { u.restart = r }
 
-// Apply stages a verified daemon for Restart.Prepare. A tray can finish
+// Apply reserves a verified daemon for Restart.Prepare. A tray can finish
 // independently, including when its daemon is already current.
 func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binaryPath string) error {
 	tray := u.trayPath != "" && binaryPath == u.trayPath
@@ -253,26 +256,43 @@ func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binary
 		if _, err = u.checkTrayFloor(info, u.currentVersion); err != nil {
 			return err
 		}
-	} else if live := installedVersion(binaryPath, "main.version="); live != "" && !version.IsNewer(info.Version, live) {
-		return fmt.Errorf("%w: daemon release no newer than installed %q", daemon.ErrUpdateVersion, live)
+		payload, downloadErr := u.downloadVerified(ctx, info)
+		if downloadErr != nil {
+			return downloadErr
+		}
+		return u.installTray(ctx, info, payload)
 	}
-	payload, err := u.downloadVerified(ctx, info)
+	staged, err := u.stageDaemon(ctx, info, binaryPath)
 	if err != nil {
 		return err
 	}
-	if tray {
-		return u.installTray(ctx, info, payload)
-	}
-	if _, err = stageBinary(bytes.NewReader(payload), binaryPath); err != nil {
-		return fmt.Errorf("%w: stage daemon: %w", daemon.ErrUpdateStorage, err)
-	}
 	if u.restart != nil {
-		if reserveErr := u.restart.reserveStage(binaryPath, unlock); reserveErr != nil {
+		if reserveErr := u.restart.reserveTarget(binaryPath, unlock, staged); reserveErr != nil {
 			return reserveErr
 		}
 		unlock = nil // Prepare or Finish releases the reservation.
 	}
 	return nil
+}
+
+// Another service may already have published this release. Only reuse the
+// live image when it matches the exact entry from the verified manifest.
+func (u *HTTPUpdater) stageDaemon(ctx context.Context, info *daemon.UpdateInfo, path string) (bool, error) {
+	live := installedVersion(path, "main.version=")
+	if live != "" && !version.IsNewer(info.Version, live) {
+		if live == info.Version && *info == u.checkedDaemon && matchesDigest(ctx, path, info.SHA256) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: daemon release no newer than installed %q", daemon.ErrUpdateVersion, live)
+	}
+	payload, err := u.downloadVerified(ctx, info)
+	if err != nil {
+		return false, err
+	}
+	if _, err = stageBinary(bytes.NewReader(payload), path); err != nil {
+		return false, fmt.Errorf("%w: stage daemon: %w", daemon.ErrUpdateStorage, err)
+	}
+	return true, nil
 }
 
 // A redirect can fail the origin check inside the HTTP client. Preserve

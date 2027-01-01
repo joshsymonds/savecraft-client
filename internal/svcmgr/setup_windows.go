@@ -152,8 +152,10 @@ func (install windowsInstall) checkSetup(
 		if action == "convert" {
 			marker = -1
 		}
+		// startupEntries already rejected conflicting commands. MSI writes
+		// missing Run values during conversion, upgrade and repair.
 		if featureState(product, "Main") != 3 || featureState(product, "SavecraftScopedRemovalV1") != marker ||
-			(!allowMissingResources(action) && len(install.present) != len(install.entries)) {
+			(action == "verify" && len(install.present) != len(install.entries)) {
 			return floors, errors.New("unexpected Windows Installer or startup registration")
 		}
 	}
@@ -175,13 +177,14 @@ func (install windowsInstall) checkImages(
 	if requireEmpty && len(install.present) != 0 {
 		return floors, errors.New("unregistered startup entries")
 	}
-	requireBoth := product != "" && !allowMissingResources(action)
+	requireDaemon := product != "" && !allowMissingResources(action)
 	for _, image := range []struct {
 		path, command string
 		required      bool
 	}{
-		{install.daemon, "savecraftd", requireBoth || (product == "" && len(install.present) != 0)},
-		{install.tray, "savecraft-tray", requireBoth},
+		{install.daemon, "savecraftd", requireDaemon || (product == "" && len(install.present) != 0)},
+		// A scoped upgrade has verified the registered tray destination.
+		{install.tray, trayCommand, requireDaemon && action != "install"},
 	} {
 		target, inspectErr := inspectFile(image.path)
 		if inspectErr != nil || (target.info != nil && requireEmpty) {
@@ -190,6 +193,11 @@ func (install windowsInstall) checkImages(
 		if target.info == nil {
 			if image.required {
 				return floors, errors.New("missing installed executable")
+			}
+			if image.command == trayCommand && incoming != "" {
+				if err := checkMissingTray(app, install.tray, incoming); err != nil {
+					return floors, err
+				}
 			}
 			continue
 		}

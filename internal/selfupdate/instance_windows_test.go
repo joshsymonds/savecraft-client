@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,18 +31,38 @@ func TestComponentRestartCleanup(t *testing.T) {
 	}
 	original := installedImageInfo(t, target)
 	seedPrevious(t, target+stageSuffix)
-	if err := os.Link(target, target+rollbackSuffix); err != nil {
+	runCleanupInstance(t, target)
+	assertHandoffClean(t, target)
+
+	if err := os.Mkdir(target+stageSuffix, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), target, "-test.run=^TestComponentRestartCleanup$")
-	cmd.Env = append(cmd.Environ(), fmt.Sprintf("SAVECRAFT_TEST_CLEANUP_INSTANCE=cleanup-%d", os.Getpid()))
-	if out, runErr := cmd.CombinedOutput(); runErr != nil {
-		t.Fatalf("restart: %s %v", out, runErr)
+	out := runCleanupInstance(t, target)
+	if !bytes.Contains(out, []byte("could not clean up daemon stage")) ||
+		bytes.Contains(out, []byte(filepath.Base(target))) || bytes.Contains(out, []byte(filepath.Dir(target))) {
+		t.Fatalf("expected a path-free stage warning, got %q", out)
+	}
+	if err := os.Remove(target + stageSuffix); err != nil {
+		t.Fatal(err)
 	}
 	if !os.SameFile(original, installedImageInfo(t, target)) {
 		t.Fatal("changed live daemon during cleanup")
 	}
 	assertHandoffClean(t, target)
+}
+
+func runCleanupInstance(t *testing.T, target string) []byte {
+	t.Helper()
+	if err := os.Link(target, target+rollbackSuffix); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), target, "-test.run=^TestComponentRestartCleanup$")
+	cmd.Env = append(cmd.Environ(), fmt.Sprintf("SAVECRAFT_TEST_CLEANUP_INSTANCE=cleanup-%d", os.Getpid()))
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("restart: %s %v", out, runErr)
+	}
+	return out
 }
 
 func TestComponentInstanceTransfer(t *testing.T) {

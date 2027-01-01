@@ -17,6 +17,8 @@ import (
 var ErrUpToDate = errors.New("already up to date")
 var errUpdateBusy = errors.New("component update already in progress")
 
+const componentUpdateFailed = localapi.ComponentUpdateFailed
+
 const trayComponent = "tray"
 
 // autoApplyGracePeriod gives the tray time to show the upgrade badge.
@@ -81,7 +83,7 @@ func (d *Daemon) componentFailure(ctx context.Context, version, message string, 
 	d.mu.Lock()
 	d.updateFailure = message
 	d.mu.Unlock()
-	d.log.ErrorContext(ctx, "component update failed", slog.Any("error", err))
+	d.log.ErrorContext(ctx, componentUpdateFailed, slog.Any("error", err))
 	d.sendMessage(
 		ctx,
 		&pb.Message{
@@ -193,7 +195,7 @@ func (d *Daemon) checkedRelease(ctx context.Context) (*CheckResult, error) {
 	}
 	if err != nil && !errors.Is(err, ErrUpToDate) {
 		d.componentFailure(ctx, d.cfg.Version, "release check failed", err)
-		return nil, fmt.Errorf("check release: %w", err)
+		return nil, &operationError{"check release", err}
 	}
 	if result != nil && d.cfg.TrayBinaryPath == "" {
 		result = &CheckResult{Daemon: result.Daemon}
@@ -214,7 +216,7 @@ func (d *Daemon) reconcileComponents(ctx context.Context, push bool) {
 		d.mu.Unlock()
 		return
 	}
-	// Avoid repeating a failed launch or handoff on every reconnect.
+	// Avoid repeating a failed install or handoff on every reconnect.
 	// Preserve the original deadline. Manual retry is immediate.
 	delay := autoApplyGracePeriod
 	if result.Daemon != nil && result.Daemon.Version == d.retryVersion {
@@ -264,7 +266,7 @@ func (d *Daemon) RequestRestart(ctx context.Context, plain func() error) error {
 	}
 	if !d.hasUpdateWork() {
 		defer d.finishUpdate(ctx)
-		return plain()
+		return d.restartUnchanged(plain, nil)
 	}
 	if d.updater == nil {
 		d.finishUpdate(ctx)
@@ -273,13 +275,26 @@ func (d *Daemon) RequestRestart(ctx context.Context, plain func() error) error {
 	go func() {
 		defer d.finishUpdate(ctx)
 		restarted, err := d.applyPending(ctx)
-		if err == nil && !restarted && ctx.Err() == nil {
-			if err = plain(); err != nil {
+		trayFailure, trayOnly := errors.AsType[*TrayCheckError](err)
+		if !restarted && (err == nil || trayOnly) && ctx.Err() == nil {
+			if err = d.restartUnchanged(plain, trayFailure); err != nil {
 				d.componentFailure(ctx, d.cfg.Version, "restart failed", err)
 			}
 		}
 	}()
 	return nil
+}
+
+// A failed tray check leaves the daemon usable. Pass the retry to its successor.
+func (d *Daemon) restartUnchanged(plain func() error, failure *TrayCheckError) error {
+	var recovery UpdateRecovery
+	if failure != nil {
+		recovery.TrayVersion = failure.Version
+	}
+	d.mu.Lock()
+	d.handoff = recovery
+	d.mu.Unlock()
+	return plain()
 }
 
 // ApplyPendingUpdate applies the pending selection synchronously.
@@ -377,10 +392,6 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 		d.prepareHandoff(result, failed.Tray)
 		if err := d.restartFunc(d.cfg.BinaryPath, d.cfg.TrayBinaryPath); err != nil {
 			failed.Daemon = result.Daemon
-			d.mu.Lock()
-			d.retryVersion = result.Daemon.Version
-			d.retryAfter = time.Now().Add(autoApplyGracePeriod)
-			d.mu.Unlock()
 			restarting = false
 			record("restart", err)
 		}
@@ -392,7 +403,7 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 	}
 	err := errors.Join(failures...)
 	if err != nil {
-		d.StorePendingUpdate(&failed)
+		d.storeFailedUpdate(&failed)
 		if result.trayFailure == nil || len(failures) > 1 {
 			d.componentFailure(ctx, release, strings.Join(messages, ", "), err)
 		}
@@ -405,6 +416,16 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 		d.shutdownForUpdate(ctx)
 	}
 	return err
+}
+
+func (d *Daemon) storeFailedUpdate(failed *CheckResult) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pendingUpdate = failed
+	if failed.Daemon != nil {
+		d.retryVersion = failed.Daemon.Version
+		d.retryAfter = time.Now().Add(autoApplyGracePeriod)
+	}
 }
 
 func (d *Daemon) shutdownForUpdate(ctx context.Context) {

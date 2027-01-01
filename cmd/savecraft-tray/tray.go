@@ -382,6 +382,8 @@ func (a *trayApp) closePairedCh() {
 func updateTitles(resp bootStatus, title string) (string, string) {
 	action := "Restart Daemon"
 	switch {
+	case strings.Contains(resp.UpdateFailure, "daemon failed") && strings.Contains(resp.UpdateFailure, "tray"):
+		return title + " — Daemon and tray updates failed", "Retry Both Updates and Restart"
 	case strings.Contains(resp.UpdateFailure, "tray"):
 		return title + " — Tray update failed", "Retry Tray Update and Restart"
 	case resp.UpdateFailure != "":

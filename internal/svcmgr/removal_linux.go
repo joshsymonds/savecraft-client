@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,10 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const unitInactive = "inactive"
+
 func confirmProcessesStopped(cfg Config, system removalSystem) error {
 	// A manual installation can gain a unit during remote deregistration.
 	if system.noService {
-		if err := verifyNoService(cfg, system.run); err != nil {
+		if err := verifyNoService(cfg, system); err != nil {
 			return err
 		}
 	}
@@ -23,7 +26,7 @@ func confirmProcessesStopped(cfg Config, system removalSystem) error {
 
 func prepareLinuxRemoval(cfg Config, system removalSystem, plan *removalPlan) (removalFile, error) {
 	if system.noService {
-		return removalFile{}, verifyNoService(cfg, system.run)
+		return removalFile{}, verifyNoService(cfg, system)
 	}
 	unit, err := inspectFile(unitFilePath(cfg))
 	if err != nil {
@@ -37,7 +40,7 @@ func prepareLinuxRemoval(cfg Config, system removalSystem, plan *removalPlan) (r
 	if plan.binary.info != nil || len(plan.files) != 0 || plan.sharedConfig {
 		return removalFile{}, ErrUnverifiedService
 	}
-	return removalFile{}, verifyNoService(cfg, system.run)
+	return removalFile{}, verifyNoService(cfg, system)
 }
 
 func removeService(cfg Config, system removalSystem, plan *removalPlan, finish func() error) error {
@@ -55,35 +58,124 @@ func removeService(cfg Config, system removalSystem, plan *removalPlan, finish f
 			return err
 		}
 		if unit.info != nil {
-			if err := unit.removeUnit(system.run); err != nil {
+			if err := unit.removeUnit(system.run, plan.binary); err != nil {
 				return fmt.Errorf("remove service unit: %w", err)
 			}
-		}
-		if plan.binary.info != nil {
+		} else if plan.binary.info != nil {
 			return plan.binary.remove()
 		}
 		return nil
 	})
 }
 
-// Withdraw the unit for reload but retain it for a verified retry if the
-// manager fails. Never infer ownership from a missing unit.
-func (f removalFile) removeUnit(run commandRunner) error {
-	dir, err := openDirectory(filepath.Dir(f.path))
+// Keep the verified unit and any remaining login links recoverable until
+// both reload and binary removal succeed. Disable may already have unlinked them.
+func (f removalFile) removeUnit(run commandRunner, binary removalFile) error {
+	links, err := loginLinks(f.path)
+	if err != nil {
+		return err
+	}
+	reloaded := false
+	err = withdrawUnits(append(links, f), func() error {
+		if reloadErr := systemctlRun(run, "daemon-reload"); reloadErr != nil {
+			return reloadErr
+		}
+		reloaded = true
+		if binary.info != nil {
+			return binary.remove()
+		}
+		return nil
+	})
+	if err != nil && reloaded {
+		// Let the manager rediscover the restored unit for an ordinary retry.
+		return errors.Join(err, systemctlRun(run, "daemon-reload"))
+	}
+	return err
+}
+
+// Nest the private claims so a failure restores every name in reverse order.
+func withdrawUnits(files []removalFile, finish func() error) error {
+	if len(files) == 0 {
+		return finish()
+	}
+	file := files[0]
+	dir, err := openDirectory(filepath.Dir(file.path))
 	if err != nil {
 		return err
 	}
 	defer closeDirectory(dir)
-	name := filepath.Base(f.path)
-	if checkErr := f.checkRemovalTarget(dir, name); checkErr != nil {
+	name := filepath.Base(file.path)
+	if checkErr := file.checkRemovalTarget(dir, name); checkErr != nil {
 		return checkErr
 	}
-	return f.removeStaged(dir, name, func() error {
-		return systemctlRun(run, "daemon-reload")
+	return file.removeStaged(dir, name, func() error {
+		return withdrawUnits(files[1:], finish)
 	})
 }
 
-func verifyNoService(cfg Config, run commandRunner) error {
+// Only linkLoginUnit's direct, absolute links to the verified XDG unit
+// qualify. Inspect the link itself under a verified parent, never its target.
+func loginLinks(unit string) ([]removalFile, error) {
+	login := loginUnit(os.Getenv("HOME"), unit)
+	if login == unit {
+		return nil, nil
+	}
+	var links []removalFile
+	for _, path := range []string{login, wantsUnit(login)} {
+		link, err := inspectLoginLink(path, unit)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		links = append(links, link)
+	}
+	return links, nil
+}
+
+func inspectLoginLink(path, unit string) (removalFile, error) {
+	dir, err := openDirectory(filepath.Dir(path))
+	if err != nil {
+		return removalFile{}, err
+	}
+	defer closeDirectory(dir)
+	name := filepath.Base(path)
+	info, err := dir.Lstat(name)
+	if err != nil {
+		return removalFile{}, fmt.Errorf("inspect login unit: %w", err)
+	}
+	target, err := dir.Readlink(name)
+	if err != nil || target != unit {
+		return removalFile{}, ErrUnverifiedService
+	}
+	link := removalFile{path, info}
+	if info.Mode()&os.ModeSymlink == 0 || link.checkRemovalTarget(dir, name) != nil {
+		return removalFile{}, errTargetChanged
+	}
+	return link, nil
+}
+
+func matchesFragment(unit, fragment string) bool {
+	if unit == "" {
+		return fragment == ""
+	}
+	links, err := loginLinks(unit)
+	if err != nil {
+		return false
+	}
+	if fragment == unit {
+		return true
+	}
+	for _, link := range links {
+		if fragment == link.path && fragment == loginUnit(os.Getenv("HOME"), unit) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyNoService(cfg Config, system removalSystem) error {
 	unit := unitFilePath(cfg)
 	paths := []string{unit, wantsUnit(unit)}
 	if login := loginUnit(os.Getenv("HOME"), unit); login != unit {
@@ -95,13 +187,38 @@ func verifyNoService(cfg Config, run commandRunner) error {
 			return errors.Join(ErrUnverifiedService, err)
 		}
 	}
-	if _, err := systemdState(run, cfg.Name+".service", ""); err != nil {
+	if _, err := systemdState(system.run, cfg.Name+".service", ""); err != nil {
+		if system.noService && errors.Is(err, exec.ErrNotFound) && noSystemdRuntime(system.runDir) {
+			return nil
+		}
 		return errors.Join(ErrUnverifiedService, err)
 	}
 	return nil
 }
 
-func isRemovalUnit(cfg Config, binary string, unit removalFile) (bool, error) {
+// A missing systemctl alone can mean a restricted PATH on a systemd host.
+// Require the system and user manager runtime paths to be absent as well.
+func noSystemdRuntime(runDir string) bool {
+	if runDir == "" {
+		return false
+	}
+	paths := []string{
+		filepath.Join(runDir, "systemd/system"),
+		filepath.Join(runDir, "user", strconv.Itoa(os.Getuid()), "systemd/private"),
+	}
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		paths = append(paths, filepath.Join(runtimeDir, "systemd/private"))
+	}
+	for _, path := range paths {
+		//nolint:gosec // Read-only presence check of the user manager socket, never a cleanup target.
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesGeneratedUnit(cfg Config, binary string, unit removalFile, previousConfig bool) (bool, error) {
 	// A legacy unit has a fixed size for a given installation. Check it
 	// first so the modern renderer cannot change that compatibility contract.
 	if match, err := unit.equals(legacyUnit(cfg, binary)); err != nil || match {
@@ -119,7 +236,7 @@ func isRemovalUnit(cfg Config, binary string, unit removalFile) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return matchesInstalledUnit(string(data), cfg, binary), nil
+	return matchesInstalledUnit(string(data), cfg, binary, previousConfig), nil
 }
 
 func stopLinuxUnit(cfg Config, run commandRunner, unit removalFile) error {
@@ -128,7 +245,18 @@ func stopLinuxUnit(cfg Config, run commandRunner, unit removalFile) error {
 		return fmt.Errorf("locate home: %w", err)
 	}
 	binary := filepath.Join(home, ".local", "bin", cfg.Name)
-	matches, err := isRemovalUnit(cfg, binary, unit)
+	matches, err := matchesGeneratedUnit(cfg, binary, unit, false)
+	if err == nil && !matches {
+		// The CLI can register its own executable under a published name.
+		// Never take a candidate executable or deletion path from the unit.
+		self, exeErr := os.Executable()
+		if exeErr != nil {
+			return fmt.Errorf("locate running executable: %w", exeErr)
+		}
+		if self != binary {
+			matches, err = matchesGeneratedUnit(cfg, self, unit, false)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -153,7 +281,7 @@ func stopLinuxUnit(cfg Config, run commandRunner, unit removalFile) error {
 	if err != nil {
 		return err
 	}
-	if active != "inactive" {
+	if active != unitInactive {
 		return errors.New("service shutdown not confirmed")
 	}
 	return nil
@@ -188,10 +316,10 @@ func systemdState(run commandRunner, name, unit string) (string, error) {
 	fragment, haveFragment := props["FragmentPath"]
 	overrides, haveOverrides := props["DropInPaths"]
 	active := props["ActiveState"]
-	if unit == "" && (props["LoadState"] != "not-found" || active != "inactive") {
+	if unit == "" && (props["LoadState"] != "not-found" || active != unitInactive) {
 		return "", ErrUnverifiedService
 	}
-	if !haveFragment || fragment != unit || active == "" || !haveOverrides || overrides != "" {
+	if !haveFragment || active == "" || !haveOverrides || overrides != "" || !matchesFragment(unit, fragment) {
 		return "", errors.New("cannot verify active service unit")
 	}
 	return active, nil

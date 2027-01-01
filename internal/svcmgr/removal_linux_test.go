@@ -44,7 +44,9 @@ func removalFixture(t *testing.T) (Config, UninstallPaths) {
 func removalFixtureAt(t *testing.T, home string) (Config, UninstallPaths) {
 	t.Helper()
 	t.Setenv("HOME", home)
-	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"} {
+	for _, key := range []string{
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "SAVECRAFT_CACHE_DIR", "SAVECRAFT_STATUS_PORT",
+	} {
 		t.Setenv(key, "")
 	}
 	cfg := Config{
@@ -78,6 +80,8 @@ func writeRemovalUnit(t *testing.T, cfg Config) {
 }
 
 func TestRemovalFailedStop(t *testing.T) {
+	t.Setenv("SAVECRAFT_CACHE_DIR", "relative")
+	t.Setenv("SAVECRAFT_STATUS_PORT", "invalid")
 	cfg, p := removalFixture(t)
 	unit := unitFilePath(cfg)
 	writeRemovalUnit(t, cfg)
@@ -155,7 +159,7 @@ func TestRemovalRejectsAmbiguityBeforeEffects(t *testing.T) {
 		},
 		"dangling link": func(t *testing.T, p *UninstallPaths, _ Config) {
 			t.Helper()
-			linkFixture(t, p.CacheDir, filepath.Join(t.TempDir(), "missing"))
+			linkFixture(t, p.DataDir, filepath.Join(t.TempDir(), "missing"))
 		},
 		"redirected plugin directory": func(t *testing.T, p *UninstallPaths, _ Config) {
 			t.Helper()
@@ -412,9 +416,6 @@ func TestRemovalCoexistingPluginFormats(t *testing.T) {
 	withContract := func(contract string) string {
 		return strings.Replace(valid, "{", `{"contract":`+contract+",", 1)
 	}
-	override := filepath.Join(t.TempDir(), "custom")
-	t.Setenv("SAVECRAFT_CACHE_DIR", override)
-	writeFixture(t, filepath.Join(override, "game", "parser.cache"), valid)
 	for _, tc := range []struct {
 		name, cache, flatHash   string
 		removeCache, removeFlat bool
@@ -475,7 +476,6 @@ func TestRemovalCoexistingPluginFormats(t *testing.T) {
 			}
 			check(filepath.Join(game, "save"), "game", false)
 			check(filepath.Join(game, ".parser-partial"), valid, false)
-			check(filepath.Join(override, "game", "parser.cache"), valid, false)
 		})
 	}
 }
@@ -1106,7 +1106,7 @@ func TestRemovalManualConflicts(t *testing.T) {
 				writeFixture(t, unit, "legacy")
 				t.Setenv("XDG_CONFIG_HOME", filepath.Join(os.Getenv("HOME"), "new"))
 			case "unsafe profile":
-				linkFixture(t, paths.CacheDir, t.TempDir())
+				linkFixture(t, paths.DataDir, t.TempDir())
 			case "running":
 				linkFixture(t, filepath.Join(proc, "123456789", "exe"), "/fixture/savecraft-daemon")
 			}

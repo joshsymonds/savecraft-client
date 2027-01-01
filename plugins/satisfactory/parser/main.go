@@ -45,6 +45,10 @@ func run() (code int) {
 	writeStatusf(enc, "Session %q, build %d, %.1f hours played",
 		header.SessionName, header.BuildVersion, header.PlayDuration.Hours())
 
+	return emitSnapshot(enc, header, body)
+}
+
+func emitSnapshot(enc *json.Encoder, header *sav.Header, body io.Reader) int {
 	state := newSaveState(header)
 	if err := sav.Extract(header, body, state.want, state.collect); err != nil {
 		writeError(enc, errorType(err), err.Error())

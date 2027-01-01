@@ -248,11 +248,13 @@ func TestLoadConfig_AllowsLoopbackPlaintextInDevMode(t *testing.T) {
 	}
 }
 
+const handoffFixtureApp = "savecraft-fixture"
+
 func TestComponentDaemonChild(t *testing.T) {
 	if os.Getenv("SAVECRAFT_TEST_CHILD") != "1" {
 		return
 	}
-	run := buildRunFunc("2", "", "", "savecraft-fixture", "", "")
+	run := buildRunFunc("2", "", "", handoffFixtureApp, "", "")
 	if err := run(nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -288,12 +290,16 @@ func TestComponentRealDaemonHandoff(t *testing.T) {
 		"SAVECRAFT_AUTH_TOKEN=fixture", "SAVECRAFT_SOURCE_ID=fixture", "SAVECRAFT_STATUS_PORT=" + port,
 		"SAVECRAFT_SERVER_URL=" + remote.URL, "SAVECRAFT_INSTALL_URL=" + remote.URL,
 	}
+	client, err := localapi.NewProfileClient("http://localhost:"+port, handoffFixtureApp)
+	if err != nil {
+		t.Fatal(err)
+	}
 	child, err := handoff.Start(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = child.Commit(func() error {
-		boot, bootErr := localapi.NewClient("http://localhost:" + port).Boot(ctx)
+		boot, bootErr := client.Boot(ctx)
 		if bootErr != nil {
 			return bootErr
 		}
@@ -316,7 +322,6 @@ func TestComponentRealDaemonHandoff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	client := localapi.NewClient("http://localhost:" + port)
 	boot, err := client.Boot(ctx)
 	for err == nil && boot.State == localapi.StateRegistering {
 		time.Sleep(time.Millisecond)

@@ -134,11 +134,7 @@ func (s *saveState) want(o sav.ObjectHeader) bool {
 		strings.HasSuffix(o.ClassPath, ".Char_Player_C"):
 		return true
 	}
-	if strings.Contains(o.ClassPath, "FGInventoryComponent") &&
-		strings.Contains(o.InstanceName, "Char_Player") {
-		return true
-	}
-	if isMachineInventory(o) {
+	if isPlayerInventory(o) || isMachineInventory(o) {
 		return true
 	}
 	if _, ok := isConnectionComponent(o.ClassPath); ok {
@@ -154,6 +150,11 @@ func (s *saveState) want(o sav.ObjectHeader) bool {
 		return true
 	}
 	return factoryKind(o.ClassPath) != "" || logisticsKind(o) != ""
+}
+
+func isPlayerInventory(o sav.ObjectHeader) bool {
+	return strings.Contains(o.ClassPath, "FGInventoryComponent") &&
+		strings.Contains(o.InstanceName, "Char_Player")
 }
 
 // isMachineInventory reports whether o is a factory machine's input or output
@@ -180,16 +181,16 @@ func (s *saveState) collect(o sav.Object) error {
 	}
 	od, err := sav.ParseObjectData(o)
 	if err != nil {
-		// One undecodable object must not kill the whole parse; sections
-		// degrade to whatever was collected.
-		fmt.Fprintf(
-			stderr(),
-			"satisfactory: decode %s (%s): %v\n",
-			o.InstanceName,
-			o.ClassPath,
-			err,
-		)
-		return nil
+		// A successful result replaces the complete section list. Dropping
+		// an object here could delete previously saved pages.
+		return fmt.Errorf("decode %s (%s): %w", o.InstanceName, o.ClassPath, err)
+	}
+	// The decoder can also skip a malformed value while preserving the
+	// rest of the object. A skipped collection is not an empty collection.
+	for _, field := range []string{"mMapMarkers", "mInventoryStacks"} {
+		if reason, skipped := od.Skipped[field]; skipped {
+			return fmt.Errorf("decode %s (%s) %s: %s", o.InstanceName, o.ClassPath, field, reason)
+		}
 	}
 
 	if transport, ok := isConnectionComponent(o.ClassPath); ok {

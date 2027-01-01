@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/joshsymonds/savecraft-client/internal/osfs"
@@ -74,9 +75,10 @@ func TestMonitorLinkedGlob(t *testing.T) {
 // cannot mask missing native notifications.
 func CheckNativeWatch(t *testing.T, w Watcher, order []string) {
 	t.Helper()
-	root := t.TempDir()
+	base := t.TempDir()
+	root := filepath.Join(base, "saves")
 	for _, dir := range []string{"Alpha", "Beta", "Players1"} {
-		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -108,7 +110,13 @@ func CheckNativeWatch(t *testing.T, w Watcher, order []string) {
 	write := func(name, id string) {
 		t.Helper()
 		path := filepath.Join(root, name)
-		if err := os.WriteFile(path, []byte("save"), 0600); err != nil {
+		// Publish one native move into the watched tree. Separate Create
+		// and Write events can legitimately span two debounce windows.
+		staged := filepath.Join(base, "staged")
+		if err := os.WriteFile(staged, []byte("save"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(staged, path); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -153,19 +161,21 @@ func CheckNativeWatch(t *testing.T, w Watcher, order []string) {
 // A quiet inventory can skip an unchanged confirmed world only with
 // trustworthy metadata. Exercise that fast path after a locked read.
 func TestMonitorUnrelatedEditAfterRetry(t *testing.T) {
-	f := newSyncFixture("palworld")
-	f.d.fs = &stampedFS{fakeFS: f.fs}
-	f.fs.readErrs = map[string]error{f.member: os.ErrPermission}
-	f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
-	f.fs.readErrs = nil
-	f.tick(t, time.Minute)
-	f.persist(t, 0, true)
-	reads := f.fs.readFileCount
-	f.fs.dirs[f.path] = append(f.fs.dirs[f.path], "unrelated.tmp")
-	f.d.reconcile(t.Context())
-	if reads != f.fs.readFileCount {
-		t.Fatal("read world for unrelated edit")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newSyncFixture("palworld")
+		f.d.fs = &stampedFS{fakeFS: f.fs}
+		f.fs.readErrs = map[string]error{f.member: os.ErrPermission}
+		f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
+		f.fs.readErrs = nil
+		f.tick(t, time.Minute)
+		f.persist(t, 0, true)
+		reads := f.fs.readFileCount
+		f.fs.dirs[f.path] = append(f.fs.dirs[f.path], "unrelated.tmp")
+		f.d.reconcile(t.Context())
+		if reads != f.fs.readFileCount {
+			t.Fatal("read world for unrelated edit")
+		}
+	})
 }
 
 // Give native event tests reliable stamps even on coarse test volumes.

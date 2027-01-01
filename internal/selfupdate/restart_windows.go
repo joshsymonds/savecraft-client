@@ -13,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/joshsymonds/savecraft-client/internal/svcmgr"
 )
 
 func closeUpdateHandle(handle windows.Handle) {
@@ -26,21 +28,32 @@ func InheritLifetime() *os.File                 { return nil }
 func (r *Restart) passLifetime(*exec.Cmd) error { return nil }
 
 // RestartTray switches the current installation to its verified tray.
-func RestartTray(ctx context.Context, path string) error { return restartTray(ctx, path, stopTray) }
+func RestartTray(ctx context.Context, path string) error {
+	return trayHandoff{stopTray, restoreTray, relaunchTray}.restart(ctx, path)
+}
 
-// Only stop this installation's tray. Opening the process once binds the
-// identity check, termination and wait to one object, even across PID reuse.
-func stopTray(path string, childPID int) (bool, error) {
+// The tray singleton and both launches belong to this login session.
+func stopTray(path string, childPID int) (string, error) {
+	var session uint32
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session); err != nil {
+		return "", fmt.Errorf("identify tray session: %w", err)
+	}
+	return stopSessionTray(path, childPID, session)
+}
+
+// Opening the process once binds the identity check, termination and wait
+// to one object, even across PID reuse.
+func stopSessionTray(path string, childPID int, session uint32) (string, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return false, fmt.Errorf("snapshot tray processes: %w", err)
+		return "", fmt.Errorf("snapshot tray processes: %w", err)
 	}
 	defer closeUpdateHandle(snapshot)
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
 		if int(entry.ProcessID) == childPID ||
-			!trayImage(windows.UTF16ToString(entry.ExeFile[:]), filepath.Base(path)) {
+			trayImage(windows.UTF16ToString(entry.ExeFile[:]), filepath.Base(path)) == "" {
 			continue
 		}
 		process, openErr := windows.OpenProcess(
@@ -51,40 +64,54 @@ func stopTray(path string, childPID int) (bool, error) {
 		if openErr != nil {
 			continue
 		}
-		var name [32768]uint16
-		size := uint32(len(name))
-		queryErr := windows.QueryFullProcessImageName(process, 0, &name[0], &size)
-		if queryErr != nil || !trayImage(windows.UTF16ToString(name[:size]), path) {
+		var candidate uint32
+		if windows.ProcessIdToSessionId(entry.ProcessID, &candidate) != nil || candidate != session {
 			closeUpdateHandle(process)
 			continue
 		}
-		return terminateTray(process)
+		var name [32768]uint16
+		size := uint32(len(name))
+		queryErr := windows.QueryFullProcessImageName(process, 0, &name[0], &size)
+		if queryErr == nil {
+			if image := trayImage(windows.UTF16ToString(name[:size]), path); image != "" {
+				return terminateTray(process, image)
+			}
+		}
+		closeUpdateHandle(process)
 	}
 	if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return false, nil
+		return "", nil
 	}
-	return false, fmt.Errorf("enumerate tray processes: %w", err)
+	return "", fmt.Errorf("enumerate tray processes: %w", err)
 }
 
-func terminateTray(process windows.Handle) (bool, error) {
+func terminateTray(process windows.Handle, path string) (string, error) {
 	defer closeUpdateHandle(process)
 	if stopErr := windows.TerminateProcess(process, 0); stopErr != nil {
-		return false, fmt.Errorf("terminate previous tray: %w", stopErr)
+		return "", fmt.Errorf("terminate previous tray: %w", stopErr)
 	}
 	const stopTimeoutMillis = 30_000
 	status, waitErr := windows.WaitForSingleObject(process, stopTimeoutMillis)
 	if waitErr != nil {
-		return false, fmt.Errorf("wait for previous tray: %w", waitErr)
+		return "", fmt.Errorf("wait for previous tray: %w", waitErr)
 	}
 	if status != windows.WAIT_OBJECT_0 {
-		return false, errors.New("tray did not stop")
+		return "", errors.New("tray did not stop")
 	}
-	return true, nil
+	return path, nil
 }
 
 // Windows can retain the original image name after atomic publication.
-func trayImage(name, target string) bool {
-	return strings.EqualFold(name, target) || strings.EqualFold(name, target+stageSuffix)
+// Return the path to relaunch if the next handoff fails.
+func trayImage(name, target string) string {
+	switch {
+	case strings.EqualFold(name, target), strings.EqualFold(name, target+stageSuffix):
+		return target
+	case strings.EqualFold(name, target+rollbackSuffix):
+		return target + rollbackSuffix
+	default:
+		return ""
+	}
 }
 
 // WithInstance keeps the per-user instance mutex continuously open. Only
@@ -97,19 +124,13 @@ func WithInstance(appName string, replacement bool, run func() error) error {
 			// standby still needs its parent to publish the mapped stage.
 			if path, err := os.Executable(); err == nil && clearRollbackLink(path) {
 				if err = clearStage(path + stageSuffix); err != nil {
-					fmt.Fprintf(os.Stderr, "clean up daemon stage: %v\n", err)
+					fmt.Fprintln(os.Stderr, "could not clean up daemon stage")
 				}
 			}
 			return run()
 		})
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return fmt.Errorf("get handoff user: %w", err)
-	}
-	// Keep in sync with svcmgr.daemonMutexName. The native test checks
-	// interoperability with both WithDaemonInstance and DaemonRunning.
-	name, err := windows.UTF16PtrFromString(`Global\Savecraft_Daemon_` + user.User.Sid.String() + "_" + appName)
+	name, err := svcmgr.DaemonMutexName(appName)
 	if err != nil {
 		return fmt.Errorf("handoff mutex name: %w", err)
 	}

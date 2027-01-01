@@ -8,8 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
+
+const trayCommand = "savecraft-tray"
 
 type processCheck int
 
@@ -22,7 +26,9 @@ const (
 // Either name may survive the rename for the lifetime of the process.
 func windowsComponent(name string) bool {
 	switch strings.ToLower(name) {
-	case "savecraftd.exe", "savecraft-tray.exe", "savecraftd.exe.next.exe", "savecraft-tray.exe.next.exe":
+	case "savecraftd.exe", "savecraft-tray.exe",
+		"savecraftd.exe" + updatefile.StageSuffix, "savecraft-tray.exe" + updatefile.StageSuffix,
+		"savecraftd.exe" + updatefile.RollbackSuffix, "savecraft-tray.exe" + updatefile.RollbackSuffix:
 		return true
 	}
 	return false
@@ -68,7 +74,7 @@ func setupImage(info *debug.BuildInfo, app, command string) bool {
 		buildSetting(info, "GOOS") != "windows" || buildSetting(info, "GOARCH") != "amd64" {
 		return false
 	}
-	if command == "savecraft-tray" {
+	if command == trayCommand {
 		// Setup must see an explicit flavor or a historical port.
 		return (linkedValue(info, "appName") != "" || linkedValue(info, "defaultStatusPort") != "") &&
 			TrayFlavor(info) == app
@@ -129,12 +135,16 @@ func trayFlavorFlags(flavor, flags string) (string, bool) {
 // supplies the initial floor.
 func imageVersion(info *debug.BuildInfo, command string) (string, error) {
 	label := linkedValue(info, "version")
-	if command == "savecraft-tray" {
+	if command == trayCommand {
 		label = linkedValue(info, "releaseVersion")
 		if label == "" {
 			return "0.0.0", nil
 		}
 	}
+	return msiVersion(label)
+}
+
+func msiVersion(label string) (string, error) {
 	if dev, ok := strings.CutPrefix(label, "0.0.0-dev."); ok {
 		run, _, _ := strings.Cut(dev, ".")
 		label = "0.0." + run
@@ -149,6 +159,24 @@ func imageVersion(info *debug.BuildInfo, command string) (string, error) {
 		return label, nil
 	}
 	return "", errors.New("unknown component version")
+}
+
+// Even missing-only MSI mode installs an absent tray. Refuse older media
+// before setup can stop processes or restore a release below the journal.
+func checkMissingTray(app, path, incoming string) error {
+	cache := filepath.Join(pluginmgr.DefaultCacheDir(app), "updates")
+	record, err := updatefile.ReadTrayRecord(cache, path)
+	if err != nil {
+		return errors.New("cannot verify tray release journal")
+	}
+	if record.Version == "" {
+		return nil
+	}
+	floor, err := msiVersion(record.Version)
+	if err != nil || version.IsNewer(floor, incoming) {
+		return errors.New("missing tray requires a newer Savecraft installer")
+	}
+	return nil
 }
 
 // ImageFloors identifies newer self-updates, including builds without VERSIONINFO.

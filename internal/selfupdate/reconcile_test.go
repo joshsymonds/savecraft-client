@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 )
 
@@ -263,7 +264,7 @@ func TestComponentTrayJournalFailures(t *testing.T) {
 	// The journal survived a publish, followed by another interruption
 	// while staging a retry. The v3 floor must survive both.
 	floor := releaseFloor(pair.Tray)
-	if err = u.writeTrayRecord(trayRecord{Pending: &floor}); err != nil {
+	if err = u.writeTrayRecord(updatefile.TrayRecord{Pending: &floor}); err != nil {
 		t.Fatal(err)
 	}
 	interruptTray(t, u, target, false)
@@ -395,10 +396,15 @@ func TestComponentOversizeJournal(t *testing.T) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Truncate(path, maxTrayJournalBytes+1); err != nil {
+		if err := os.Truncate(path, updatefile.MaxTrayJournalBytes+1); err != nil {
 			t.Fatal(err)
 		}
-		if pair, err := u.Check(t.Context(), "2", windowsPlatform); pair != nil || !errors.Is(err, errJournalSize) {
+		if pair, err := u.Check(
+			t.Context(),
+			"2",
+			windowsPlatform,
+		); pair != nil ||
+			!errors.Is(err, updatefile.ErrJournalSize) {
 			t.Fatalf("oversized journal: %+v %v", pair, err)
 		}
 		if err := os.Remove(path); err != nil {
@@ -411,8 +417,8 @@ func TestComponentIncompleteTrayRestore(t *testing.T) {
 	u := trayRelease(t, "2", "")
 	target := filepath.Join(t.TempDir(), "tray")
 	u.SetTrayTarget(target, nil)
-	pending := trayFloor{Version: "3", SHA256: "pending"}
-	if err := u.writeTrayRecord(trayRecord{Pending: &pending}); err != nil {
+	pending := updatefile.TrayFloor{Version: "3", SHA256: "pending"}
+	if err := u.writeTrayRecord(updatefile.TrayRecord{Pending: &pending}); err != nil {
 		t.Fatal(err)
 	}
 	// The rollback marker exists, but the restore rename has not consumed
@@ -427,13 +433,13 @@ func TestComponentIncompleteTrayRestore(t *testing.T) {
 	}
 }
 
-func interruptedTrayLink(t *testing.T) (*HTTPUpdater, trayRecord) {
+func interruptedTrayLink(t *testing.T) (*HTTPUpdater, updatefile.TrayRecord) {
 	t.Helper()
 	target := filepath.Join(t.TempDir(), "tray.exe")
 	seedPrevious(t, target)
 	u := trayRelease(t, "3", "")
 	u.SetTrayTarget(target, nil)
-	prior := trayRecord{trayFloor: trayFloor{Version: "2"}, Observed: true}
+	prior := updatefile.TrayRecord{TrayFloor: updatefile.TrayFloor{Version: "2"}, Observed: true}
 	if err := u.writeTrayRecord(prior); err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +494,7 @@ func TestComponentPreserveTrayRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.cleanupInterruptedTray()
-	if published, err := trayPublished(target); err != nil || !published {
+	if published, err := updatefile.TrayPublished(target); err != nil || !published {
 		t.Fatalf("cleanup erased unfinished restore: %t %v", published, err)
 	}
 	assertPrevious(t, target+rollbackSuffix)

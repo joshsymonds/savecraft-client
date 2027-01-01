@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,7 +68,24 @@ func TestProfileRepairSkipsLegacyListener(t *testing.T) {
 func TestProfilePairingRequiresMatch(t *testing.T) {
 	api := NewServer("localhost:0", nil)
 	api.SetRegistered("ABC", "https://example.invalid/link/ABC", time.Now().Add(time.Hour).Format(time.RFC3339))
-	srv := httptest.NewServer(profileHandler("first", api.mux))
+	handler := profileHandler("first", api.mux)
+	// Inspect rejections before profileTransport can discard a response with a different profile.
+	for _, profile := range []string{"", "second"} {
+		for _, path := range []string{"/boot", "/link"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			if profile != "" {
+				req.Header.Set(profileHeader, profile)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), "ABC") {
+				t.Errorf("GET %s for profile %q: want 409 without pairing offer, got %d %q",
+					path, profile, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
 	client := NewClient(srv.URL)

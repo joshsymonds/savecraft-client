@@ -17,8 +17,11 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/joshsymonds/savecraft-client/internal/localapi"
 	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 )
+
+const saveRejected = localapi.SaveRejected
 
 const (
 	ackTimeout = 30 * time.Second
@@ -37,6 +40,7 @@ type saveScan struct {
 	directory    bool
 	generation   uint64
 	input        [32]byte
+	hasInput     bool
 	uncertain    bool // the owning scan may have committed without a receipt
 	retries      int
 	parseRetries int
@@ -55,6 +59,8 @@ type pendingSave struct {
 	due       time.Time // ACK deadline or next retry. Zero parks this input.
 	rejected  bool
 	queued    bool
+	readRetry bool      // waiting for bytes before comparing with the previous input
+	resumeDue time.Time // upload deadline or parked state before a read failure
 }
 
 type sectionHashCache struct {
@@ -111,7 +117,10 @@ func (d *Daemon) forgetPending(path gamePath) {
 }
 
 func (d *Daemon) releaseSave(path gamePath) {
+	d.forgetRevision(path)
 	if key, ok := d.ownedSave[path]; ok {
+		d.retiredMillis = max(d.retiredMillis, d.lastSnapshot[key])
+		delete(d.lastSnapshot, key)
 		delete(d.owners, key)
 		delete(d.ownedSave, path)
 	}
@@ -156,12 +165,18 @@ func (d *Daemon) prepareInput(scan *saveScan, input [32]byte) bool {
 	if !d.current(scan) {
 		return false
 	}
-	scan.input = input
+	scan.input, scan.hasInput = input, true
 	path := scan.key()
 	// A byte-identical observation still changes slot priority.
 	if key, ok := d.ownedSave[path]; ok && scan.ranked {
-		d.owners[key].modified = scan.modified
+		owner := d.owners[key]
+		owner.order = scan.order
+		if scan.modified.Before(owner.modified) && d.deferSlotRestore(scan, key) {
+			return false
+		}
+		owner.modified = scan.modified
 	}
+	d.finishReadRetry(path)
 	ack := d.confirmedInput(scan)
 	if ack != nil && ack.input == input && d.parseFailures[path].gameID == "" {
 		ack.stamps = scan.stamps
@@ -180,6 +195,21 @@ func (d *Daemon) prepareInput(scan *saveScan, input [32]byte) bool {
 		return d.replacePending(scan, pending)
 	}
 	return true
+}
+
+// Caller holds d.mu.
+func (d *Daemon) finishReadRetry(path gamePath) {
+	// Only a verified read can end a read retry. In particular, skipRead
+	// must not settle it on the strength of matching stamps alone.
+	if p := d.pending[path]; p != nil && p.readRetry {
+		p.readRetry = false
+		if p.candidate != nil || p.rejected {
+			p.due = p.resumeDue
+			p.scan.parseRetries = 0
+		} else if d.lastPushedSectionHashes[path] != nil {
+			d.forgetPending(path)
+		}
+	}
 }
 
 func (pending *pendingSave) sameInput(scan *saveScan) bool {
@@ -225,7 +255,7 @@ func (d *Daemon) scheduleRetry(pending *pendingSave) {
 	pending.due = time.Time{}
 	// A recovered parser still has the entire upload retry budget.
 	retries := &pending.scan.retries
-	if pending.candidate == nil {
+	if pending.candidate == nil || pending.readRetry {
 		retries = &pending.scan.parseRetries
 	}
 	if *retries < maxRetries {
@@ -244,13 +274,25 @@ func (d *Daemon) failedScan(scan *saveScan) {
 	if !d.current(scan) {
 		return
 	}
+	next := &pendingSave{scan: scan, readRetry: !scan.hasInput}
 	if pending := d.pending[scan.key()]; pending != nil {
-		scan.parseRetries = pending.scan.parseRetries
+		// An unreadable observation cannot establish a new input or
+		// replenish its upload budget. Keep one comparison baseline.
+		scan.input = pending.scan.input
+		// A replacement may itself be locked. Give a demonstrably new
+		// revision its own read budget even before we can hash its bytes.
+		if scan.stamps == nil || pending.scan.stamps == nil || maps.Equal(scan.stamps, pending.scan.stamps) {
+			scan.parseRetries = pending.scan.parseRetries
+		}
 		scan.retries = pending.scan.retries
+		next.candidate, next.rejected, next.problem = pending.candidate, pending.rejected, pending.problem
+		next.resumeDue = pending.due
+		if pending.readRetry {
+			next.resumeDue = pending.resumeDue
+		}
 		d.forgetPending(scan.key())
-		delete(d.lastPushedSectionHashes, scan.key())
 	}
-	d.scheduleRetry(&pendingSave{scan: scan})
+	d.scheduleRetry(next)
 }
 
 // A reconnect (all games) or explicit rescan (one game) starts a new
@@ -271,7 +313,11 @@ func (d *Daemon) resetPendingLocked(gameID string) {
 		if pending.rejected || (gameID != "" && gameID != pending.scan.gameID) {
 			continue
 		}
-		delete(d.lastPushedSectionHashes, path)
+		if pending.readRetry {
+			pending.resumeDue = d.now()
+		} else {
+			delete(d.lastPushedSectionHashes, path)
+		}
 		delete(d.attempts, pending.id)
 		pending.id = ""
 		pending.problem = ""
@@ -372,19 +418,23 @@ func (d *Daemon) retrySave(ctx context.Context, pending *pendingSave) {
 
 // Only reuse the conversion. An edit can match the previous local output
 // even though another device has since changed the stored snapshot.
-func (d *Daemon) converted(scan *saveScan, cache *sectionHashCache) []*pb.GameSection {
+func (d *Daemon) converted(scan *saveScan, cache *sectionHashCache) map[string]convertedSection {
+	sections := make(map[string]convertedSection, len(cache.hashes))
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	prev := d.confirmedInput(scan)
-	if prev != nil && prev == d.convertedFor && maps.Equal(prev.hashes, cache.hashes) {
-		return d.convertedSections
+	if prev := d.confirmedInput(scan); prev != nil && prev == d.convertedFor {
+		for name, digest := range cache.hashes {
+			if old, ok := prev.hashes[name]; ok && old == digest {
+				sections[name] = d.convertedSections[name]
+			}
+		}
 	}
-	return nil
+	return sections
 }
 
 // A missing sections object or a dropped member is not a complete empty
 // snapshot. Validate the entire parse before advertising membership.
-func (d *Daemon) buildSnapshot(scan *saveScan, state *GameState) (*sectionHashCache, *pb.PushSave, error) {
+func (d *Daemon) buildSnapshot(scan *saveScan, state *GameState) (*sectionHashCache, *parsedSnapshot, error) {
 	if state == nil || state.Sections == nil {
 		return nil, nil, fmt.Errorf("missing sections in parser result")
 	}
@@ -393,7 +443,10 @@ func (d *Daemon) buildSnapshot(scan *saveScan, state *GameState) (*sectionHashCa
 	if state.Identity.GameID == "" || canonicalGame(state.Identity.GameID) != canonicalGame(scan.gameID) {
 		return nil, nil, errors.New("missing or mismatched game identity in parser result")
 	}
-	push := &pb.PushSave{Identity: toProtoIdentity(state.Identity), Summary: state.Summary}
+	if len(state.Sections) > maxSnapshotSections {
+		return nil, nil, errTooManySections
+	}
+	push := &parsedSnapshot{PushSave: &pb.PushSave{Identity: toProtoIdentity(state.Identity), Summary: state.Summary}}
 	cache := &sectionHashCache{
 		gameID:     scan.gameID,
 		generation: scan.generation,
@@ -408,16 +461,18 @@ func (d *Daemon) buildSnapshot(scan *saveScan, state *GameState) (*sectionHashCa
 	if len(state.Identity.Extra) > 0 && push.Identity.Extra == nil {
 		return nil, nil, errors.New("invalid save identity")
 	}
-	if converted := d.converted(scan, cache); converted != nil {
-		push.Sections = converted
-		return cache, push, nil
-	}
-	if err := validateSnapshot(state); err != nil {
+	push.converted = d.converted(scan, cache)
+	if err := validateSnapshot(state, push.converted); err != nil {
 		return nil, nil, err
 	}
 	names := slices.Sorted(maps.Keys(state.Sections))
 	sections := make([]*pb.GameSection, 0, len(names))
 	for _, name := range names {
+		entry := push.converted[name]
+		if entry.section != nil {
+			sections = append(sections, entry.section)
+			continue
+		}
 		section := state.Sections[name]
 		var obj map[string]any
 		if json.Unmarshal(section.Data, &obj) != nil || obj == nil {
@@ -427,22 +482,22 @@ func (d *Daemon) buildSnapshot(scan *saveScan, state *GameState) (*sectionHashCa
 		if err != nil {
 			return nil, nil, fmt.Errorf("section %q: %w", name, err)
 		}
-		sec := &pb.GameSection{Name: name, Description: section.Description, Data: data}
-		sections = append(sections, sec)
+		entry.section = &pb.GameSection{Name: name, Description: section.Description, Data: data}
+		push.converted[name] = entry
+		sections = append(sections, entry.section)
 	}
 	push.Sections = sections
 	return cache, push, nil
 }
 
-func (scan *saveScan) olderThan(prev *saveScan) bool {
-	return prev.path != scan.path && scan.ranked &&
-		(prev.modified.After(scan.modified) || prev.modified.Equal(scan.modified) && prev.path < scan.path)
+func (scan *saveScan) olderThan(path string, modified time.Time) bool {
+	return scan.path != path && scan.ranked && compareSlots(scan.path, scan.modified, path, modified) > 0
 }
 
 // claimSave orders snapshots by the receiver's logical identity. Retiring
 // the previous path also retires its ACK, retry and input shortcut.
 // Caller holds d.mu.
-func (d *Daemon) claimSave(scan *saveScan, cache *sectionHashCache, millis int64) (int64, bool) {
+func (d *Daemon) claimSave(scan *saveScan, cache *sectionHashCache, digest string, millis int64) (int64, bool) {
 	key := saveKey{canonicalGame(scan.gameID), cache.saveName}
 	// The path no longer represents its former save even if this candidate
 	// is removed or loses to a newer slot of the new save.
@@ -461,7 +516,7 @@ func (d *Daemon) claimSave(scan *saveScan, cache *sectionHashCache, millis int64
 	}
 	prev := d.owners[key]
 	if prev != nil {
-		if scan.olderThan(prev) || prev.order > scan.order {
+		if scan.olderThan(prev.path, prev.modified) || prev.order > scan.order {
 			return 0, false
 		}
 		if prev.key() != scan.key() {
@@ -474,13 +529,14 @@ func (d *Daemon) claimSave(scan *saveScan, cache *sectionHashCache, millis int64
 	// its time only for the same uncertain input, so a replay cannot displace
 	// an intervening edit from another source. Fresh revisions must advance
 	// even when the clock stalls or moves backwards.
-	if last, ok := d.lastSnapshot[key]; ok {
-		if prev != nil && prev.uncertain && prev.key() == scan.key() && prev.input == scan.input {
-			millis = last
-		} else {
-			millis = max(millis, last+1)
-		}
+	if prev != nil && prev.uncertain && prev.key() == scan.key() && prev.input == scan.input {
+		millis = d.lastSnapshot[key]
+	} else if last, ok := d.lastSnapshot[key]; ok {
+		millis = max(millis, last+1)
+	} else {
+		millis = max(millis, d.retiredMillis+1)
 	}
+	millis = d.rememberRevision(scan, digest, millis, prev == nil)
 	d.ownedSave[scan.key()] = key
 	d.owners[key] = scan
 	d.lastSnapshot[key] = millis
@@ -504,30 +560,46 @@ func (d *Daemon) lockDelivery() {
 // Parse notices, including status callbacks, belong to the same scan and
 // socket as the snapshot. Only suppress a repeated failure after a real send.
 func (d *Daemon) sendScanMessage(ctx context.Context, scan *saveScan, msg *pb.Message) bool {
+	return d.sendDeliveryNotice(ctx, scan.gameID, scan.session, msg, func() bool { return d.current(scan) })
+}
+
+func (d *Daemon) sendDeliveryNotice(
+	ctx context.Context,
+	gameID string,
+	session uint64,
+	msg *pb.Message,
+	current func() bool,
+) bool {
 	data, err := proto.Marshal(msg)
 	if err == nil {
 		err = d.compressAndSend(data, func(frame []byte) error {
-			return d.sendScanFrame(ctx, scan, nil, frame)
+			return d.sendDeliveryFrame(ctx, gameID, session, frame, current)
 		})
 	}
 	if err != nil {
-		d.log.WarnContext(ctx, "failed to send parse notice", slog.Any("error", err))
+		d.log.WarnContext(ctx, "failed to send scan notice", slog.Any("error", err))
 	}
 	return err == nil
 }
 
 // compressionMu serializes admission through the end of the write.
-// Check after compression, then release d.mu for network I/O.
-func (d *Daemon) sendScanFrame(ctx context.Context, scan *saveScan, attempt *pendingSave, frame []byte) error {
+// Check current under d.mu after compression, then release it for network I/O.
+func (d *Daemon) sendDeliveryFrame(
+	ctx context.Context,
+	gameID string,
+	session uint64,
+	frame []byte,
+	current func() bool,
+) error {
 	d.mu.Lock()
-	if !d.current(scan) || d.deliveryBlocked(scan.session) || scan.session != d.socketSession() || ctx.Err() != nil ||
-		(attempt != nil && d.attempts[attempt.id] != attempt) {
+	if d.publishing == gameID || !current() || d.deliveryBlocked(session) || session != d.socketSession() ||
+		ctx.Err() != nil {
 		d.mu.Unlock()
 		return errors.New("save scan retired")
 	}
 	d.writing = make(chan struct{})
 	d.mu.Unlock()
-	err := d.sendSession(scan.session, frame)
+	err := d.sendSession(session, frame)
 	d.mu.Lock()
 	close(d.writing)
 	d.writing = nil
@@ -535,23 +607,24 @@ func (d *Daemon) sendScanFrame(ctx context.Context, scan *saveScan, attempt *pen
 	return err
 }
 
-func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHashCache, push *pb.PushSave) {
+func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHashCache, push *parsedSnapshot) {
 	// The local plugin update API may rescan concurrently with the event
 	// loop. Serialize the final check and writes in observation order.
 	d.pushMu.Lock()
 	defer d.pushMu.Unlock()
+	digest := d.revisionDigest(scan, cache, push.PushSave)
 	d.mu.Lock()
 	if !d.current(scan) || ctx.Err() != nil || scan.session != d.socketSession() || d.deliveryBlocked(scan.session) {
 		d.mu.Unlock()
 		return
 	}
 	now := d.now()
-	millis, claimed := d.claimSave(scan, cache, now.UnixMilli())
+	millis, claimed := d.claimSave(scan, cache, digest, now.UnixMilli())
 	if !claimed {
 		d.mu.Unlock()
 		return
 	}
-	d.convertedFor, d.convertedSections = cache, push.Sections
+	d.convertedFor, d.convertedSections = cache, push.converted
 	delete(d.lastPushedSectionHashes, scan.key())
 	pending := &pendingSave{
 		scan:      scan,
@@ -565,17 +638,30 @@ func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHa
 	d.attempts[id] = pending
 	d.mu.Unlock()
 
+	if digest != "" {
+		if err := d.persistRevisions(); err != nil {
+			d.log.WarnContext(ctx, "failed to save upload revisions", slog.Any("error", err))
+		}
+	}
 	push.ParsedAt = timestamppb.New(time.UnixMilli(millis))
 	push.GameId = canonicalGame(scan.gameID)
 	push.FileName = filepath.Base(scan.path)
-	push.AllSectionNames = slices.Sorted(maps.Keys(cache.hashes))
-	push.SectionNamesComplete = proto.Bool(true)
+	// A rotated Arena log can update the player before a deck snapshot.
+	// Magic emits deckCount even for an explicit clear. Until then, omit
+	// both fields: even a nonempty list alone would delete stored decks.
+	magicPlayer := push.GameId == canonicalMagic && push.Identity.Name == "player"
+	if !magicPlayer || push.Identity.GetExtra().GetFields()["deckCount"] != nil {
+		push.AllSectionNames = slices.Sorted(maps.Keys(cache.hashes))
+		push.SectionNamesComplete = proto.Bool(true)
+	}
 	push.PushId = &id
-	msg := &pb.Message{Payload: &pb.Message_PushSave{PushSave: push}}
+	msg := &pb.Message{Payload: &pb.Message_PushSave{PushSave: push.PushSave}}
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	if err == nil {
 		err = d.compressAndSend(data, func(frame []byte) error {
-			return d.sendScanFrame(ctx, scan, pending, frame)
+			return d.sendDeliveryFrame(ctx, scan.gameID, scan.session, frame, func() bool {
+				return d.current(scan) && d.attempts[id] == pending
+			})
 		})
 	}
 	if err != nil {
@@ -625,6 +711,7 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 			return
 		default:
 			pending.scan.uncertain = false
+			d.forgetRevision(path)
 			d.lastPushedSectionHashes[path] = pending.candidate
 			d.forgetPending(path)
 		}
@@ -660,9 +747,9 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 		d.mu.Unlock()
 		d.log.WarnContext(
 			ctx,
-			"save rejected",
+			saveRejected,
 			slog.String("game_id", result.GameId),
-			slog.String("reason", result.Error.String()),
+			slog.String("error_type", result.Error.String()),
 		)
 		return
 	}
@@ -677,17 +764,40 @@ type fileStamp struct {
 
 // A directory can skip all member reads only when the exact same names
 // have stable stamps. Otherwise the ordinary single read/hash pass wins.
-func (d *Daemon) stamps(scan *saveScan, members []string) map[string]fileStamp {
+func (d *Daemon) stamps(ctx context.Context, scan *saveScan, members []string) map[string]fileStamp {
 	paths := members
 	if !scan.directory {
 		paths = []string{""}
 	}
+	var stamps map[string]fileStamp
+	var modified time.Time
+	var ranked bool
+	if !waitFileIO(ctx, func() {
+		stamps, modified, ranked = d.collectStamps(ctx, scan.path, paths)
+	}) {
+		return nil
+	}
+	if ranked {
+		scan.modified, scan.ranked = modified, true
+	}
+	return stamps
+}
+
+func (d *Daemon) collectStamps(
+	ctx context.Context,
+	root string,
+	paths []string,
+) (map[string]fileStamp, time.Time, bool) {
 	var modified time.Time
 	result := make(map[string]fileStamp, len(paths))
 	for _, name := range paths {
-		info, err := d.fs.Stat(filepath.Join(scan.path, name))
-		if err != nil {
-			return nil
+		if ctx.Err() != nil {
+			return nil, time.Time{}, false
+		}
+		path := filepath.Join(root, name)
+		info, err := d.fs.Stat(path)
+		if err != nil || ctx.Err() != nil {
+			return nil, time.Time{}, false
 		}
 		if info.ModTime().After(modified) {
 			modified = info.ModTime()
@@ -695,25 +805,26 @@ func (d *Daemon) stamps(scan *saveScan, members []string) map[string]fileStamp {
 		if result == nil {
 			continue // Still measure the most recent member time.
 		}
-		// Virtual filesystems without native identity can still detect a
-		// size or time change within the read, but cannot elide a read.
-		if info.Sys() == nil {
-			result[name] = fileStamp{size: info.Size(), modified: info.ModTime()}
-			continue
-		}
-		stamp, ok := observationStamp(filepath.Join(scan.path, name), info)
-		if ok {
+		stamp, ok := observationStamp(path, info)
+		switch {
+		case ok:
 			result[name] = stamp
-		} else {
+		case name == "" || info.Sys() == nil:
+			// Plain files and virtual filesystems can still check size and
+			// mtime across a read without a reusable native identity.
+			result[name] = fileStamp{size: info.Size(), modified: info.ModTime()}
+		default:
 			result = nil
 		}
 	}
-	scan.modified, scan.ranked = modified, true
-	return result
+	return result, modified, true
 }
 
-func (d *Daemon) skipRead(scan *saveScan, members []string, quiet bool) bool {
-	scan.stamps = d.stamps(scan, members)
+func (d *Daemon) skipRead(ctx context.Context, scan *saveScan, members []string, quiet bool) bool {
+	scan.stamps = d.stamps(ctx, scan, members)
+	if ctx.Err() != nil {
+		return true
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	// A restored or superseded enrollment can still monitor paths. Wait
@@ -731,17 +842,13 @@ func (d *Daemon) skipRead(scan *saveScan, members []string, quiet bool) bool {
 
 // Only associate the digest with metadata stable across the read. Watcher
 // bytes are preloaded, so we cannot make that guarantee for those events.
-func (d *Daemon) verifyRead(scan *saveScan, members []string) bool {
-	if !scan.ranked {
-		// Recheck after transient metadata failures. Never choose a winner
-		// from an unranked disk read by dequeue order alone.
-		d.stamps(scan, members)
-		if !scan.ranked {
-			d.failedScan(scan)
-			return false
-		}
+func (d *Daemon) verifyRead(ctx context.Context, scan *saveScan, members []string) bool {
+	// A closing observation alone could rank old bytes using a replacement's time.
+	current := d.stamps(ctx, scan, members)
+	if ctx.Err() != nil {
+		return false
 	}
-	if scan.stamps != nil && !maps.Equal(scan.stamps, d.stamps(scan, members)) {
+	if scan.stamps == nil || !maps.Equal(scan.stamps, current) {
 		d.failedScan(scan)
 		return false
 	}

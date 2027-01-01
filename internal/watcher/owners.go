@@ -115,26 +115,32 @@ func (w *FSWatcher) rollback(added []string) {
 func (w *FSWatcher) admitLocked(path string, subtree bool) bool {
 	parent := filepath.Dir(path)
 	root, member := w.dirUnitRootOf[parent]
-	if !member {
-		root = parent
+	if member {
+		w.routeDirectoryOwnersLocked(root, path, subtree)
 	}
-	if w.owners[root] == nil {
-		if !subtree && w.filters[root] != nil && !w.filters[root](path) {
-			return false
-		}
-		if member {
-			w.scheduleRootLocked(root)
-		}
+	// A watched subtree can also be a separate plain game's root.
+	if subtree {
+		return false
+	}
+	if w.owners[parent] == nil {
 		return !member
 	}
-	return w.routeOwnersLocked(root, path, subtree)
+	for _, f := range w.owners[parent] {
+		if f.Subtree == nil && f.Allow(path) {
+			return true
+		}
+	}
+	return false
 }
 
-func (w *FSWatcher) routeOwnersLocked(root, path string, subtree bool) bool {
-	file, matched := false, false
+func (w *FSWatcher) routeDirectoryOwnersLocked(root, path string, subtree bool) {
+	if w.owners[root] == nil {
+		w.scheduleRootLocked(root)
+		return
+	}
+	matched := false
 	for id, f := range w.owners[root] {
 		if f.Subtree == nil {
-			file = file || !subtree && filepath.Dir(path) == root && f.Allow(path)
 			continue
 		}
 		if subtree && !f.Subtree(path) || !subtree && !f.Allow(path) {
@@ -150,7 +156,6 @@ func (w *FSWatcher) routeOwnersLocked(root, path string, subtree bool) bool {
 	if matched {
 		w.scheduleRootLocked(root)
 	}
-	return file
 }
 
 // TakeDirectoryChanges consumes the owners covered by a root notification.

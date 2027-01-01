@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 )
 
@@ -30,7 +31,7 @@ func (r *releaseTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		r.foreign.Add(1)
 		return nil, errors.New("unexpected foreign request")
 	}
-	if req.URL.Path == "/tray" {
+	if req.URL.Path == "/tray" || req.URL.Path == "/daemon" {
 		r.payload.Add(1)
 	}
 	return r.base.RoundTrip(req)
@@ -43,42 +44,58 @@ func trayRelease(t *testing.T, version, mode string) *HTTPUpdater {
 
 func signedRelease(t *testing.T, version, mode string, binary []byte) *HTTPUpdater {
 	t.Helper()
+	return signedComponents(t, version, mode, []byte("daemon "+version), binary)
+}
+
+func signedComponents(t *testing.T, version, mode string, daemonBinary, trayBinary []byte) *HTTPUpdater {
+	t.Helper()
 	pub, priv, _ := signing.GenerateKeypair()
-	digest := fmt.Sprintf("%x", sha256.Sum256(binary))
-	sig := signing.Sign(priv, binary)
-	if mode == "checksum" {
-		digest = "bad"
-	}
-	if mode == "signature" {
-		sig[0] ^= 1
-	}
 	mux := http.NewServeMux()
 	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
-	info := daemon.UpdateInfo{URL: srv.URL + "/tray", SignatureURL: srv.URL + "/tray.sig", SHA256: digest}
-	if mode == "origin" {
-		info.SignatureURL = "https://invalid.example/tray.sig"
+	component := func(path string, binary []byte) daemon.UpdateInfo {
+		url := srv.URL + path
+		info := daemon.UpdateInfo{
+			URL:          url,
+			SignatureURL: url + ".sig",
+			SHA256:       fmt.Sprintf("%x", sha256.Sum256(binary)),
+		}
+		sig := signing.Sign(priv, binary)
+		switch mode {
+		case "checksum":
+			info.SHA256 = "bad"
+		case "signature":
+			sig[0] ^= 1
+		case "origin":
+			info.SignatureURL = "https://invalid.example" + path + ".sig"
+		}
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			if mode == "missing" && path == "/tray" {
+				http.NotFound(w, r)
+				return
+			}
+			if mode == "redirect" {
+				http.Redirect(w, r, "http://127.0.0.1:1/blocked", http.StatusFound)
+				return
+			}
+			_, _ = w.Write(binary)
+		})
+		mux.HandleFunc(path+".sig", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(sig) })
+		return info
 	}
 	m := Manifest{
 		Version:   version,
-		Platforms: map[string]daemon.UpdateInfo{windowsPlatform: info},
-		Tray:      map[string]daemon.UpdateInfo{windowsPlatform: info},
+		Platforms: map[string]daemon.UpdateInfo{windowsPlatform: component("/daemon", daemonBinary)},
 	}
-	if mode == "daemon-only" {
-		m.Tray = nil
+	if mode != "daemon-only" {
+		m.Tray = map[string]daemon.UpdateInfo{windowsPlatform: component("/tray", trayBinary)}
 	}
 	body, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for path, data := range map[string][]byte{"/daemon/manifest.json": body, "/daemon/manifest.json.sig": signing.Sign(priv, body), "/tray": binary, "/tray.sig": sig} {
-		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
-			if path == "/tray" && mode == "redirect" {
-				http.Redirect(w, r, "http://127.0.0.1:1/blocked", http.StatusFound)
-				return
-			}
-			_, _ = w.Write(data)
-		})
+	for path, data := range map[string][]byte{"/daemon/manifest.json": body, "/daemon/manifest.json.sig": signing.Sign(priv, body)} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) })
 	}
 	u := newTestUpdater(t, srv, pub)
 	u.currentVersion = "2"
@@ -155,6 +172,10 @@ func TestComponentTrayAheadOfDaemon(t *testing.T) {
 	if err != nil || pair.Daemon == nil || pair.Tray == nil {
 		t.Fatal("missing release pair")
 	}
+	if pair.Daemon.URL != u.installURL+"/daemon" || pair.Tray.URL != u.installURL+"/tray" ||
+		pair.Daemon.SignatureURL == pair.Tray.SignatureURL || pair.Daemon.SHA256 == pair.Tray.SHA256 {
+		t.Fatal("expected distinct signed daemon and tray entries")
+	}
 	if err = u.Apply(t.Context(), pair.Tray, target); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +206,7 @@ type interleavedDownload struct {
 }
 
 func (r interleavedDownload) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path == "/tray.sig" {
+	if req.URL.Path == "/tray.sig" || req.URL.Path == "/daemon.sig" {
 		if err := r.other(); err != nil {
 			return nil, err
 		}
@@ -211,7 +232,9 @@ func TestComponentTrayFloorDuringDownload(t *testing.T) {
 				if want == daemon.ErrUpdateStorage {
 					return os.MkdirAll(u.trayRecordPath(), 0o700)
 				}
-				return u.writeTrayRecord(trayRecord{trayFloor: trayFloor{Version: "4", SHA256: "newer"}})
+				return u.writeTrayRecord(
+					updatefile.TrayRecord{TrayFloor: updatefile.TrayFloor{Version: "4", SHA256: "newer"}},
+				)
 			}}
 			if err = u.Apply(t.Context(), pair.Tray, target); !errors.Is(err, want) {
 				t.Fatalf("expected %v from the second floor check, got %v", want, err)
@@ -281,7 +304,9 @@ func TestComponentTrayBehindDaemon(t *testing.T) {
 	if err := os.WriteFile(target, old, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	prior := trayRecord{trayFloor: trayFloor{Version: "1", SHA256: fmt.Sprintf("%x", sha256.Sum256(old))}}
+	prior := updatefile.TrayRecord{
+		TrayFloor: updatefile.TrayFloor{Version: "1", SHA256: fmt.Sprintf("%x", sha256.Sum256(old))},
+	}
 	if err := u.writeTrayRecord(prior); err != nil {
 		t.Fatal(err)
 	}

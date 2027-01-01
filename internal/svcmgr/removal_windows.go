@@ -17,6 +17,23 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/appname"
 )
 
+func (f removalFile) linkedConfig() (bool, error) {
+	file, err := f.open()
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	return multipleLinks(file)
+}
+
+func multipleLinks(file *os.File) (bool, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
+		return false, fmt.Errorf("inspect configuration links: %w", err)
+	}
+	return info.NumberOfLinks != 1, nil
+}
+
 func redirected(info os.FileInfo) bool {
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	return !ok || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -489,6 +506,11 @@ func (f removalFile) removeVerified(dir *os.Root, name string) error {
 	info, err := file.Stat()
 	if err != nil || !f.matches(info) {
 		return errTargetChanged
+	}
+	if name == "env" && !info.IsDir() {
+		if linked, linkErr := multipleLinks(file); linkErr != nil || linked {
+			return errTargetChanged
+		}
 	}
 	deleteFile := byte(1)
 	err = windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo, &deleteFile, 1)

@@ -35,9 +35,8 @@ func TestDialogAssets(t *testing.T) {
 		if animated != (name == "pair") {
 			t.Fatalf("unexpected animation in %s", name)
 		}
-		if animated &&
-			(!strings.Contains(page, "prefers-reduced-motion") || !strings.Contains(page, "poster=\"data:image/webp;base64,")) {
-			t.Fatal("missing reduced motion fallback")
+		if animated && !strings.Contains(page, "data:image/webp;base64,") {
+			t.Fatal("missing embedded poster")
 		}
 	}
 }

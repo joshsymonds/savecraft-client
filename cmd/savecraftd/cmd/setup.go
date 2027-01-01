@@ -30,6 +30,7 @@ type setupDeps struct {
 	writeEnv       func(path string, vars map[string]string) error
 	startDaemon    func(context.Context, *registerResult, string) error
 	startTray      func(trayPath string, args ...string) error
+	trayReady      func(path, port, version, generation string) bool
 	boot           func(ctx context.Context) (*localapi.BootResponse, error)
 	link           func(ctx context.Context) (*localapi.LinkResponse, int, error)
 	sleep          func(d time.Duration)
@@ -87,6 +88,9 @@ func defaultSetupDeps(appName string, client *localapi.Client) setupDeps {
 		startTray: func(path string, args ...string) error {
 			return startTrayProcess(envfile.EnvFilePath(appName), path, args...)
 		},
+		trayReady: func(path, port, version, generation string) bool {
+			return svcmgr.WaitTrayPoll(appName, path, port, version, generation)
+		},
 		boot:  client.Boot,
 		link:  client.Link,
 		sleep: time.Sleep,
@@ -140,11 +144,6 @@ from stale state automatically.`,
 				return &commandError{"Could not locate the daemon executable. Check the installation.", exeErr}
 			}
 
-			trayPath := filepath.Join(filepath.Dir(exePath), "savecraft-tray"+trayBinaryExt())
-			if _, statErr := os.Stat(trayPath); statErr != nil {
-				trayPath = ""
-			}
-
 			client, err := localapi.NewProfileClient("http://localhost:"+port, appName)
 			if err != nil {
 				return &commandError{"Could not identify the current user. Check the Savecraft profile.", err}
@@ -159,7 +158,7 @@ from stale state automatically.`,
 				envPath:    envfile.EnvFilePath(appName),
 				authToken:  os.Getenv(envAuthToken),
 				hostname:   hostname,
-				trayPath:   trayPath,
+				trayPath:   setupTrayPath(exePath, runtime.GOOS == osWindows),
 				output:     cmd.OutOrStdout(),
 			}
 
@@ -171,6 +170,17 @@ from stale state automatically.`,
 		serializeSetup(command, envfile.EnvFilePath(appName))
 	}
 	return command
+}
+
+// Windows ships both executables. Let Start report a missing or inaccessible tray.
+func setupTrayPath(exePath string, required bool) string {
+	path := filepath.Join(filepath.Dir(exePath), "savecraft-tray"+trayBinaryExt())
+	if !required {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return ""
+		}
+	}
+	return path
 }
 
 // Hold the profile from the first read through readiness. A second
@@ -225,7 +235,8 @@ func runSetup(ctx context.Context, cfg setupConfig, deps setupDeps) error {
 	}
 	if cfg.trayPath != "" {
 		if trayErr := deps.startTray(cfg.trayPath); trayErr != nil {
-			return fmt.Errorf("start tray: %w", trayErr)
+			fmt.Fprintln(output)
+			return &commandError{"Could not start tray. Check the Savecraft installation and rerun setup.", trayErr}
 		}
 	}
 	fmt.Fprintln(output, " done")
@@ -251,8 +262,8 @@ func setupCredentials(ctx context.Context, cfg *setupConfig, deps setupDeps, out
 		err := deps.verifyToken(verifyCtx, cfg.serverURL, cfg.authToken)
 		cancel()
 		if cfg.profileLocked {
-			if _, checkErr := currentRegistration(cfg.envPath, saved); checkErr != nil {
-				return &commandError{"Credentials changed. Run setup again.", checkErr}
+			if profileErr := cfg.confirmRegistration(saved, deps, errors.Is(err, errTokenRejected)); profileErr != nil {
+				return profileErr
 			}
 		}
 		switch {
@@ -285,7 +296,24 @@ func setupCredentials(ctx context.Context, cfg *setupConfig, deps setupDeps, out
 	return nil
 }
 
-func (cfg setupConfig) checkOverrides(saved map[string]string) error {
+func (cfg *setupConfig) confirmRegistration(saved map[string]string, deps setupDeps, rejected bool) error {
+	current, checkErr := currentRegistration(cfg.envPath, saved)
+	if checkErr != nil {
+		return &commandError{"Credentials changed. Run setup again.", checkErr}
+	}
+	// Give a reused pre-generation profile an identity before activation.
+	// Keep the saved credentials and settings even when verification is offline.
+	if cfg.generation == "" && current[envAuthToken] != "" && !rejected {
+		cfg.generation = rand.Text()
+		current[envGeneration] = cfg.generation
+		if writeErr := deps.writeEnv(cfg.envPath, current); writeErr != nil {
+			return &commandError{persistAdvice, writeErr}
+		}
+	}
+	return nil
+}
+
+func (cfg *setupConfig) checkOverrides(saved map[string]string) error {
 	if saved[envAuthToken] != "" {
 		origin := saved[envServerURL]
 		if origin == "" {
@@ -298,31 +326,53 @@ func (cfg setupConfig) checkOverrides(saved map[string]string) error {
 				"saved credentials conflict with environment overrides, clear SAVECRAFT_AUTH_TOKEN, SAVECRAFT_SOURCE_UUID and SAVECRAFT_SERVER_URL before setup",
 			)
 		}
+		if origin != "" {
+			cfg.serverURL = origin
+		}
 	}
 	return nil
 }
 
-func (cfg setupConfig) ready(boot *localapi.BootResponse) bool {
+func (cfg *setupConfig) ready(boot *localapi.BootResponse) bool {
 	return (cfg.version == "" || boot.Version == cfg.version) &&
 		(cfg.generation == "" || cfg.generation == boot.Generation) &&
 		(boot.State == localapi.StateRunning || boot.State == localapi.StateRegistered)
+}
+
+// A ready sample requires either a confirmed link or a successful local
+// link response. An expired code leaves setup waiting for a replacement.
+func checkSetupLink(ctx context.Context, linked bool, deps setupDeps, output io.Writer) (ready, done bool) {
+	if linked {
+		fmt.Fprintln(output, "  Already linked to your account.")
+		return true, true
+	}
+	link, status, err := deps.link(ctx)
+	if err != nil {
+		return false, false
+	}
+	if status == http.StatusOK && link != nil && link.ValidAt(time.Now()) {
+		printLinkCode(output, link.LinkCode, link.LinkURL)
+		return true, true
+	}
+	return true, false
 }
 
 func setupPollLink(parent context.Context, cfg setupConfig, deps setupDeps, output io.Writer) error {
 	fmt.Fprintln(output, "  [4/4] Waiting for daemon...")
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
+	trayReady := cfg.trayPath == ""
 	ready := false
 	for _, delay := range setupPollSchedule() {
 		deps.sleep(delay)
 		if ctx.Err() != nil {
 			break
 		}
+		ready = false
 		boot, err := deps.boot(ctx)
 		if err != nil && ctx.Err() != nil {
 			break
 		}
-		ready = false
 		if err != nil {
 			continue
 		}
@@ -332,19 +382,17 @@ func setupPollLink(parent context.Context, cfg setupConfig, deps setupDeps, outp
 		if !cfg.ready(boot) {
 			continue
 		}
-		ready = true
-		if boot.Linked {
-			fmt.Fprintln(output, "  Already linked to your account.")
+		trayReady = trayReady || deps.trayReady(cfg.trayPath, cfg.statusPort, boot.Version, boot.Generation)
+		if !trayReady {
+			return &commandError{"Tray did not become ready. Restart the Savecraft tray and rerun setup.", nil}
+		}
+		var done bool
+		ready, done = checkSetupLink(ctx, boot.Linked, deps, output)
+		if done {
 			return nil
 		}
-		link, status, err := deps.link(ctx)
-		if err != nil {
-			ready = ctx.Err() != nil
-			continue
-		}
-		if status == http.StatusOK && link != nil && link.ValidAt(time.Now()) {
-			printLinkCode(output, link.LinkCode, link.LinkURL)
-			return nil
+		if !ready && ctx.Err() != nil {
+			break
 		}
 	}
 	return setupPollResult(parent.Err(), ready, output)

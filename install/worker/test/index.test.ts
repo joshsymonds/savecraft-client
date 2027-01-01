@@ -90,6 +90,21 @@ describe("install worker", () => {
 			expect(new Uint8Array(await setup.arrayBuffer())).toEqual(FAKE_BINARY);
 		});
 
+		it("keeps both MSI bookmarks on the verified version after a delayed older upload", async () => {
+			const file = `${env.APP_NAME}-setup.exe`;
+			await env.INSTALL.put(`daemon/v3.0.1/${file}`, FAKE_BINARY);
+			await env.INSTALL.put("daemon/setup.json", JSON.stringify({version: "3.0.1"}));
+			await env.INSTALL.put(`daemon/${file}`, "delayed 3.0.0");
+			for (const prefix of ["", "v2.5.4/"]) {
+				const alias = `${env.INSTALL_URL}/daemon/${prefix}${env.APP_NAME}.msi`;
+				const redirect = await SELF.fetch(alias, {redirect: "manual"});
+				expect(redirect.status).toBe(302);
+				const setup = await SELF.fetch(redirect.headers.get("location")!);
+				expect(new Uint8Array(await setup.arrayBuffer())).toEqual(FAKE_BINARY);
+				expect(setup.headers.get("cache-control")).toBe("no-store");
+			}
+		});
+
 		const windowsBrowserAgents = [
 			"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 			"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",

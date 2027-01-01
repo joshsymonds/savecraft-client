@@ -87,23 +87,18 @@ func TestMSILifecycle(t *testing.T) {
 	port := strings.TrimPrefix(f.api, "http://localhost:")
 	msi, err := filepath.Abs("dist/savecraft.msi")
 	check(t, err)
+	// The placeholder payloads in layout.sh are independent of the fixture version.
+	fingerprint, err := exec.CommandContext(t.Context(), "bash", "install/windows/layout.sh").Output()
+	check(t, err)
+	layout := strings.TrimSpace(string(fingerprint))
 	install := func(action, version string) {
 		t.Helper()
 		if version != "" {
-			run(
-				t,
-				exec.CommandContext(
-					t.Context(),
-					"just",
-					"build-tray",
-					"windows",
-					"amd64",
-					"savecraft",
-					port,
-					f.URL,
-					version,
-				),
+			tray := exec.CommandContext(
+				t.Context(), "just", "build-tray", "windows", "amd64", "savecraft", port, f.URL, version,
 			)
+			tray.Env = append(os.Environ(), "SAVECRAFT_MSI_LAYOUT="+layout)
+			run(t, tray)
 			f.buildDaemon(t, version, "dist/savecraft-daemon-windows-amd64.exe")
 			run(t, exec.CommandContext(t.Context(), "just", "build-msi", version))
 		}
@@ -134,8 +129,6 @@ func TestMSILifecycle(t *testing.T) {
 	f.uploads(t, func() { f.resumeWindows(t) })
 	// Exercise the linked maintenance contract against a running installation
 	// separately so failures here are distinguishable from MSI error 1603.
-	layout, err := exec.CommandContext(t.Context(), "bash", "install/windows/layout.sh").Output()
-	check(t, err)
 	base := os.Getenv("LOCALAPPDATA")
 	inspect := exec.CommandContext(
 		t.Context(),
@@ -147,7 +140,7 @@ func TestMSILifecycle(t *testing.T) {
 	)
 	inspect.Env = append(
 		os.Environ(),
-		"SAVECRAFT_LAYOUT="+strings.TrimSpace(string(layout)),
+		"SAVECRAFT_LAYOUT="+layout,
 		"SAVECRAFT_FOLDER="+filepath.Dir(f.bin),
 	)
 	out, err := inspect.CombinedOutput()

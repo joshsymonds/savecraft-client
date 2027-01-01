@@ -23,7 +23,6 @@ func TestDeliveryRotation(t *testing.T) {
 	ws.isConnected = true
 	runner := d2rRunner()
 	d := New(d2rConfig(), d2rFS(), newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
-	stored := map[string]float64{}
 	for i, slot := range []string{"A", "B", "A"} {
 		state := newD2RState()
 		state.Sections = map[string]Section{
@@ -32,12 +31,16 @@ func TestDeliveryRotation(t *testing.T) {
 		}
 		runner.results["d2r"] = state
 		d.parseAndPush(t.Context(), "d2r", "/saves/d2r/"+slot+".d2s", slot+".d2s", []byte{byte(i)}, true)
-		for _, s := range confirmDelivery(t, d, ws, i).Sections {
-			stored[s.Name] = s.Data.Fields["value"].GetNumberValue()
+		if n := countEventType(ws, "pushSave"); n != i+1 {
+			t.Fatalf("after turn %d got %d pushes, want %d", i+1, n, i+1)
 		}
-		if stored["inventory"] != float64(1+i%2) || stored["turn"] != float64(i+1) {
-			t.Fatalf("after turn %d stored %v", i+1, stored)
+		push := ws.sentProto("pushSave", i).GetPushSave()
+		if push.GetGameId() != "d2r" || push.GetIdentity().GetName() != "Hammerdin" {
+			t.Fatalf("turn %d pushed %q/%q, want d2r/Hammerdin", i+1, push.GetGameId(), push.GetIdentity().GetName())
 		}
+		// Each complete snapshot replaces the previous contents of this save.
+		checkSnapshotSections(t, push, state.Sections)
+		confirmPush(t, d, push)
 	}
 }
 

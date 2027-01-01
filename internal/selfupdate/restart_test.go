@@ -290,16 +290,27 @@ func TestComponentTrayStartup(t *testing.T) {
 			}
 			original := installedImageInfo(t, path)
 			stopped := false
-			err := restartTray(t.Context(), path, func(name string, pid int) (bool, error) {
+			stop := func(name string, pid int) (string, error) {
 				stopped = true
 				if name != path || pid <= 0 {
 					t.Error("incorrect process selection")
 				}
 				if tc.mode == "stop-error" {
-					return false, errors.New("cannot stop")
+					return "", errors.New("cannot stop")
 				}
-				return tc.running, nil
-			})
+				if tc.running {
+					return path, nil
+				}
+				return "", nil
+			}
+			h := trayHandoff{stop, restoreTray, func(ctx context.Context, image string) error {
+				if !relaunch {
+					t.Errorf("unexpected launch of %q", image)
+					return nil
+				}
+				return relaunchTray(ctx, image)
+			}}
+			err := h.restart(t.Context(), path)
 			if !stopped || (err == nil) != (tc.mode == "ready") {
 				t.Fatalf("startup: %v", err)
 			}
@@ -325,7 +336,7 @@ func TestComponentTrayStartup(t *testing.T) {
 	if err := os.WriteFile(path+stageSuffix, []byte("bad"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := restartTray(t.Context(), path, nil); err == nil {
+	if err := (trayHandoff{}).restart(t.Context(), path); err == nil {
 		t.Error("launched bad image")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -358,7 +369,7 @@ func TestComponentRunningImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = commitImage(next, target, publish); err != nil {
+	if _, err = commitImage(next, target, "", publish); err != nil {
 		t.Fatal(err)
 	}
 	// Model the old daemon returning from Finish after acknowledgment.
@@ -401,6 +412,12 @@ func runGeneration(mode string, inherited *os.File) int {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(path + ".returned"); err == nil {
+			// Exceed the pipe buffer so completion requires the service PID to
+			// drain it after reaping the middle generation. An early close fails
+			// the write even if this child runs first.
+			if _, err := inherited.Write(make([]byte, 2<<20)); err != nil {
+				return 10
+			}
 			if os.WriteFile(path+".done", nil, 0o600) != nil {
 				return 8
 			}
@@ -454,7 +471,8 @@ func TestComponentTrayRollbackRepair(t *testing.T) {
 				seedPrevious(t, path)
 			}
 			u.SetTrayTarget(path, func(ctx context.Context, target string) error {
-				err := restartTray(ctx, target, func(string, int) (bool, error) { return false, nil })
+				h := trayHandoff{stop: func(string, int) (string, error) { return "", nil }, restore: restoreTray}
+				err := h.restart(ctx, target)
 				if state == "interrupted" && errors.Is(err, errRolledBack) {
 					panic(err) // Simulate interruption before installTray can update the journal.
 				}
@@ -510,7 +528,13 @@ func TestComponentStopDuringStandby(t *testing.T) {
 
 func testStopDuringStandby(t *testing.T, component string) {
 	t.Helper()
-	path := installFixture(t, "stall")
+	var path string
+	if component == "tray" {
+		path = filepath.Join(t.TempDir(), "tray.exe")
+		seedPrevious(t, path)
+	} else {
+		path = installFixture(t, "stall")
+	}
 	marker := path + ".started"
 	t.Setenv("SAVECRAFT_TEST_PATH", marker)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -520,10 +544,11 @@ func testStopDuringStandby(t *testing.T, component string) {
 	if component == "tray" {
 		u := replacementRelease(t, "stall")
 		u.SetTrayTarget(path, func(ctx context.Context, target string) error {
-			return restartTray(ctx, target, func(string, int) (bool, error) {
+			h := trayHandoff{stop: func(string, int) (string, error) {
 				t.Error("stopped previous tray during shutdown")
-				return false, errors.New("unexpected stop")
-			})
+				return "", errors.New("unexpected stop")
+			}}
+			return h.restart(ctx, target)
 		})
 		pair, err := u.Check(ctx, "2", windowsPlatform)
 		if err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,15 @@ import (
 
 	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 )
+
+func nativeMonitorFixture(cfg Config, files *fakeFS) {
+	for id, game := range cfg.Games {
+		game.SavePath = filepath.FromSlash(game.SavePath)
+		cfg.Games[id] = game
+	}
+	nativeFixturePaths(files.dirs)
+	nativeFixturePaths(files.files)
+}
 
 type failingWatcher struct {
 	*fakeWatcher
@@ -40,7 +48,8 @@ func TestMonitorFailedRegistration(t *testing.T) {
 		if directory {
 			cfg, files, pm, id, root = palworldConfig(), palworldFS(), palworldPluginManager(), "palworld", palworldSaveDir
 		}
-		w := &failingWatcher{newFakeWatcher(), map[string]bool{root: true}}
+		nativeMonitorFixture(cfg, files)
+		w := &failingWatcher{newFakeWatcher(), map[string]bool{filepath.FromSlash(root): true}}
 		ws := newFakeWSClient()
 		d := New(
 			cfg,
@@ -52,7 +61,7 @@ func TestMonitorFailedRegistration(t *testing.T) {
 			nil,
 			testLogger(),
 		)
-		d.allowedSaveRoots = []string{"/saves"}
+		d.allowedSaveRoots = []string{filepath.FromSlash("/saves")}
 		d.scanGame(t.Context(), id, cfg.Games[id], false)
 		if d.Status().Games[id].Watching || countEventType(ws, "watching") != 0 {
 			t.Errorf("%s reported watching with zero successful registrations", id)
@@ -70,6 +79,7 @@ func TestMonitorEmptyThenFirstSave(t *testing.T) {
 	files := d2rFS()
 	files.dirs["/saves/d2r"] = nil
 	cfg := d2rConfig()
+	nativeMonitorFixture(cfg, files)
 	ws := newFakeWSClient()
 	d := New(cfg, files, newFakeWatcher(), d2rRunner(), ws, &fakePluginManager{}, nil, testLogger())
 	d.scanGame(t.Context(), "d2r", cfg.Games["d2r"], false)
@@ -121,7 +131,7 @@ func TestMonitorRecovery(t *testing.T) {
 	f := newSyncFixture("d2r")
 	d, ws, files := f.d, f.ws, f.fs
 	cfg := d.cfg
-	const root = "/saves/d2r"
+	root := filepath.Dir(f.member)
 	w := &failingWatcher{newFakeWatcher(), map[string]bool{root: true}}
 	d.watcher = w
 	clear(d.watchedDirs)
@@ -193,6 +203,7 @@ func TestMonitorLockedRead(t *testing.T) {
 
 func TestMonitorControlDuringParse(t *testing.T) {
 	cfg, files, ws := d2rConfig(), d2rFS(), newFakeWSClient()
+	nativeMonitorFixture(cfg, files)
 	runner := &blockingRunner{started: make(chan struct{}), release: make(chan struct{}), state: newD2RState()}
 	d := New(cfg, files, newFakeWatcher(), runner, ws, nil, nil, testLogger())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -220,44 +231,40 @@ func TestMonitorControlDuringParse(t *testing.T) {
 
 func TestMonitorCoalesceAndOverflow(t *testing.T) {
 	cfg, files, ws := d2rConfig(), d2rFS(), newFakeWSClient()
+	nativeMonitorFixture(cfg, files)
 	d := New(cfg, files, newFakeWatcher(), d2rRunner(), ws, nil, nil, testLogger())
 	q := &fileQueue{jobs: make(map[gamePath]fileJob)}
 	d.work = q
 	d.scanGame(t.Context(), "d2r", cfg.Games["d2r"], false)
+	root := cfg.Games["d2r"].SavePath
 	for range 1000 {
-		d.handleFileEvent(t.Context(), FileEvent{Path: "/saves/d2r/Hammerdin.d2s"})
+		d.handleFileEvent(t.Context(), FileEvent{Path: filepath.Join(root, "Hammerdin.d2s")})
 	}
 	if len(q.jobs) != 1 {
 		t.Fatal("duplicate work")
 	}
 	for i := range maxUnscanned + 1 {
-		d.handleFileEvent(t.Context(), FileEvent{Path: fmt.Sprintf("/saves/d2r/%d.d2s", i)})
+		d.handleFileEvent(t.Context(), FileEvent{Path: filepath.Join(root, fmt.Sprintf("%d.d2s", i))})
 	}
 	if !q.overflow || len(q.jobs) != maxUnscanned+1 || files.readFileCount != 0 {
 		t.Fatal("unbounded intake")
 	}
-	files.dirs["/saves/d2r"] = []string{"latest.d2s"}
-	files.files["/saves/d2r/latest.d2s"] = []byte("latest")
+	latest := filepath.Join(root, "latest.d2s")
+	files.dirs[root] = []string{"latest.d2s"}
+	files.files[latest] = []byte("latest")
 	d.reconcile(t.Context())
-	if len(q.jobs) != 1 || q.jobs[gamePath{"d2r", "/saves/d2r/latest.d2s"}].game != "d2r" {
+	if len(q.jobs) != 1 || q.jobs[gamePath{"d2r", latest}].game != "d2r" {
 		t.Fatal("lost latest eligible path")
 	}
 }
 
-type deniedParent struct{ *fakeFS }
-
-func (d deniedParent) ReadDir(path string) ([]fs.DirEntry, error) {
-	if path == "/saves/palworld/SaveGames" {
-		return nil, os.ErrPermission
-	}
-	return d.fakeFS.ReadDir(path)
-}
-
 func TestMonitorDeniedGlobParent(t *testing.T) {
-	cfg, ws := palworldConfig(), newFakeWSClient()
+	cfg, files, ws := palworldConfig(), palworldFS(), newFakeWSClient()
+	nativeMonitorFixture(cfg, files)
+	tree := &flakyTree{fakeFS: files, denied: filepath.FromSlash("/saves/palworld/SaveGames"), err: os.ErrPermission}
 	d := New(
 		cfg,
-		deniedParent{palworldFS()},
+		tree,
 		newFakeWatcher(),
 		&fakeRunner{},
 		ws,
@@ -265,15 +272,16 @@ func TestMonitorDeniedGlobParent(t *testing.T) {
 		nil,
 		testLogger(),
 	)
-	d.allowedSaveRoots = []string{"/saves"}
+	d.allowedSaveRoots = []string{filepath.FromSlash("/saves")}
 	d.scanGame(t.Context(), "palworld", cfg.Games["palworld"], false)
-	if d.Status().Games["palworld"].WatchError == "" || countEventType(ws, "gameNotFound") != 0 {
+	if tree.calls == 0 || d.Status().Games["palworld"].WatchError == "" || countEventType(ws, "gameNotFound") != 0 {
 		t.Fatalf("denial mistaken for missing path: %v", ws.sentEventTypes())
 	}
 }
 
 func TestMonitorAdmissionAndDisable(t *testing.T) {
 	cfg, files, ws := d2rConfig(), d2rFS(), newFakeWSClient()
+	nativeMonitorFixture(cfg, files)
 	game := cfg.Games["d2r"]
 	game.FilePatterns = []string{"Hero*"}
 	game.ExcludeSaves = []string{"hero2.d2s"}
@@ -283,7 +291,7 @@ func TestMonitorAdmissionAndDisable(t *testing.T) {
 	q := &fileQueue{jobs: map[gamePath]fileJob{}}
 	d.work = q
 	for _, name := range []string{"Hero1.tmp", "Hero2.d2s", "NPC.d2s"} {
-		path := game.SavePath + "/" + name
+		path := filepath.Join(game.SavePath, name)
 		files.files[path] = []byte("excluded")
 		d.handleFileEvent(t.Context(), FileEvent{Path: path})
 		if len(q.jobs) != 0 {
@@ -295,8 +303,9 @@ func TestMonitorAdmissionAndDisable(t *testing.T) {
 			t.Fatalf("read excluded %s", name)
 		}
 	}
-	files.files[game.SavePath+"/Hero1.d2s"] = []byte("accepted")
-	d.handleFileEvent(t.Context(), FileEvent{Path: game.SavePath + "/Hero1.d2s"})
+	hero := filepath.Join(game.SavePath, "Hero1.d2s")
+	files.files[hero] = []byte("accepted")
+	d.handleFileEvent(t.Context(), FileEvent{Path: hero})
 	d.processFile(t.Context(), q.pop())
 	if files.readFileCount != 1 {
 		t.Fatal("eligible control was not read")
@@ -304,7 +313,7 @@ func TestMonitorAdmissionAndDisable(t *testing.T) {
 	files.readFileCount = 0
 	game.Enabled = false
 	d.storeGameCfg("d2r", game)
-	d.handleFileEvent(t.Context(), FileEvent{Path: "/saves/d2r/Hero1.d2s"})
+	d.handleFileEvent(t.Context(), FileEvent{Path: hero})
 	if len(q.jobs) != 0 || files.readFileCount != 0 {
 		t.Fatal("admitted save after disable")
 	}
@@ -312,23 +321,25 @@ func TestMonitorAdmissionAndDisable(t *testing.T) {
 
 func TestMonitorFirstWorldAfterEmptyGlob(t *testing.T) {
 	cfg, files, ws := palworldConfig(), palworldFS(), newFakeWSClient()
-	const parent = "/saves/palworld/SaveGames/76561198000000001"
-	delete(files.dirs, palworldSaveDir)
+	nativeMonitorFixture(cfg, files)
+	world := filepath.FromSlash(palworldSaveDir)
+	parent := filepath.Dir(world)
+	delete(files.dirs, world)
 	files.dirs[parent] = nil
 	runner := &fakeRunner{results: map[string]*GameState{"palworld": newFixtureState("palworld")}}
 	d := New(cfg, files, newFakeWatcher(), runner, ws, palworldPluginManager(), nil, testLogger())
-	d.allowedSaveRoots = []string{"/saves"}
+	d.allowedSaveRoots = []string{filepath.FromSlash("/saves")}
 	d.scanGame(t.Context(), "palworld", cfg.Games["palworld"], false)
 	if countEventType(ws, "watching") != 0 {
 		t.Fatal("empty glob registered")
 	}
 	files.dirs[parent] = []string{"SAVEID1"}
-	files.dirs[palworldSaveDir] = nil
+	files.dirs[world] = nil
 	d.reconcile(t.Context())
 	if g := d.Status().Games["palworld"]; !g.Watching || g.FilesMonitored != 0 || len(runner.calls) != 0 {
 		t.Fatal(g)
 	}
-	files.dirs[palworldSaveDir] = []string{"Level.sav"}
+	files.dirs[world] = []string{"Level.sav"}
 	d.reconcile(t.Context())
 	if countEventType(ws, "pushSave") != 1 || d.Status().Games["palworld"].FilesMonitored != 1 {
 		t.Fatal("missed first world without notification")
@@ -338,8 +349,9 @@ func TestMonitorFirstWorldAfterEmptyGlob(t *testing.T) {
 func TestMonitorMemberGlob(t *testing.T) {
 	f := newSyncFixture("palworld")
 	f.fs.dirs[f.path] = []string{"Players1"}
-	f.fs.dirs[f.path+"/Players1"] = []string{"hero.sav"}
-	f.fs.files[f.path+"/Players1/hero.sav"] = []byte("hero")
+	players := filepath.Join(f.path, "Players1")
+	f.fs.dirs[players] = []string{"hero.sav"}
+	f.fs.files[filepath.Join(players, "hero.sav")] = []byte("hero")
 	for _, pattern := range []string{"Players[^/]*/*.sav", "Players1[/]*.sav", `Players1\/*.sav`} {
 		members := []string{pattern}
 		got, err := f.d.listMembers(t.Context(), f.path, members, nil)

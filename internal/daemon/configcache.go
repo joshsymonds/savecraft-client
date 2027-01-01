@@ -31,12 +31,16 @@ func saveConfigCache(configDir, source string, games map[string]GameConfig) erro
 	if configDir == "" || source == "" {
 		return nil
 	}
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
-	}
 	data, err := json.MarshalIndent(enrollment{source, games}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
+	}
+	return writeCache(configDir, configCacheFile, data)
+}
+
+func writeCache(configDir, name string, data []byte) error {
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
 	}
 	// Replace the cache entry without truncating a save that shares its inode.
 	staged, err := os.CreateTemp(configDir, ".config-cache-*")
@@ -45,7 +49,7 @@ func saveConfigCache(configDir, source string, games map[string]GameConfig) erro
 	}
 	_, writeErr := staged.Write(data)
 	if err = errors.Join(writeErr, staged.Close()); err == nil {
-		err = os.Rename(staged.Name(), filepath.Join(configDir, configCacheFile))
+		err = os.Rename(staged.Name(), filepath.Join(configDir, name))
 	}
 	if err != nil {
 		return errors.Join(fmt.Errorf("write config cache: %w", err), os.Remove(staged.Name()))

@@ -120,25 +120,31 @@ type appConfig struct {
 	Daemon     daemon.Config
 }
 
-// Fold only the ASCII DNS host. Keep the original spelling of the scheme,
-// port and everything after the authority, including escapes and delimiters.
+// Fold ASCII DNS host case and the HTTPS default port. Preserve the scheme
+// and everything after the authority, including escapes and delimiters.
 func setupServerKey(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.User != nil {
 		return raw
 	}
 	scheme, address, _ := strings.Cut(raw, "://")
-	host := parsed.Hostname()
-	suffix, ok := strings.CutPrefix(address, host)
-	if !ok || host == "" {
+	authority := parsed.Host
+	suffix, ok := strings.CutPrefix(address, authority)
+	if !ok || parsed.Hostname() == "" {
 		return raw
 	}
-	for _, c := range host {
-		if c > 127 {
-			return raw
-		}
+	if scheme == "https" && parsed.Port() == "443" {
+		authority = strings.TrimSuffix(authority, ":443")
 	}
-	return scheme + "://" + strings.ToLower(host) + suffix
+	if !strings.HasPrefix(authority, "[") {
+		for _, c := range authority {
+			if c > 127 {
+				return raw
+			}
+		}
+		authority = strings.ToLower(authority)
+	}
+	return scheme + "://" + authority + suffix
 }
 
 // requireSecureURL rejects any server/install URL that is not TLS-protected.

@@ -9,7 +9,7 @@ import (
 // Only two installer settings can differ in the next shell. Recover them
 // solely for byte-for-byte comparison. Neither value selects cleanup targets,
 // the unit path, the executable, or the service to stop.
-func matchesInstalledUnit(contents string, cfg Config, binary string) bool {
+func matchesInstalledUnit(contents string, cfg Config, binary string, previousConfig bool) bool {
 	paths := resolvePaths(cfg, os.Getenv("HOME"), binary, nil)
 	unescape := strings.NewReplacer(`\\`, `\`, `\"`, `"`, "%%", "%")
 	for line := range strings.SplitSeq(contents, "\n") {
@@ -31,7 +31,27 @@ func matchesInstalledUnit(contents string, cfg Config, binary string) bool {
 		strings.Trim(paths.port, "0123456789") != "" {
 		return false
 	}
-	return contents == paths.render(cfg, binary)
+	if match := paths.matchesLayout(contents, cfg, binary); match || !previousConfig {
+		return match
+	}
+	// The old login unit used ~/.config. The cache may have moved
+	// from its default at the same time or retained a custom location.
+	paths.config = filepath.Join(paths.home, ".config", cfg.AppName)
+	if paths.matchesLayout(contents, cfg, binary) {
+		return true
+	}
+	paths.cache = filepath.Join(paths.home, ".cache", cfg.AppName)
+	return paths.matchesLayout(contents, cfg, binary)
+}
+
+// Directory contents may have changed since registration. Compare both
+// exact generated layouts without inspecting or trusting the current siblings.
+func (p unitPaths) matchesLayout(contents string, cfg Config, binary string) bool {
+	if contents == p.render(cfg, binary) {
+		return true
+	}
+	p.bin = ""
+	return contents == p.render(cfg, binary)
 }
 
 // Keep the exact pre-XDG unit output for existing user installations.

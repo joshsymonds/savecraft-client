@@ -180,7 +180,9 @@ func inspectFile(path string) (removalFile, error) {
 }
 
 func (f removalFile) matches(info os.FileInfo) bool {
-	return os.SameFile(info, f.info) && !redirected(info) &&
+	// Only verified Linux login links are planned as symlinks.
+	return os.SameFile(info, f.info) && info.Mode().Type() == f.info.Mode().Type() &&
+		(!redirected(info) || f.info.Mode()&os.ModeSymlink != 0) &&
 		(info.IsDir() || (info.Size() == f.info.Size() && info.ModTime().Equal(f.info.ModTime())))
 }
 
@@ -259,6 +261,7 @@ type removalPlan struct {
 	vars         map[string]string
 	skippedCache bool
 	sharedConfig bool
+	linkedConfig bool
 }
 
 // Only prune empty directories that contained an identified file.
@@ -277,8 +280,12 @@ func (plan *removalPlan) prune(path string) error {
 }
 
 func planRemoval(paths UninstallPaths) (*removalPlan, error) {
+	return planRemovalWithKey(paths, signing.PublicKey())
+}
+
+func planRemovalWithKey(paths UninstallPaths, key ed25519.PublicKey) (*removalPlan, error) {
 	plan := &removalPlan{}
-	for _, path := range []string{paths.ConfigDir, paths.CacheDir, paths.DataDir} {
+	for _, path := range []string{paths.ConfigDir, paths.DataDir} {
 		if path == "" {
 			continue
 		}
@@ -294,7 +301,7 @@ func planRemoval(paths UninstallPaths) (*removalPlan, error) {
 	if err := plan.addConfig(paths.ConfigDir); err != nil {
 		return nil, err
 	}
-	if err := plan.addPlugins(filepath.Join(paths.DataDir, "plugins"), signing.PublicKey()); err != nil {
+	if err := plan.addPlugins(filepath.Join(paths.DataDir, "plugins"), key); err != nil {
 		return nil, err
 	}
 	if paths.Binary != "" {
@@ -318,10 +325,26 @@ func (plan *removalPlan) addBinary(path string) error {
 	return nil
 }
 
-func (plan *removalPlan) addConfig(dir string) error {
+func inspectConfig(dir string) (removalFile, bool, error) {
 	env, err := inspectFile(filepath.Join(dir, "env"))
 	if err != nil || env.info == nil {
+		return env, false, err
+	}
+	linked, err := env.linkedConfig()
+	return env, linked, err
+}
+
+func (plan *removalPlan) addConfig(dir string) error {
+	env, linked, err := inspectConfig(dir)
+	if err != nil || env.info == nil {
 		return err
+	}
+	plan.config = env
+	// Another profile may own the registration. Don't read or use its credentials.
+	plan.linkedConfig = linked
+	if plan.linkedConfig {
+		plan.sharedConfig = true
+		return nil
 	}
 	file, err := env.open()
 	if err != nil {
@@ -332,7 +355,6 @@ func (plan *removalPlan) addConfig(dir string) error {
 	if err != nil {
 		return err
 	}
-	plan.config = env
 	plan.vars = vars
 	if shared {
 		// Neither the file nor its parent belongs in the deletion plan.
@@ -479,14 +501,12 @@ func Uninstall(
 	deregister func(map[string]string),
 	noService bool,
 ) error {
-	system := removalSystem{run: removalRunner(ctx), proc: "/proc", noService: noService}
+	system := removalSystem{run: removalRunner(ctx), proc: "/proc", runDir: "/run", noService: noService}
 	return doUninstall(cfg, out, system, deregister)
 }
 
 const windowsHost = runtime.GOOS == "windows"
 
-// The longer allowance lets systemd complete its normal stop timeout.
-// Limit inherited pipe waits as well as the lifetime of systemctl itself.
 func removalRunner(parent context.Context) commandRunner {
 	return func(name string, args ...string) ([]byte, error) {
 		if name != systemctlCommand {
@@ -504,24 +524,31 @@ func removalRunner(parent context.Context) commandRunner {
 			out, err := cmd.CombinedOutput()
 			return out, errors.Join(err, ctx.Err())
 		}
-		const stopTimeout = 90 * time.Second
-		timeout := 10 * time.Second
-		if len(args) > 1 && args[1] == actionStop {
-			timeout = stopTimeout
-		}
-		ctx, cancel := context.WithTimeout(parent, timeout)
-		defer cancel()
-		//nolint:gosec // Service name and systemctl operations are validated internally.
-		cmd := exec.CommandContext(ctx, systemctlCommand, args...)
-		cmd.WaitDelay = time.Second
-		out, err := cmd.CombinedOutput()
-		return out, errors.Join(err, ctx.Err())
+		return runSystemctl(parent, args...)
 	}
+}
+
+// The longer allowance lets systemd complete its normal stop timeout.
+// Limit inherited pipe waits as well as the lifetime of systemctl itself.
+func runSystemctl(parent context.Context, args ...string) ([]byte, error) {
+	const stopTimeout = 90 * time.Second
+	timeout := 10 * time.Second
+	if len(args) > 1 && (args[1] == actionStop || args[1] == actionRestart) {
+		timeout = stopTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	//nolint:gosec // Service name and systemctl operations are validated internally.
+	cmd := exec.CommandContext(ctx, systemctlCommand, args...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	return out, errors.Join(err, ctx.Err())
 }
 
 type removalSystem struct {
 	run       commandRunner
 	proc      string
+	runDir    string
 	noService bool
 }
 
@@ -540,17 +567,17 @@ func doUninstall(cfg Config, out io.Writer, system removalSystem, afterStop func
 		if plan.skippedCache {
 			fmt.Fprintln(out, "Some plugin cache entries could not be verified and were preserved.")
 		}
-		// Shutdown can publish a new registration. Check even shared profiles,
-		// which never appear in the list of files to delete.
-		current, inspectErr := inspectFile(filepath.Join(paths.ConfigDir, "env"))
+		// Shutdown can publish a new registration or share it with another profile.
+		// Check even shared profiles, which are never scheduled for deletion.
+		current, linked, inspectErr := inspectConfig(paths.ConfigDir)
 		if inspectErr != nil {
 			return inspectErr
 		}
-		if (plan.config.info == nil) != (current.info == nil) ||
+		if linked != plan.linkedConfig || (plan.config.info == nil) != (current.info == nil) ||
 			(current.info != nil && !plan.config.matches(current.info)) {
 			return errTargetChanged
 		}
-		if afterStop != nil {
+		if afterStop != nil && !plan.linkedConfig {
 			afterStop(plan.vars)
 		}
 		if checkErr := recheck(); checkErr != nil {

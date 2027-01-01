@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -21,8 +20,7 @@ import (
 // Only the installed tray polling the same daemon can acknowledge setup.
 // The installer creates the event on demand. Nothing survives the attempt.
 func pollEvent(exe, port string, b bootStatus) *uint16 {
-	key := strings.Join([]string{strings.ToLower(filepath.Clean(exe)), port, b.Version, b.Generation}, "\x00")
-	return trayObject(fmt.Sprintf("Ready_%x", sha256.Sum256([]byte(key))))
+	return svcmgr.TrayPollEvent(appName, exe, port, b.Version, b.Generation)
 }
 
 func trayReporter(port string, replacement bool) func(bootStatus) {
@@ -42,18 +40,6 @@ func trayReporterFor(exe, port string, replacement bool) func(bootStatus) {
 			windows.CloseHandle(event)
 		}
 	}
-}
-
-func trayReady(exe, port string, b bootStatus) bool {
-	event, err := windows.CreateEvent(nil, 0, 0, pollEvent(exe, port, b))
-	if event != 0 {
-		defer windows.CloseHandle(event)
-	}
-	if err != nil {
-		return false
-	}
-	result, err := windows.WaitForSingleObject(event, uint32((2*pollInterval)/time.Millisecond))
-	return err == nil && result == windows.WAIT_OBJECT_0
 }
 
 // The scheduled process runs outside the installer's job. A per-attempt
@@ -232,10 +218,11 @@ func startupHealthy(log *os.File, exe, version string) bool {
 	var samples startupSamples
 	for ctx.Err() == nil {
 		b, err := readBoot(ctx, client)
-		ready := err == nil && b.ready() && b.Version == version && trayReady(exe, port, b)
+		ready := err == nil && b.ready() && b.Version == version &&
+			svcmgr.WaitTrayPoll(appName, exe, port, b.Version, b.Generation)
 		if samples.observe(b, version, ready) {
 			// Check for a late predecessor once, after the installed tray has settled.
-			if checkLegacyTray() == nil {
+			if checkReadyTray(exe) == nil {
 				return true
 			}
 			samples = startupSamples{}

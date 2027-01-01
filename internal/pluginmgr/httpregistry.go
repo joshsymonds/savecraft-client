@@ -81,11 +81,29 @@ func (reg *HTTPRegistry) FetchManifest(
 		return nil, fmt.Errorf("fetch plugin manifest signature: %w", err)
 	}
 
+	return ParseSignedManifest(reg.pubKey, body, sig)
+}
+
+// Keep the original bytes because the aggregate signature covers every entry,
+// including fields unknown to this daemon.
+type signedManifest struct {
+	Body      []byte `json:"body"`
+	Signature []byte `json:"signature"`
+}
+
+// ParseSignedManifest verifies the aggregate and retains the evidence needed
+// to authenticate input selection when a later manifest omits a game.
+func ParseSignedManifest(key ed25519.PublicKey, body, sig []byte) (map[string]PluginInfo, error) {
 	parsed, err := manifest.VerifyAndParse[struct {
 		Plugins map[string]PluginInfo `json:"plugins"`
-	}](reg.pubKey, body, sig)
+	}](key, body, sig)
 	if err != nil {
 		return nil, fmt.Errorf("verify plugin manifest: %w", err)
+	}
+	proof := &signedManifest{Body: body, Signature: sig}
+	for id, info := range parsed.Plugins {
+		info.proof = proof
+		parsed.Plugins[id] = info
 	}
 	return parsed.Plugins, nil
 }

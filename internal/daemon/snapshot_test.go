@@ -45,3 +45,45 @@ func checkSnapshotSections(t *testing.T, p *pb.PushSave, want map[string]Section
 		delete(remaining, s.Name)
 	}
 }
+
+func TestMagicRotatedLogDeckMembership(t *testing.T) {
+	const game = "magic"
+	ws := newFakeWSClient()
+	ws.isConnected = true
+	cfg := Config{SourceID: "test-source", Games: map[string]GameConfig{
+		game: {SavePath: "/saves/arena", FilePatterns: []string{"Player.log", "Player-prev.log"}, Enabled: true},
+	}}
+	runner := &fakeRunner{results: make(map[string]*GameState)}
+	d := New(cfg, &fakeFS{}, newFakeWatcher(), runner, ws, &fakePluginManager{}, nil, testLogger())
+	scan := func(i int, extra map[string]any, sections map[string]Section) *pb.PushSave {
+		t.Helper()
+		runner.results[game] = &GameState{
+			Identity: Identity{GameID: game, SaveName: "player", Extra: extra},
+			Sections: sections,
+		}
+		d.parseAndPush(t.Context(), game, "/saves/arena/Player.log", "Player.log", []byte{byte(i)}, true)
+		return confirmDelivery(t, d, ws, i)
+	}
+
+	full := map[string]Section{
+		"deck:id:A":      {Data: jsontext.Value(`{"id":"A","name":"Burn"}`)},
+		"player_summary": {Data: jsontext.Value(`{"decks":[{"name":"Burn","section":"deck:id:A"}]}`)},
+	}
+	checkSnapshotSections(t, scan(0, map[string]any{"deckCount": 1}, full), full)
+
+	// A new Player.log can report inventory before Arena sends any decks.
+	// Either a nonempty list or the complete flag would delete the stored deck.
+	rotated := scan(1, nil, map[string]Section{
+		"player_summary": {Data: jsontext.Value(`{"currencies":{"gold":1}}`)},
+	})
+	if rotated.GetSectionNamesComplete() || len(rotated.AllSectionNames) != 0 {
+		t.Errorf("rotation advertised authoritative membership: %v", rotated)
+	}
+	if len(rotated.Sections) != 1 || rotated.Sections[0].Name != "player_summary" ||
+		rotated.Sections[0].Data.Fields["currencies"].GetStructValue().GetFields()["gold"].GetNumberValue() != 1 {
+		t.Errorf("missing inventory update: %v", rotated)
+	}
+
+	empty := map[string]Section{"player_summary": {Data: jsontext.Value(`{"decks":[]}`)}}
+	checkSnapshotSections(t, scan(2, map[string]any{"deckCount": 0}, empty), empty)
+}

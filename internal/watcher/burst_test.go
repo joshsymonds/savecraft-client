@@ -19,12 +19,15 @@ import (
 func TestStalledBurst(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mixed-%t", mixed), func(t *testing.T) {
-			w, dir := newTestWatcher(t)
+			w, dir := newOwnerWatcher(t, testDebounce), t.TempDir()
 			seen := map[string]bool{}
-			w.SetFilter(dir, func(path string) bool {
-				seen[path] = true // SetFilter predicates run under w.mu
+			allow := func(path string) bool {
+				seen[path] = true // Owner predicates run under w.mu.
 				return filepath.Ext(path) == ".d2s"
-			})
+			}
+			if err := w.AddOwner(dir, "file", daemon.WatchFilter{Allow: allow}); err != nil {
+				t.Fatal(err)
+			}
 			want := map[string]bool{}
 			data := make([]byte, 1<<20)
 			var before, after runtime.MemStats
@@ -131,8 +134,10 @@ func TestWatchOverflowIsNonblockingAndVisible(t *testing.T) {
 }
 
 func TestMemberAdmissionBeforeRootEvent(t *testing.T) {
-	w, root := newDirectoryUnitWatcher(t, nil)
-	w.SetFilter(root, func(path string) bool { return filepath.Ext(path) == ".sav" })
+	w, root := newOwnerWatcher(t, testDebounce), newPlayersTree(t)
+	if err := w.AddOwner(root, "world", playersFilter(root)); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "Players", "autosave.tmp")
 	// Feed the handler synchronously. A delayed negative event must
 	// never satisfy the positive root assertion below.
@@ -194,29 +199,29 @@ func TestWatcherPropagatesNativeAndDynamicFailures(t *testing.T) {
 }
 
 func TestRemoveCancelsPendingAndFilter(t *testing.T) {
-	w, dir := newTestWatcher(t)
-	w.SetFilter(dir, func(string) bool { return true })
+	w, dir := newOwnerWatcher(t, time.Hour), t.TempDir()
+	if err := w.AddOwner(dir, "file", daemon.WatchFilter{Allow: func(string) bool { return true }}); err != nil {
+		t.Fatal(err)
+	}
 	w.scheduleFileDebounce(filepath.Join(dir, "save"), daemon.FileCreate)
 	if err := w.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.pending) != 0 || len(w.filters) != 0 {
+	if len(w.pending) != 0 || len(w.owners) != 0 {
 		t.Fatal("retained obsolete state")
 	}
 }
 
 func TestMemberSubtreeRegistration(t *testing.T) {
-	w, root := newDirectoryUnitWatcher(t, nil)
+	w, root := newOwnerWatcher(t, testDebounce), newPlayersTree(t)
 	players := filepath.Join(root, "Players")
-	w.SetSubtreeFilter(root, func(dir string) bool { return dir == players })
-	w.SetFilter(root, func(path string) bool { return filepath.Ext(path) == ".sav" })
 	other := filepath.Join(root, "Logs")
 	if err := os.Mkdir(other, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.AddDirectoryUnit(root, nil); err != nil {
+	if err := w.AddOwner(root, "world", playersFilter(root)); err != nil {
 		t.Fatal(err)
 	}
 	w.handleRemove(other)

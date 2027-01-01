@@ -36,6 +36,12 @@ func (s pairingSocket) Start(ctx context.Context) {
 // Exercise real registration, WebSocket callbacks and the HTTP API twice
 // against the same disposable profile, holding back the server's reply.
 func TestPairingColdBootAndRestart(t *testing.T) {
+	original, present := os.LookupEnv(envGeneration)
+	t.Cleanup(func() {
+		if got, ok := os.LookupEnv(envGeneration); ok != present || got != original {
+			t.Error("pairing fixture did not restore the registration ID")
+		}
+	})
 	home := t.TempDir()
 	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "SAVECRAFT_CACHE_DIR"} {
 		t.Setenv(key, home)
@@ -50,9 +56,6 @@ func TestPairingColdBootAndRestart(t *testing.T) {
 	}
 	t.Setenv("SAVECRAFT_SOURCE_ID", "")
 	t.Setenv("OTHER", "")
-	for _, key := range []string{envAuthToken, "SAVECRAFT_SOURCE_UUID", envServerURL} {
-		t.Setenv(key, "")
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	expiry := timestamppb.New(time.Now().Add(time.Hour))
@@ -115,10 +118,18 @@ func TestPairingColdBootAndRestart(t *testing.T) {
 	t.Setenv("SAVECRAFT_DEV", "1")
 	t.Setenv("SAVECRAFT_INSTALL_URL", server.URL)
 	t.Setenv("SAVECRAFT_PLUGIN_DIR", "")
+	var generation string
 	for _, fresh := range []bool{true, false} {
 		func() {
+			// Each boot must obtain the entire identity from the disposable profile.
+			for _, key := range []string{envAuthToken, envUUID, envServerURL, envGeneration} {
+				t.Setenv(key, "")
+			}
 			if err := loadEnvFileDefaults(app); err != nil {
 				t.Fatal(err)
+			}
+			if !fresh && os.Getenv(envGeneration) != generation {
+				t.Fatal("restart did not reload the saved registration ID")
 			}
 			cfg, err := loadConfig(server.URL, server.URL, "1.2.3")
 			if err != nil {
@@ -131,6 +142,15 @@ func TestPairingColdBootAndRestart(t *testing.T) {
 			vars, err := envfile.Read(envPath)
 			if err != nil || vars["OTHER"] != "retained" || vars["SAVECRAFT_SOURCE_ID"] != "fixture pc" {
 				t.Fatal("configuration was lost")
+			}
+			if fresh {
+				generation = os.Getenv(envGeneration)
+				if runtime.GOOS == "windows" && generation == "" {
+					t.Fatal("missing Windows registration ID")
+				}
+			}
+			if vars[envGeneration] != generation {
+				t.Fatal("profile did not preserve the registration ID")
 			}
 			if runtime.GOOS != "windows" {
 				for path, mode := range map[string]os.FileMode{envPath: 0600, filepath.Dir(envPath): 0700} {

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
@@ -22,9 +23,8 @@ type pluginQueue struct {
 
 type pluginJob struct{ kind, game string }
 
-func (d *Daemon) startPluginWorker(ctx context.Context) *pluginQueue {
+func startPluginWorker(ctx context.Context) *pluginQueue {
 	queue := &pluginQueue{jobs: make(map[pluginJob]func()), wake: make(chan struct{}, 1), done: make(chan struct{})}
-	d.pluginQueue = queue
 	go func() {
 		defer close(queue.done)
 		for {
@@ -84,7 +84,7 @@ func (d *Daemon) enqueueNotice(ctx context.Context, notice *pb.PluginAvailable) 
 // An announcement may race a discovery on the previous socket. The worker
 // serializes completion and the decision to retry on the new socket.
 func (d *Daemon) requestDiscovery(ctx context.Context, automatic bool) {
-	d.pluginQueue.enqueue(pluginJob{kind: "discover"}, func() {
+	d.discoveryQueue.enqueue(pluginJob{kind: "discover"}, func() {
 		if automatic && d.discoverySent {
 			return
 		}
@@ -284,28 +284,75 @@ func (d *Daemon) acquirePlugins(ctx context.Context) bool {
 
 func (d *Daemon) releasePlugins() { <-d.pluginGate }
 
-// A loader may publish one game long before the batch returns. Order the
-// cache rename and scan retirement against admitted writes while the runner
-// still holds its module lookup lock.
+// pluginGate serializes publications. Drain admitted writes and fence new
+// frames for just this game while the runner holds its module lookup lock.
+// A failed promotion leaves the generation and normal save retries intact.
+func (d *Daemon) publishPlugin(id string, info *pluginmgr.PluginInfo, commit func() error) error {
+	d.lockDelivery()
+	d.publishing = id
+	d.mu.Unlock()
+
+	err := commit()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.publishing = ""
+	if err != nil {
+		return err
+	}
+	d.invalidateGame(id)
+	// Events may arrive while other games in the batch are downloading.
+	// They must use the new member selection alongside the new parser.
+	if state, ok := d.monitoring[id]; ok && info != nil {
+		state.info = *info
+		d.monitoring[id] = state
+	}
+	return nil
+}
+
 func (d *Daemon) pluginTransaction(ctx context.Context) (context.Context, map[string]pluginmgr.Activation) {
 	published := make(map[string]pluginmgr.Activation)
 	publish := func(activation pluginmgr.Activation, info *pluginmgr.PluginInfo, commit func() error) error {
-		d.lockDelivery()
-		defer d.mu.Unlock()
-		if err := commit(); err != nil {
+		if err := d.publishPlugin(activation.GameID, info, commit); err != nil {
 			return err
-		}
-		d.invalidateGame(activation.GameID)
-		// Events may arrive while other games in the batch are downloading.
-		// They must use the new member selection alongside the new parser.
-		if state, ok := d.monitoring[activation.GameID]; ok && info != nil {
-			state.info = *info
-			d.monitoring[activation.GameID] = state
 		}
 		published[activation.GameID] = activation
 		return nil
 	}
 	return pluginmgr.WithBeforePublish(ctx, publish), published
+}
+
+// Defer scans until the manager has released its transaction lock. Only
+// resume failed enrollments, preserving outstanding saves and confirmations.
+func (d *Daemon) checkEnrolledPlugins(check, scan context.Context) ([]pluginmgr.Activation, error) {
+	var ready []string
+	check = pluginmgr.WithEnrollment(check, pluginmgr.Enrollment{
+		Enabled: func(id string) bool {
+			d.mu.RLock()
+			defer d.mu.RUnlock()
+			return d.cfg.Games[id].Enabled
+		},
+		Ready: func(id string) {
+			if d.needsPluginRetry(id) {
+				ready = append(ready, id)
+			}
+		},
+	})
+	updates, err := d.plugins.CheckForUpdates(check)
+	for _, id := range ready {
+		d.mu.Lock()
+		cfg := d.cfg.Games[id]
+		resume := cfg.Enabled && d.unready[id]
+		delete(d.unready, id)
+		d.mu.Unlock()
+		if resume {
+			d.scanGame(scan, id, cfg, true)
+		}
+	}
+	if err != nil {
+		return updates, fmt.Errorf("check for updates: %w", err)
+	}
+	return updates, nil
 }
 
 func (d *Daemon) announcePlugin(ctx context.Context, update pluginmgr.Activation) {

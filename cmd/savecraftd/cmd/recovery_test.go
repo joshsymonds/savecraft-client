@@ -313,7 +313,8 @@ func TestSetupSavedServerHostCase(t *testing.T) {
 	}{
 		{"https://API.example.invalid:443/Profile", true},
 		{"https://API.example.invalid:443/profile", false},
-		{"https://API.example.invalid/Profile", false},
+		{"https://API.example.invalid/Profile", true},
+		{"https://api.example.invalid/Profile", true},
 		{"https://API.example.invalid:9443/Profile", false},
 		{"wss://API.example.invalid:443/Profile", false},
 		{"HTTPS://API.example.invalid:443/Profile", false},
@@ -338,7 +339,7 @@ func TestSetupSavedServerHostCase(t *testing.T) {
 			verified := false
 			deps.verifyToken = func(_ context.Context, server, token string) error {
 				verified = true
-				if token != "saved" || server != tc.server {
+				if token != "saved" || server != saved {
 					t.Error("wrong credentials or server")
 				}
 				return nil

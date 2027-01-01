@@ -27,12 +27,20 @@ func TestMonitorSharedOwnership(t *testing.T) {
 	other := GameConfig{SavePath: cfg.SavePath, Enabled: true, FileExtensions: []string{".sav"}}
 	d.storeGameCfg("other", other)
 	f.runner.results["other"] = newD2RState()
+	f.runner.results["other"].Identity.GameID = "other"
 	f.fs.dirs[cfg.SavePath] = append(f.fs.dirs[cfg.SavePath], "Other.sav")
-	path := cfg.SavePath + "/Other.sav"
+	path := filepath.Join(cfg.SavePath, "Other.sav")
 	f.fs.files[path] = []byte("other")
 	d.scanGame(t.Context(), "other", other, false)
-	if !d.Status().Games["other"].Watching || d.pending[gamePath{"other", path}] == nil {
-		t.Error("second game missed inventory")
+	otherKey := gamePath{"other", path}
+	if !d.Status().Games["other"].Watching {
+		t.Fatal("second game missed watch")
+	}
+	firstID, otherID := f.push(t, 0).GetPushId(), f.push(t, 1).GetPushId()
+	first, second := d.pending[f.key()], d.pending[otherKey]
+	if len(d.attempts) != 2 || first == nil || second == nil ||
+		d.attempts[firstID] != first || d.attempts[otherID] != second {
+		t.Fatal("expected one live upload per game")
 	}
 	d.handleConfigUpdate(t.Context(), &pb.ConfigUpdate{Games: map[string]*pb.GameConfig{
 		"other": {
@@ -40,8 +48,11 @@ func TestMonitorSharedOwnership(t *testing.T) {
 		},
 		f.game: {Enabled: true, SavePath: cfg.SavePath, FileExtensions: cfg.FileExtensions},
 	}})
-	if !d.Status().Games[f.game].Watching || d.pending[f.key()] == nil || d.pending[gamePath{"other", path}] != nil {
+	if !d.Status().Games[f.game].Watching || d.pending[f.key()] != first || d.attempts[firstID] != first {
 		t.Fatal("disabled game retired its neighbor")
+	}
+	if d.pending[otherKey] != nil || d.attempts[otherID] != nil {
+		t.Fatal("disabled game retained its upload")
 	}
 	f.persist(t, 0, true)
 	f.edit("B")
@@ -134,14 +145,18 @@ func TestMonitorEnumeration(t *testing.T) {
 	for _, failure := range []error{fs.ErrPermission, fs.ErrNotExist} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			f := newSyncFixture("palworld")
-			tree := &flakyTree{fakeFS: f.fs, denied: f.path + "/Players"}
+			tree := &flakyTree{fakeFS: f.fs, denied: filepath.Join(f.path, "Players")}
 			f.d.fs = tree
 			q := &fileQueue{jobs: map[gamePath]fileJob{}}
 			f.d.work = q
 			f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
+			tree.calls = 0
 			tree.err = failure
 			f.d.work = nil
 			f.d.processFile(t.Context(), q.pop())
+			if tree.calls == 0 {
+				t.Fatal("worker missed injected Players enumeration failure")
+			}
 			if len(f.runner.calls) > 0 || f.d.DeliveryTitle() == deliveryConnected {
 				t.Error("failed enumeration left upload invisible")
 			}
@@ -153,7 +168,7 @@ func TestMonitorEnumeration(t *testing.T) {
 			}
 			calls := tree.calls
 			f.tick(t, time.Hour)
-			if calls > maxRetries+2 || tree.calls != calls {
+			if calls > maxRetries+1 || tree.calls != calls {
 				t.Fatal("unbounded enumeration")
 			}
 			tree.err = nil
@@ -166,7 +181,7 @@ func TestMonitorEnumeration(t *testing.T) {
 
 func TestMonitorMemberScope(t *testing.T) {
 	f := newSyncFixture("palworld")
-	tree := &flakyTree{fakeFS: f.fs, denied: f.path + "/Logs", err: fs.ErrPermission}
+	tree := &flakyTree{fakeFS: f.fs, denied: filepath.Join(f.path, "Logs"), err: fs.ErrPermission}
 	f.fs.dirs[f.path] = append(f.fs.dirs[f.path], "Logs")
 	f.fs.dirs[tree.denied] = nil
 	f.d.fs = tree
@@ -210,22 +225,28 @@ func TestMonitorReplacement(t *testing.T) {
 	f.d.storeGameCfg(f.game, cfg)
 	f.d.scanGame(t.Context(), f.game, cfg, false)
 	f.persist(t, 0, true)
+	if len(f.runner.calls) != 1 || string(f.runner.calls[0].SaveBytes) != "A" {
+		t.Fatal("expected initial parser input A")
+	}
 	write("B")
 	f.edit("B")
 	f.d.reconcile(t.Context())
+	if len(f.runner.calls) != 2 || string(f.runner.calls[1].SaveBytes) != "B" {
+		t.Fatal("expected replacement parser input B")
+	}
 	f.persist(t, 1, true)
 }
 
 func TestMonitorRedirectedRoot(t *testing.T) {
 	bothUnits(t, func(t *testing.T, f *syncFixture) {
 		t.Helper()
-		f.d.allowedSaveRoots = []string{"/saves"}
+		f.d.allowedSaveRoots = []string{filepath.FromSlash("/saves")}
 		q := &fileQueue{jobs: map[gamePath]fileJob{}}
 		f.d.work = q
 		f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
 		root := filepath.Dir(f.member)
-		f.fs.symlinks = map[string]string{root: "/outside"}
-		f.fs.dirs["/outside"] = nil
+		f.fs.symlinks = map[string]string{root: filepath.FromSlash("/outside")}
+		f.fs.dirs[filepath.FromSlash("/outside")] = nil
 		job := q.pop()
 		if job.key() != f.key() || job.directory != (f.game == "palworld") {
 			t.Fatalf("expected queued save %v, got %+v", f.key(), job)
@@ -239,10 +260,10 @@ func TestMonitorRedirectedRoot(t *testing.T) {
 
 func TestMonitorRetryAfterRootRejection(t *testing.T) {
 	f := newSyncFixture("palworld")
-	f.d.allowedSaveRoots = []string{"/saves"}
+	f.d.allowedSaveRoots = []string{filepath.FromSlash("/saves")}
 	f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
-	f.fs.symlinks = map[string]string{f.path: "/outside"}
-	f.fs.dirs["/outside"] = nil
+	f.fs.symlinks = map[string]string{f.path: filepath.FromSlash("/outside")}
+	f.fs.dirs[filepath.FromSlash("/outside")] = nil
 	n := f.fs.readFileCount
 	if n == 0 || f.d.pending[f.key()] == nil {
 		t.Fatal("missing initial read or retry candidate")
@@ -355,7 +376,7 @@ type pausedInventory struct {
 }
 
 func (f *pausedInventory) ReadDir(name string) ([]fs.DirEntry, error) {
-	if name == "/saves/d2r" {
+	if name == filepath.FromSlash("/saves/d2r") {
 		select {
 		case <-f.started:
 		default:
@@ -418,7 +439,7 @@ func TestMonitorSlowSweep(t *testing.T) {
 					close(tree.release)
 					synctest.Wait()
 					w, ok := d.watcher.(*fakeWatcher)
-					if !ok || !slices.Equal(w.removed, []string{"/saves/d2r"}) ||
+					if !ok || !slices.Equal(w.removed, []string{filepath.Dir(f.member)}) ||
 						len(d.watchedDirs)+len(d.monitoring) != 0 ||
 						countEventType(f.ws, "scanCompleted") != 1 {
 						t.Fatal("retired inventory restored watch or rescan")
@@ -509,13 +530,23 @@ func TestMonitorVanishedWorldRetiresRetry(t *testing.T) {
 
 func TestMonitorTransientEnumeration(t *testing.T) {
 	f := newSyncFixture("palworld")
-	tree := &flakyTree{fakeFS: f.fs, denied: f.path + "/Players"}
+	tree := &flakyTree{fakeFS: f.fs, denied: filepath.Join(f.path, "Players")}
 	f.d.fs = tree
 	f.d.scanGame(t.Context(), f.game, f.d.cfg.Games[f.game], false)
 	f.persist(t, 0, true)
 	f.edit("B")
+	tree.calls = 0
 	tree.err = fs.ErrNotExist
 	f.event(t)
+	if tree.calls == 0 || len(f.runner.calls) != 1 || countEventType(f.ws, "pushSave") != 1 ||
+		countEventType(f.ws, "parseFailed") != 0 || f.d.Status().Delivery.Retrying != 1 {
+		t.Fatalf(
+			"transient enumeration: calls %d, events %v, delivery %+v",
+			tree.calls,
+			f.ws.sentEventTypes(),
+			f.d.Status().Delivery,
+		)
+	}
 	tree.err = nil
 	f.d.reconcile(t.Context())
 	f.tick(t, time.Minute)
@@ -610,12 +641,12 @@ func (w *growingWorld) Stat(path string) (fs.FileInfo, error) {
 
 func TestDirectoryMembershipDuringRead(t *testing.T) {
 	f := newSyncFixture("palworld")
-	players := f.path + "/Players"
+	players := filepath.Join(f.path, "Players")
 	f.fs.dirs[players] = nil
 	f.d.fs = &growingWorld{f.fs, func() {
 		// The first enumeration has finished. B never existed without player2.
 		f.fs.dirs[players] = []string{"player2.sav"}
-		f.fs.files[players+"/player2.sav"] = []byte("new")
+		f.fs.files[filepath.Join(players, "player2.sav")] = []byte("new")
 		f.edit("B")
 	}}
 	f.event(t)

@@ -140,6 +140,7 @@ func serve(replacement bool) error {
 	defer listener.Close()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /boot", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Savecraft-Invocation", os.Getenv("INVOCATION_ID"))
 		// Only the 3.0 installs have a seeded identity. Check what systemd passed.
 		linked := version != "3.0" || (os.Getenv("XDG_CONFIG_HOME") == filepath.Join(os.Getenv("HOME"), "config files") &&
 			os.Getenv("SAVECRAFT_AUTH_TOKEN") == "fixture" &&

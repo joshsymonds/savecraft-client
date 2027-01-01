@@ -195,7 +195,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: recache-msi
-          path: dist/recache/
+          path: |
+            dist/first/savecraft.msi
+            dist/recache/
           if-no-files-found: error
           retention-days: 1
 
@@ -294,12 +296,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: upgrade-msis
-          path: dist
-      - uses: actions/download-artifact@v4
-        with:
           name: recache-msi
-          path: dist/recache
+          path: dist
       - name: Check recache evidence controls
         if: matrix.mode == 'commit'
         run: python -m unittest discover -s tests/windows -p test_msi_recache_controls.py
@@ -327,11 +325,23 @@ jobs:
       - name: Check posted resume and shutdown on Windows
         run: go test -v ./internal/power
 
+      - name: Check daemon handoff and profile routing
+        run: go test -v -run '^(TestComponentRealDaemonHandoff|TestStopUsesProfilePort|TestProfile.*)$' ./cmd/savecraftd/cmd ./internal/localapi
+
       - name: Run selfupdate tests
         run: go test -v ./internal/selfupdate/...
 
       - name: Run svcmgr tests
         run: go test -v ./internal/svcmgr/...
+
+      - name: Check profile-scoped plugin updates
+        run: go test -v ./cmd/savecraftd/cmd -run '^TestUpdatePluginsCommand$'
+
+      - name: Install dialog test driver for the runner's Chrome
+        run: npm install --prefix tests/windows --no-save --no-package-lock --ignore-scripts playwright-core@1.58.2
+
+      - name: Check motion preferences and diagnostics consent
+        run: node --test tests/windows/dialogs.test.cjs
 
       - name: Run tray tests
         run: go test -v ./cmd/savecraft-tray/...

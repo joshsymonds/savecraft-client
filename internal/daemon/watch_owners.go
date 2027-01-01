@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"path"
 	"path/filepath"
 	"slices"
@@ -18,7 +17,15 @@ func sameFilters(a, b GameConfig) bool {
 		equalSet(a.ExcludeSaves, b.ExcludeSaves, strings.EqualFold) &&
 		equalSet(a.FilePatterns, b.FilePatterns, func(x, y string) bool { return x == y })
 }
+
 func equalSet(first, second []string, equal func(string, string) bool) bool {
+	// Sweeps share the immutable lists. Repeated updates usually copy them in order.
+	if len(first) == len(second) && (len(first) == 0 || &first[0] == &second[0]) {
+		return true
+	}
+	if slices.EqualFunc(first, second, equal) {
+		return true
+	}
 	contains := func(left, right []string) bool {
 		for _, x := range left {
 			if !slices.ContainsFunc(right, func(y string) bool { return equal(x, y) }) {
@@ -107,7 +114,7 @@ func (d *Daemon) register(root, id string, cfg GameConfig, info pluginmgr.Plugin
 		err = d.watcher.Add(root)
 	}
 	if err != nil {
-		return fmt.Errorf("register watch: %w", err)
+		return &operationError{"register watch", err}
 	}
 	return nil
 }

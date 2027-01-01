@@ -158,6 +158,21 @@ func TestPlainOsOpen_BlocksDelete(t *testing.T) {
 	}
 }
 
+// Hide the parent's cancelCtx so context.AfterFunc uses our registration
+// hook. readChunk installs it only after ReadFile reports ERROR_IO_PENDING.
+type pendingReadContext struct {
+	context.Context
+	registered chan struct{}
+}
+
+func (pendingReadContext) Value(any) any { return nil }
+
+func (ctx pendingReadContext) AfterFunc(f func()) func() bool {
+	stop := context.AfterFunc(ctx.Context, f)
+	close(ctx.registered)
+	return stop
+}
+
 // A connected, idle, local-only pipe gives the reader pending overlapped
 // IO without requiring a slow volume or interfering with a real save.
 func TestCanceledOverlappedRead(t *testing.T) {
@@ -186,8 +201,17 @@ func TestCanceledOverlappedRead(t *testing.T) {
 	defer windows.CloseHandle(client)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	pending := pendingReadContext{ctx, make(chan struct{})}
 	done := make(chan error, 1)
-	go func() { _, err := readChunk(ctx, &sharedReader{handle: server}, make([]byte, 1)); done <- err }()
+	go func() { _, err := readChunk(pending, &sharedReader{handle: server}, make([]byte, 1)); done <- err }()
+	select {
+	case <-pending.registered:
+	case err := <-done:
+		t.Fatalf("read completed before cancellation: %v", err)
+	case <-time.After(2 * time.Second):
+		_ = windows.CancelIoEx(server, nil)
+		t.Fatal("pending read did not register cancellation")
+	}
 	cancel()
 	select {
 	case err := <-done:

@@ -6,9 +6,11 @@ package localapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -119,7 +121,20 @@ func (c *Client) Logs(ctx context.Context) ([]LogEntry, error) {
 
 // Shutdown requests a graceful daemon shutdown via POST /shutdown.
 func (c *Client) Shutdown(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/shutdown", nil)
+	return c.shutdown(ctx, "/shutdown")
+}
+
+// ErrRegistrationChanged reports that the receiver no longer matches the boot sample.
+var ErrRegistrationChanged = errors.New("daemon registration changed")
+
+// Retire stops only the registration observed by setup. Use a distinct path
+// so an older daemon cannot mistake this for an unconditional shutdown.
+func (c *Client) Retire(ctx context.Context, generation string) error {
+	return c.shutdown(ctx, retirePath+"?registrationId="+url.QueryEscape(generation))
+}
+
+func (c *Client) shutdown(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, nil)
 	if err != nil {
 		return fmt.Errorf("build shutdown request: %w", err)
 	}
@@ -130,6 +145,9 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return ErrRegistrationChanged
+	}
 	var result OKResponse
 	if decErr := json.NewDecoder(resp.Body).Decode(&result); decErr != nil {
 		return fmt.Errorf("decode shutdown response: %w", decErr)

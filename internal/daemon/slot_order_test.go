@@ -3,14 +3,17 @@ package daemon
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
 
 type transientStat struct {
 	timedSlots
-	fail string
+	fail     string
+	metadata map[string]fs.FileInfo
 }
 
 func (s *transientStat) Stat(path string) (fs.FileInfo, error) {
@@ -18,7 +21,40 @@ func (s *transientStat) Stat(path string) (fs.FileInfo, error) {
 		s.fail = ""
 		return nil, errors.New("busy")
 	}
+	if info := s.metadata[path]; info != nil {
+		return slotInfo{info, s.times[path]}, nil
+	}
 	return s.timedSlots.Stat(path)
+}
+
+// Keep real Linux inode and change times under the controlled slot mtimes.
+// Otherwise reconciliation schedules both slots and never merges a queued peer.
+func (s *transientStat) useReusableMetadata(t *testing.T, d *Daemon, paths ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	s.metadata = make(map[string]fs.FileInfo)
+	for _, path := range paths {
+		s.times[path] = s.times[path].Add(123456789 * time.Nanosecond)
+		name := filepath.Join(dir, filepath.Base(path))
+		for attempt := 0; ; attempt++ {
+			if err := os.WriteFile(name, s.files[path], 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.metadata[path] = info
+			if _, _, reusable := d.stamp(filepath.Dir(path), []string{filepath.Base(path)}); reusable {
+				break
+			}
+			// A fine-grained ctime can land exactly on a millisecond.
+			if attempt == 3 {
+				t.Fatalf("cannot obtain reusable metadata for %s", path)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 func TestDeliverySlotPriority(t *testing.T) {
@@ -48,13 +84,16 @@ func TestDeliverySlotPriority(t *testing.T) {
 			want := "turn3"
 			switch tc {
 			case "incremental newest", "incremental challenger":
+				if runtime.GOOS == "linux" {
+					files.useReusableMetadata(t, d, a, b)
+				}
 				d.announceOnline(t.Context())
 				path := a
 				if tc == "incremental challenger" {
 					path = b
 				}
 				want = "turn4"
-				files.files[path], times[path] = []byte(want), time.Unix(4, 0)
+				files.files[path], times[path] = []byte(want), time.Unix(4, 123456789)
 				d.reconcile(t.Context())
 			case "timestamp advances", "timestamp regresses":
 				if tc == "timestamp advances" {

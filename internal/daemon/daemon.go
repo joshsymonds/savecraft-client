@@ -278,7 +278,9 @@ type Daemon struct {
 	// and reporting, so an older result cannot follow a newer one.
 	pluginGate     chan struct{}
 	pluginQueue    *pluginQueue
+	discoveryQueue *pluginQueue
 	paths          []*pathCommand
+	cancelPath     context.CancelFunc
 	prepared       chan func(context.Context) // worker completions committed on the control loop
 	readiness      pluginEnrollment           // owned by the control loop
 	pluginContexts pluginUpdateContexts
@@ -326,6 +328,8 @@ type Daemon struct {
 	// Keep the delivery baseline until the source changes account state.
 	sessionLinked bool
 	sessionUser   string // In memory only. Legacy confirmations omit the account ID.
+	// A re-pair can retire unresolved configurations without replacing the socket.
+	enrollmentGeneration uint64
 
 	// A source-scoped cache can restore monitoring before the account is
 	// known. Delivery waits for a fresh enrollment after an account change.
@@ -355,17 +359,20 @@ type Daemon struct {
 	lastPushedSectionHashes map[gamePath]*sectionHashCache
 	// Retain one validated conversion, never one full payload per path.
 	convertedFor      *sectionHashCache
-	convertedSections []*pb.GameSection
+	convertedSections map[string]convertedSection
 	scans             map[gamePath]*saveScan
 	pending           map[gamePath]*pendingSave
 	attempts          map[string]*pendingSave
 	owners            map[saveKey]*saveScan
-	lastSnapshot      map[saveKey]int64 // millisecond ordering survives slot and parser changes
+	lastSnapshot      map[saveKey]int64
+	revisions         map[string]cachedRevision
+	retiredMillis     int64 // keep ordering across invalidations without retaining historical identities
 	ownedSave         map[gamePath]saveKey
 	removedSaves      map[saveKey]string // rejected basename, for config exclusions
 	sequence          uint64
 	pushMu            sync.Mutex
 	writing           chan struct{} // closed after the admitted scan write returns
+	publishing        string        // game whose cache promotion currently fences scan writes
 	now               func() time.Time
 
 	// lastKnownSaveNames caches the most recently observed non-empty save
@@ -392,7 +399,7 @@ type Daemon struct {
 	// On subsequent calls (reconnects), discovery and scan messages are
 	// suppressed when nothing has changed.
 	hasAnnounced  bool
-	discoverySent bool // owned by the plugin worker
+	discoverySent bool // owned by the discovery worker
 
 	// Pending components and the most recent failure are protected by mu.
 	pendingUpdate *CheckResult
@@ -496,6 +503,7 @@ func New(
 		attempts:                make(map[string]*pendingSave),
 		owners:                  make(map[saveKey]*saveScan),
 		lastSnapshot:            make(map[saveKey]int64),
+		revisions:               loadRevisions(cfg),
 		ownedSave:               make(map[gamePath]saveKey),
 		removedSaves:            make(map[saveKey]string),
 		now:                     time.Now,
@@ -530,7 +538,7 @@ func (d *Daemon) UpdatePlugins(ctx context.Context) ([]string, error) {
 	}
 
 	txn, published := d.pluginTransaction(ctx)
-	updated, err := d.plugins.CheckForUpdates(txn)
+	updated, err := d.checkEnrolledPlugins(txn, activationCtx)
 	var gameIDs []string
 	for _, update := range updated {
 		d.pluginActivated(activationCtx, update, published)
@@ -541,7 +549,7 @@ func (d *Daemon) UpdatePlugins(ctx context.Context) ([]string, error) {
 	}
 	if err != nil {
 		d.reportPluginFailures(ctx, err)
-		return gameIDs, fmt.Errorf("check for updates: %w", err)
+		return gameIDs, err
 	}
 	return gameIDs, nil
 }
@@ -621,6 +629,7 @@ func (d *Daemon) RequestUnlink(ctx context.Context) (string, time.Time, error) {
 	ctx = context.WithValue(ctx, commandSession{}, d.linkSocket)
 	done := make(chan struct{})
 	d.pendingLinkCode = done
+	d.enrollmentGeneration++
 	d.resetSession()
 	d.sessionLinked, d.sessionUser = false, ""
 	d.awaitingUnlink = true
@@ -705,21 +714,29 @@ func (d *Daemon) loadCachedConfig(ctx context.Context) {
 	if len(d.cfg.Games) > 0 {
 		return
 	}
-	if cached := loadConfigCache(d.configDir, d.cfg.SourceUUID); cached != nil {
+	// Even on a cache miss the first config can precede account confirmation.
+	cached := loadConfigCache(d.configDir, d.cfg.SourceUUID)
+	if cached != nil {
 		d.cachedSource = d.cfg.SourceUUID
 		// The allowed roots or symlink targets may have changed since the last run.
 		for id, game := range cached {
+			if !game.Enabled {
+				cached[id] = GameConfig{}
+				continue
+			}
 			if !d.saveRootAllowed(game.SavePath) {
 				delete(cached, id)
 				d.cachedSource = ""
 			}
 		}
 		d.log.InfoContext(ctx, "loaded config from cache", slog.Int("game_count", len(cached)))
-		d.mu.Lock()
-		d.cfg.Games = cached
-		d.linkPending, d.configPending = true, true
-		d.mu.Unlock()
 	}
+	d.mu.Lock()
+	if cached != nil {
+		d.cfg.Games = cached
+	}
+	d.linkPending, d.configPending = true, true
+	d.mu.Unlock()
 }
 
 // Run connects to the server and enters the main event loop.
@@ -786,7 +803,10 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 	}
 
 	d.prepared = make(chan func(context.Context))
-	plugins := d.startPluginWorker(ctx)
+	d.pluginQueue = startPluginWorker(ctx)
+	// Discovery can block in filesystem calls. Keep one coalescing worker
+	// separate from readiness and let it exit after shutdown like sweeps.
+	d.discoveryQueue = startPluginWorker(ctx)
 	worker := d.startFileWorker(ctx)
 	d.startSweeps(ctx)
 	if source, ok := d.watcher.(interface{ Errors() <-chan error }); ok {
@@ -797,8 +817,8 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 	loop.heartbeatTicker = time.NewTicker(heartbeatInterval)
 	defer loop.heartbeatTicker.Stop()
 
-	loop.dispatch(ctx, plugins)
-	<-plugins.done
+	loop.dispatch(ctx, d.pluginQueue)
+	<-d.pluginQueue.done
 	<-worker.done
 	d.waitForUpdates()
 	d.sendShutdown(ctx)
@@ -814,7 +834,7 @@ func (d *eventLoopState) dispatch(ctx context.Context, plugins *pluginQueue) {
 			d.watchResult(ctx, err, open)
 		case ev := <-d.watcher.Events():
 			d.handleFileEvent(ctx, ev)
-		case frame := <-d.commandFrames():
+		case frame := <-d.ws.Messages():
 			d.receive(ctx, frame)
 		case finish := <-d.prepared:
 			finish(ctx)
@@ -837,13 +857,6 @@ func (d *eventLoopState) dispatch(ctx context.Context, plugins *pluginQueue) {
 			d.reconnect()
 		}
 	}
-}
-
-func (d *eventLoopState) commandFrames() <-chan wsconn.Frame {
-	if len(d.paths) >= maxPathCommands {
-		return nil // transport backpressure, keep timers and shutdown live
-	}
-	return d.ws.Messages()
 }
 
 func (d *eventLoopState) watchResult(ctx context.Context, err error, open bool) {
@@ -886,6 +899,7 @@ func (d *eventLoopState) receive(ctx context.Context, frame wsconn.Frame) {
 // Called on initial connect and after each reconnect.
 func (d *Daemon) announceOnline(ctx context.Context) {
 	reconnect := d.hasAnnounced
+	d.retirePaths()
 	session := d.socketSession()
 	ctx = context.WithValue(ctx, commandSession{}, session)
 	d.resetPending("")
@@ -919,7 +933,7 @@ func (d *Daemon) checkPluginUpdates(ctx context.Context) {
 	}
 	defer d.releasePlugins()
 	txn, published := d.pluginTransaction(ctx)
-	updated, err := d.plugins.CheckForUpdates(txn)
+	updated, err := d.checkEnrolledPlugins(txn, ctx)
 	for _, update := range updated {
 		d.log.InfoContext(ctx, "plugin updated", slog.String("game_id", update.GameID),
 			slog.String("version", update.Version))
@@ -967,7 +981,7 @@ func (d *Daemon) ensurePluginReady(ctx context.Context, gameID string) bool {
 }
 
 // Caller holds pluginGate. A retained parser is ready to scan but
-// cannot satisfy a reload or advance the plugin generation.
+// cannot satisfy a request to reload the rejected upgrade.
 func (d *Daemon) loadPlugin(ctx context.Context, gameID string, allowRetained bool) bool {
 	if d.plugins == nil {
 		return true
@@ -993,61 +1007,46 @@ func (d *Daemon) loadPlugin(ctx context.Context, gameID string, allowRetained bo
 	return true
 }
 
-// tryDiscoverCandidates expands a path template into candidates and returns
-// the first candidate that has valid directories with at least one matching
-// save file. Returns ("", 0) if no candidate has matching saves.
+// Count matching saves in the first populated candidate. A directory
+// unit contributes one save regardless of how many members match.
 func (d *Daemon) tryDiscoverCandidates(
-	pathTemplate string, info pluginmgr.PluginInfo,
+	ctx context.Context, pathTemplate string, info pluginmgr.PluginInfo,
 ) (string, int) {
 	for _, expanded := range expandPaths(pathTemplate) {
-		dirs := d.glob(expanded, info.ExcludeDirs)
-		anyValid := false
-		totalMatching := 0
+		dirs := d.expandGlob(ctx.Err, expanded, info.ExcludeDirs, func(error) {})
+		matching := 0
 		for _, dir := range dirs {
-			stat, statErr := d.fs.Stat(dir)
-			if statErr != nil || !stat.IsDir() {
-				continue
+			if ctx.Err() != nil {
+				return "", 0
 			}
-			anyValid = true
-			entries, readErr := d.fs.ReadDir(dir)
-			if readErr != nil {
-				continue
-			}
-			totalMatching += len(d.filterSaveFiles(entries, info.FileExtensions, info.FilePatterns, nil))
+			matching += d.discoveredSaveCount(ctx, dir, info)
 		}
-		if anyValid && totalMatching > 0 {
-			return expanded, totalMatching
+		if matching > 0 {
+			return expanded, matching
 		}
 	}
 	return "", 0
 }
 
-// tryDiscoverDirectoryUnitCandidates is tryDiscoverCandidates' counterpart
-// for directory-unit plugins: each resolved directory that exists and
-// contains at least one Members match is one save (see the SaveCount
-// semantics in scanGame), rather than counting individual matching files.
-func (d *Daemon) tryDiscoverDirectoryUnitCandidates(
-	ctx context.Context, pathTemplate string, info pluginmgr.PluginInfo,
-) (string, int) {
-	for _, expanded := range expandPaths(pathTemplate) {
-		dirs := d.glob(expanded, info.ExcludeDirs)
-		anyValid := false
-		matching := 0
-		for _, dir := range dirs {
-			stat, statErr := d.fs.Stat(dir)
-			if statErr != nil || !stat.IsDir() {
-				continue
-			}
-			anyValid = true
-			if len(d.directoryUnitMembers(ctx, dir, info.Members, info.ExcludeDirs)) > 0 {
-				matching++
-			}
-		}
-		if anyValid && matching > 0 {
-			return expanded, matching
-		}
+func (d *Daemon) discoveredSaveCount(ctx context.Context, dir string, info pluginmgr.PluginInfo) int {
+	if !d.saveRootAllowed(dir) || ctx.Err() != nil {
+		return 0
 	}
-	return "", 0
+	stat, err := d.fs.Stat(dir)
+	if err != nil || !stat.IsDir() || ctx.Err() != nil {
+		return 0
+	}
+	if info.Unit == unitDirectory {
+		if len(d.directoryUnitMembers(ctx, dir, info.Members, info.ExcludeDirs)) > 0 {
+			return 1
+		}
+		return 0
+	}
+	entries, err := d.fs.ReadDir(dir)
+	if err != nil || ctx.Err() != nil {
+		return 0
+	}
+	return len(d.filterSaveFiles(entries, info.FileExtensions, info.FilePatterns, nil))
 }
 
 func (d *Daemon) discoverGames(ctx context.Context) bool {
@@ -1063,18 +1062,15 @@ func (d *Daemon) discoverGames(ctx context.Context) bool {
 
 	var discovered []DiscoveredGame
 	for gameID, info := range manifests {
+		if ctx.Err() != nil {
+			return false
+		}
 		pathTemplate, ok := info.DefaultPaths[runtime.GOOS]
 		if !ok || pathTemplate == "" {
 			continue
 		}
 
-		var bestExpanded string
-		var bestMatching int
-		if info.Unit == unitDirectory {
-			bestExpanded, bestMatching = d.tryDiscoverDirectoryUnitCandidates(ctx, pathTemplate, info)
-		} else {
-			bestExpanded, bestMatching = d.tryDiscoverCandidates(pathTemplate, info)
-		}
+		bestExpanded, bestMatching := d.tryDiscoverCandidates(ctx, pathTemplate, info)
 		if bestExpanded == "" {
 			continue
 		}
@@ -1107,6 +1103,9 @@ func (d *Daemon) discoverGames(ctx context.Context) bool {
 			FilePatterns:   game.FilePatterns,
 			ExcludeDirs:    game.ExcludeDirs,
 		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	err = d.sendMessageReturningError(
 		ctx,
@@ -1170,7 +1169,7 @@ func (d *Daemon) listMembers(ctx context.Context, dir string, members, excludeDi
 		pending = pending[:last]
 		entries, err := d.fs.ReadDir(filepath.Join(dir, prefix))
 		if err != nil {
-			return nil, fmt.Errorf("list directory members: %w", err)
+			return nil, &operationError{"list directory members", err}
 		}
 		for _, entry := range entries {
 			if ctx.Err() != nil {
@@ -1263,18 +1262,20 @@ func (d *Daemon) parseAndPush(
 	// nothing to parse — so it must not leave a dangling ParseStarted or a
 	// "read file: ... cannot find" ParseFailed behind.
 	saveBytes := preloadedData
-	if saveBytes == nil && d.skipRead(scan, nil, quiet) {
+	if saveBytes == nil && d.skipRead(ctx, scan, nil, quiet) {
 		return
 	}
 	if saveBytes == nil {
 		var err error
-		saveBytes, err = d.readPlain(ctx, fullPath)
+		if !waitFileIO(ctx, func() { saveBytes, err = d.readPlain(ctx, fullPath) }) {
+			return
+		}
 		if err != nil {
 			d.handleSlotReadError(ctx, scan, err)
 			return
 		}
 	}
-	if ctx.Err() == nil && (preloadedData != nil || d.verifyRead(scan, nil)) &&
+	if ctx.Err() == nil && (preloadedData != nil || d.verifyRead(ctx, scan, nil)) &&
 		d.prepareInput(scan, sha256.Sum256(saveBytes)) {
 		d.runScan(ctx, scan, fileName, saveBytes, quiet)
 	}
@@ -1292,6 +1293,12 @@ func (d *Daemon) handleSlotReadError(ctx context.Context, scan *saveScan, err er
 	}
 }
 
+// A swappable runner must check the scan after selecting its module.
+// A check before lookup would race a successful plugin promotion.
+type swappableRunner interface {
+	RunIfCurrent(context.Context, string, string, []byte, func(string), func() bool) (*GameState, error)
+}
+
 func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, saveBytes []byte, quiet bool) {
 	gameID, key := scan.gameID, scan.key()
 	ctx = context.WithValue(ctx, commandSession{}, scan.session)
@@ -1302,20 +1309,42 @@ func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, s
 		}}})
 	}
 
+	// A callback still waiting to send when Run times out must not
+	// publish progress after the terminal notice for this scan.
+	statusCtx, stopStatus := context.WithCancel(ctx)
 	onStatus := func(message string) {
-		if quiet {
+		if quiet || statusCtx.Err() != nil {
 			return
 		}
-		d.sendScanMessage(ctx, scan, &pb.Message{Payload: &pb.Message_PluginStatus{PluginStatus: &pb.PluginStatus{
+		d.sendScanMessage(statusCtx, scan, &pb.Message{Payload: &pb.Message_PluginStatus{PluginStatus: &pb.PluginStatus{
 			GameId:   gameID,
 			FileName: fileName,
 			Message:  message,
 		}}})
 	}
 
-	state, err := d.runner.Run(ctx, gameID, fileName, saveBytes, onStatus)
+	current := func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return d.current(scan)
+	}
+	var state *GameState
+	var err error
+	if runner, ok := d.runner.(swappableRunner); ok {
+		state, err = runner.RunIfCurrent(ctx, gameID, fileName, saveBytes, onStatus, current)
+	} else {
+		if !current() {
+			stopStatus()
+			return
+		}
+		state, err = d.runner.Run(ctx, gameID, fileName, saveBytes, onStatus)
+	}
+	stopStatus()
+	if !current() {
+		return
+	}
 	var cache *sectionHashCache
-	var push *pb.PushSave
+	var push *parsedSnapshot
 	if err == nil {
 		cache, push, err = d.buildSnapshot(scan, state)
 	}
@@ -1584,6 +1613,10 @@ func (d *Daemon) handlePairingCommand(ctx context.Context, session uint64, msg *
 func (d *Daemon) confirmLink(user string) bool {
 	changed := !d.sessionLinked || d.sessionUser != user
 	if changed {
+		// A pending socket's first confirmation may follow its own config.
+		if d.linked {
+			d.enrollmentGeneration++
+		}
 		if d.sessionLinked {
 			d.configPending = true
 		}
@@ -1783,7 +1816,7 @@ func (d *Daemon) resolveDeepest(abs string) string {
 func (d *Daemon) applyConfig(ctx context.Context, cmd *pathCommand) {
 	d.log.InfoContext(ctx, "config update received", slog.Int("game_count", len(cmd.update.Games)))
 	next := cmd.next
-	previous, ok := d.commitEnrollment(ctx, cmd.session, next, cmd.update.Games)
+	previous, ok := d.commitEnrollment(ctx, cmd)
 	if !ok {
 		return
 	}
@@ -1825,7 +1858,7 @@ func (d *Daemon) sendConfigResult(ctx context.Context, results map[string]config
 func (d *Daemon) resolveEnrollment(
 	ctx context.Context, session uint64, update *pb.ConfigUpdate,
 ) (map[string]GameConfig, map[string]configGameResult) {
-	// This is a full replacement. Resolve every path before committing even
+	// This is a full replacement. Resolve enabled paths before committing even
 	// the removals, since a reconnect can retire the command during any Stat.
 	next := make(map[string]GameConfig, len(update.Games))
 	results := make(map[string]configGameResult, len(update.Games))
@@ -1833,15 +1866,15 @@ func (d *Daemon) resolveEnrollment(
 		if ctx.Err() != nil || session != d.socketSession() {
 			return nil, nil
 		}
+		if !newGame.GetEnabled() {
+			next[gameID] = GameConfig{}
+			continue
+		}
 		resolvedPath, found := d.resolveFirstValid(ctx, newGame.SavePath, newGame.ExcludeDirs)
 		if ctx.Err() != nil {
 			return nil, nil
 		}
 		if res, refused := d.refuseDisallowedSavePath(ctx, gameID, resolvedPath); refused {
-			// Refuse an out-of-root replacement without overriding an explicit disable.
-			if !newGame.Enabled {
-				next[gameID] = GameConfig{}
-			}
 			results[gameID] = res
 			continue
 		}
@@ -1865,11 +1898,13 @@ func (d *Daemon) resolveEnrollment(
 // Commit all games at one socket generation. Hold the transport lock only
 // for the map swap. d.mu keeps the new map and invalidations indivisible to
 // workers, and all filesystem and watcher operations run outside both locks.
-func (d *Daemon) commitEnrollment(
-	ctx context.Context, session uint64, next map[string]GameConfig, requested map[string]*pb.GameConfig,
-) (map[string]GameConfig, bool) {
+func (d *Daemon) commitEnrollment(ctx context.Context, cmd *pathCommand) (map[string]GameConfig, bool) {
 	d.lockDelivery()
 	defer d.mu.Unlock()
+	if cmd.generation != d.enrollmentGeneration || d.awaitingUnlink {
+		return nil, false
+	}
+	next, requested := cmd.next, cmd.update.GetGames()
 	previous := d.cfg.Games
 	for id, old := range previous {
 		if _, present := next[id]; !present && requested[id] != nil && !d.configPending && !d.linkPending {
@@ -1877,7 +1912,7 @@ func (d *Daemon) commitEnrollment(
 			next[id] = old
 		}
 	}
-	if ctx.Err() != nil || !d.withSession(session, func() { d.cfg.Games = next }) {
+	if ctx.Err() != nil || !d.withSession(cmd.session, func() { d.cfg.Games = next }) {
 		return nil, false
 	}
 	for id, old := range previous {
@@ -1887,6 +1922,7 @@ func (d *Daemon) commitEnrollment(
 			d.cachedSource = ""
 		}
 	}
+	maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return !next[r.Game].Enabled })
 	if len(previous) != len(next) {
 		d.cachedSource = ""
 	}

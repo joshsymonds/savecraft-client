@@ -66,20 +66,31 @@ func TestScopedRemovalMarker(t *testing.T) {
 	check("string 1", false, false)
 }
 
-func buildSetupImage(t *testing.T, path, app string) {
+func setupImageModule(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	command := strings.TrimSuffix(filepath.Base(path), ".exe")
-	module := "module github.com/joshsymonds/savecraft-client/cmd/" + command + "\n\ngo 1.26\n"
+	module := "module github.com/joshsymonds/savecraft-client/cmd\n\ngo 1.26\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(module), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0600); err != nil {
-		t.Fatal(err)
+	main := []byte("package main\nfunc main() {}\n")
+	for _, command := range []string{"savecraftd", "savecraft-tray"} {
+		pkg := filepath.Join(dir, command)
+		if err := os.Mkdir(pkg, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg, "main.go"), main, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	return dir
+}
+
+func buildSetupImages(t *testing.T, module, output, app, pattern string) {
+	t.Helper()
 	flags := "-X main.appName=" + app + " -X main.version=1.0.0 -X main.releaseVersion=1.0.0"
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", flags, "-o", path, ".")
-	cmd.Dir = dir
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-ldflags", flags, "-o", output, pattern)
+	cmd.Dir = module
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build test image: %v\n%s", err, out)
 	}
@@ -108,15 +119,15 @@ func TestUnregisteredRemovalImages(t *testing.T) {
 	installed.present = []string{"Savecraft Daemon", "Savecraft Tray"}
 	installed.exe = installed.daemon
 	check("orphaned entries", "savecraft", "remove", false)
-	buildSetupImage(t, installed.daemon, "savecraft")
-	buildSetupImage(t, installed.tray, "savecraft")
+	module := setupImageModule(t)
+	buildSetupImages(t, module, dir, "savecraft", "./...")
 	installed.exe = retry
 	check("copied CLI", "savecraft", "remove", false)
 	installed.exe = installed.daemon
 	check("matching pair", "savecraft", "remove", true)
 	check("different flavor", "savecraft-staging", "remove", false)
 	check("fresh install", "savecraft", "install", false)
-	buildSetupImage(t, installed.tray, "savecraft-staging")
+	buildSetupImages(t, module, dir, "savecraft-staging", "./savecraft-tray")
 	check("foreign tray", "savecraft", "remove", false)
 	check("foreign daemon", "savecraft-staging", "remove", false)
 }

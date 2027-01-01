@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,16 +24,26 @@ import (
 
 // updateFixture serves signed bytes and simulates a transient loader failure.
 type updateFixture struct {
+	key         ed25519.PrivateKey
 	manifest    map[string]pluginmgr.PluginInfo
 	files       map[string][]byte
 	fail        string
 	download    func(string)
 	afterCommit func(string)
 	loads       int
+	loaded      string
 }
 
 func (f *updateFixture) FetchManifest(context.Context) (map[string]pluginmgr.PluginInfo, error) {
-	return f.manifest, nil
+	body, err := json.Marshal(map[string]map[string]pluginmgr.PluginInfo{"plugins": f.manifest})
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := f.key.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("invalid fixture key")
+	}
+	return pluginmgr.ParseSignedManifest(pub, body, signing.Sign(f.key, body))
 }
 
 func (f *updateFixture) Download(_ context.Context, url string) ([]byte, error) {
@@ -41,7 +53,7 @@ func (f *updateFixture) Download(_ context.Context, url string) ([]byte, error) 
 	return f.files[url], nil
 }
 
-func (f *updateFixture) LoadPluginWithCommit(_ context.Context, id string, _, _ []byte, commit func() error) error {
+func (f *updateFixture) LoadPluginWithCommit(_ context.Context, id string, wasm, _ []byte, commit func() error) error {
 	f.loads++
 	if f.fail == id {
 		return errors.New("compile failed at /private/path")
@@ -50,6 +62,7 @@ func (f *updateFixture) LoadPluginWithCommit(_ context.Context, id string, _, _ 
 		if err := commit(); err != nil {
 			return err
 		}
+		f.loaded = string(wasm)
 		if f.afterCommit != nil {
 			f.afterCommit(id)
 		}
@@ -66,7 +79,7 @@ func signedUpdates(
 	if err != nil {
 		tb.Fatal(err)
 	}
-	f := &updateFixture{}
+	f := &updateFixture{key: priv}
 	publish := func(version string) {
 		f.manifest = map[string]pluginmgr.PluginInfo{}
 		f.files = map[string][]byte{}
@@ -84,7 +97,7 @@ func signedUpdates(
 	}
 	publish("1.0.0")
 	cache := pluginmgr.NewCache(tb.TempDir())
-	mgr := pluginmgr.NewManager(f, cache, f, pub, testLogger())
+	mgr := pluginmgr.NewManager(f, cache, f, pub, testLogger(), pluginmgr.WithDaemonVersion("1"))
 	return mgr, cache, f, publish
 }
 
@@ -371,7 +384,11 @@ func TestPluginBatchRetiresScansAtPublication(t *testing.T) {
 	ws.isConnected = true
 	for id := range d.cfg.Games {
 		scan := d.beginScan(id, id, false)
-		runner := &blockingRunner{started: make(chan struct{}), release: make(chan struct{}), state: newD2RState()}
+		runner := &blockingRunner{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			state:   newFixtureState(id),
+		}
 		d.runner = runner
 		done := make(chan struct{})
 		go func() {
@@ -844,4 +861,232 @@ func sendPluginCommand(t *testing.T, ws *fakeWSClient, msg *pb.Message) {
 		t.Fatal(err)
 	}
 	ws.receive(data)
+}
+
+func TestPluginPromotionAllowsReceiptsAndHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSyncFixture("d2r")
+		f.event(t)
+		ack := ackBytes(t, f.push(t, 0))
+		d := f.d
+		scan := d.beginScan("other", "old.sav", false)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _ = d.eventLoop(ctx) }()
+		synctest.Wait()
+
+		resume := make(chan struct{})
+		done := make(chan error, 1)
+		d.pluginQueue.enqueue(pluginJob{kind: "poll"}, func() {
+			done <- d.publishPlugin("other", nil, func() error {
+				<-resume
+				return nil
+			})
+		})
+		synctest.Wait()
+		f.ws.receive(ack)
+		status := make(chan DaemonStatus, 1)
+		go func() { status <- d.Status() }()
+		time.Sleep(65 * time.Second)
+		synctest.Wait()
+		select {
+		case <-status:
+		default:
+			close(resume)
+			t.Fatal("status blocked on promotion")
+		}
+		if d.lastPushedSectionHashes[f.key()] == nil || countEventType(f.ws, "sourceHeartbeat") != 2 {
+			t.Errorf("promotion stalled ACK or heartbeat: %v", f.ws.sentEventTypes())
+		}
+		if d.sendScanMessage(ctx, scan, &pb.Message{}) {
+			t.Error("admitted old parser frame during promotion")
+		}
+		close(resume)
+		if err := <-done; err != nil || d.pluginGenerations["other"] != 1 {
+			t.Fatalf("publication failed: %v", err)
+		}
+	})
+}
+
+func TestFailedPluginPromotionPreservesSave(t *testing.T) {
+	f := newSyncFixture("d2r")
+	f.event(t)
+	errRename := errors.New("rename failed")
+	if err := f.d.publishPlugin(f.game, nil, func() error { return errRename }); !errors.Is(err, errRename) {
+		t.Fatal(err)
+	}
+	f.persist(t, 0, true)
+	f.checkSettled(t, "A")
+	f.edit("B")
+	f.event(t)
+	f.persist(t, 1, true)
+	f.checkSettled(t, "B")
+}
+
+func TestPluginUnenrollmentDropsMissingRequest(t *testing.T) {
+	ctx := t.Context()
+	f := newSyncFixture("d2r")
+	mgr, cache, reg, publish := signedUpdates(t, f.game)
+	f.d.plugins = mgr
+	delete(reg.manifest, f.game)
+	f.d.announceOnline(ctx)
+	if !f.d.needsPluginRetry(f.game) {
+		t.Fatal("expected failed readiness")
+	}
+	if _, err := f.d.UpdatePlugins(ctx); err == nil {
+		t.Fatal("missing enrolled plugin reported current")
+	}
+	f.d.handleConfigUpdate(ctx, &pb.ConfigUpdate{})
+	failed := countEventType(f.ws, "pluginDownloadFailed")
+	if got, err := f.d.UpdatePlugins(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("removed game still pending: %v %v", got, err)
+	}
+	f.d.checkPluginUpdates(ctx)
+	publish("1")
+	reg.download = func(url string) { t.Errorf("downloaded %s after unenrollment", url) }
+	f.d.checkPluginUpdates(ctx)
+	if reg.loads != 0 || cache.HasVersion(f.game, "1") || countEventType(f.ws, "pluginDownloadFailed") != failed {
+		t.Fatalf("unexpected work for removed game: loads=%d events=%v", reg.loads, f.ws.sentEventTypes())
+	}
+}
+
+func TestPluginReadinessRecoversUnchangedParser(t *testing.T) {
+	ctx := t.Context()
+	f := newSyncFixture("d2r")
+	mgr, _, reg, publish := signedUpdates(t, f.game)
+	f.d.plugins = mgr
+	f.d.announceOnline(ctx)
+	f.persist(t, 0, true)
+
+	publish("2")
+	info := reg.manifest[f.game]
+	info.MinDaemonVersion = "2"
+	reg.manifest[f.game] = info
+	f.d.checkPluginUpdates(ctx)
+	root := filepath.FromSlash("/saves/replacement")
+	f.fs.dirs[root] = []string{"Hero.d2s"}
+	f.path = filepath.Join(root, "Hero.d2s")
+	f.member = f.path
+	f.edit("B")
+	f.d.handleConfigUpdate(ctx, &pb.ConfigUpdate{Games: map[string]*pb.GameConfig{
+		f.game: {SavePath: root, Enabled: true, FileExtensions: []string{".d2s"}},
+	}})
+	if !f.d.needsPluginRetry(f.game) || f.d.Status().Games[f.game].Watching || len(f.runner.calls) != 1 {
+		t.Fatalf("gated enrollment: %+v", f.d.Status())
+	}
+
+	publish("1.0.0")
+	generation := f.d.pluginGenerations[f.game]
+	f.d.checkPluginUpdates(ctx)
+	if f.d.needsPluginRetry(f.game) || !f.d.watchedDirs[root][f.game] || reg.loads != 1 ||
+		f.d.pluginGenerations[f.game] != generation || countEventType(f.ws, "pluginUpdated") != 1 {
+		t.Fatalf("recovery changed parser or missed new watch: %+v %v", f.d.Status(), f.ws.sentEventTypes())
+	}
+	f.persist(t, 1, true)
+	f.d.reconcile(ctx)
+	f.edit("C")
+	f.event(t)
+	f.persist(t, 2, true)
+	f.checkSettled(t, "C")
+}
+
+func installLocalOverride(t *testing.T, mgr *pluginmgr.Manager, reg *updateFixture, game string, local []byte) string {
+	t.Helper()
+	dir := t.TempDir()
+	mgr.SetLocalDir(dir)
+	gameDir := filepath.Join(dir, game)
+	if err := os.Mkdir(gameDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(gameDir, "parser.wasm")
+	if err := os.WriteFile(path, local, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".sig", signing.Sign(reg.key, local), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPluginLocalSignatureRepairRestoresReadiness(t *testing.T) {
+	ctx := t.Context()
+	f := newSyncFixture("d2r")
+	mgr, _, reg, _ := signedUpdates(t, f.game)
+	f.d.plugins = mgr
+	local := []byte("local parser")
+	path := installLocalOverride(t, mgr, reg, f.game, local)
+	if err := mgr.EnsurePlugin(ctx, f.game); err != nil {
+		t.Fatal(err)
+	}
+	clear(f.d.watchedDirs)
+	if err := os.WriteFile(path+".sig", reg.files[f.game+".sig"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.d.announceOnline(ctx)
+	if _, err := f.d.UpdatePlugins(ctx); err == nil || !f.d.needsPluginRetry(f.game) || len(f.runner.calls) != 0 {
+		t.Fatalf("signature failure masked: %v events=%v", err, f.ws.sentEventTypes())
+	}
+	if err := os.WriteFile(path+".sig", signing.Sign(reg.key, local), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updates, err := f.d.UpdatePlugins(ctx)
+	if err != nil || len(updates) != 0 || reg.loads != 1 || f.d.needsPluginRetry(f.game) ||
+		!f.d.Status().Games[f.game].Watching || countEventType(f.ws, "pluginUpdated") != 0 {
+		t.Fatalf("signature repair: %v %v status=%+v", updates, err, f.d.Status())
+	}
+	f.persist(t, 0, true)
+}
+
+func TestPluginRestoreReparsesConfirmedLocalSave(t *testing.T) {
+	ctx := t.Context()
+	f := newSyncFixture("d2r")
+	mgr, _, reg, _ := signedUpdates(t, f.game)
+	if err := mgr.EnsurePlugin(ctx, f.game); err != nil {
+		t.Fatal(err)
+	}
+	f.d.plugins = mgr
+	local := []byte("local parser")
+	path := installLocalOverride(t, mgr, reg, f.game, local)
+	reg.afterCommit = func(id string) { f.runner.results[id].Summary = reg.loaded }
+	f.d.announceOnline(ctx)
+	if got := f.persist(t, 0, true).Summary; got != string(local) {
+		t.Fatalf("local summary = %q", got)
+	}
+	generation := f.d.pluginGenerations[f.game]
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	delete(reg.manifest, f.game)
+	f.d.checkPluginUpdates(ctx)
+	f.d.announceOnline(ctx)
+	if got := f.persist(t, 1, true).Summary; got != string(reg.files[f.game]) ||
+		f.d.pluginGenerations[f.game] != generation+1 || len(f.runner.calls) != 2 {
+		t.Fatalf("restored parser: summary=%q generations=%v calls=%d", got, f.d.pluginGenerations, len(f.runner.calls))
+	}
+	f.checkSettled(t, "A")
+}
+
+func TestPluginDelayedHintForCurrentParser(t *testing.T) {
+	ctx := t.Context()
+	mgr, _, reg, publish := signedUpdates(t, "d2r")
+	publish("3")
+	if err := mgr.EnsurePlugin(ctx, "d2r"); err != nil {
+		t.Fatal(err)
+	}
+	f := newSyncFixture("d2r")
+	f.d.plugins = mgr
+	reg.download = func(url string) { t.Errorf("unexpected download %s", url) }
+	hint := &pb.PluginAvailable{GameId: f.game, Version: "2"}
+	f.d.handlePluginAvailable(ctx, hint)
+	if reg.loads != 1 || len(f.ws.sentEventTypes()) != 0 || f.d.pluginGenerations[f.game] != 0 {
+		t.Fatalf("delayed hint: loads=%d events=%v", reg.loads, f.ws.sentEventTypes())
+	}
+	// Even at the same version and hash, changed input rules are not current.
+	info := reg.manifest[f.game]
+	info.Unit = "directory"
+	reg.manifest[f.game] = info
+	f.d.handlePluginAvailable(ctx, hint)
+	if reg.loads != 1 || countEventType(f.ws, "pluginDownloadFailed") != 1 {
+		t.Fatalf("mismatched offer: loads=%d events=%v", reg.loads, f.ws.sentEventTypes())
+	}
 }

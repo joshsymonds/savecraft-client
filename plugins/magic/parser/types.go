@@ -6,6 +6,9 @@ type GameState struct {
 	PlayerID    string
 	DisplayName string
 
+	// Last known metadata for current deck IDs, including filtered precons.
+	deckSummaries map[string]startHookDeckSummary
+
 	// Section data
 	ActiveDecks *ActiveDecksSection
 	Rank        *RankSection

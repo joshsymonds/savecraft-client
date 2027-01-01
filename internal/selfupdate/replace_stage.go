@@ -7,14 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 )
 
 // Reuse target-specific names after interruption,
 // without scanning the user's bin directory or following preexisting links.
 const (
-	stageSuffix    = ".next.exe"
-	rollbackBase   = ".rollback"
-	rollbackSuffix = rollbackBase + stageSuffix
+	stageSuffix    = updatefile.StageSuffix
+	rollbackBase   = updatefile.RollbackBase
+	rollbackSuffix = updatefile.RollbackSuffix
 )
 
 // StartupPath maps the staged executable back to its stable service path.

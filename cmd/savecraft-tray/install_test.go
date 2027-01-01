@@ -19,7 +19,7 @@ func TestInstallFailuresAreDistinct(t *testing.T) {
 func testInstallFailures(t *testing.T) {
 	for _, tc := range []struct{ failure, operations, detail string }{
 		{"/create", "/create /create", "creation failed"},
-		{"/run", "/create /run /run /delete", "run failed"},
+		{"/run", "/create /run launch /run launch /delete", "run failed"},
 		{"launch", "/create /run launch /run launch /delete", "did not launch"},
 		{"setup", "/create /run launch setup /delete", "setup failed"},
 		{"health", "/create /run launch setup health /delete", "did not become ready"},
@@ -30,7 +30,7 @@ func testInstallFailures(t *testing.T) {
 		var steps []string
 		step := func(args ...string) error {
 			steps = append(steps, args[0])
-			if args[0] == tc.failure {
+			if args[0] == tc.failure || (args[0] == "launch" && tc.failure == "/run") {
 				return errors.New(`unavailable: C:\Users\CANARY\tray.exe`)
 			}
 			return nil
@@ -88,6 +88,9 @@ func TestLaunchRetriesTransientSchedulerFailure(t *testing.T) {
 			count := make(map[string]int)
 			step := func(args ...string) error {
 				count[args[0]]++
+				if failure == "/run" && args[0] == "launch" && count["/run"] == 1 {
+					return errors.New("no launch signal")
+				}
 				if args[0] == failure && count[failure] == 1 {
 					return errors.New("CANARY")
 				}

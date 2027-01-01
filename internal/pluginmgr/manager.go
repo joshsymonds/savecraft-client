@@ -312,6 +312,12 @@ func (m *Manager) ActivateAvailable(ctx context.Context, gameID, announced strin
 		return "", nil
 	}
 	info, ok := m.manifest[gameID]
+	// A delayed hint is harmless only when the refreshed, eligible offer
+	// exactly matches the active version, bytes and input rules.
+	if ok && hasNumericComponent(announced) && version.IsNewer(info.Version, announced) &&
+		m.acceptActive(ctx, gameID, info) {
+		return "", nil
+	}
 	if !ok || announced == "" || info.Version != announced {
 		return "", fmt.Errorf("plugin %s version %q unavailable", gameID, announced)
 	}
@@ -463,7 +469,7 @@ func (m *Manager) install(
 		}
 	}
 	next := generation{Version: info.Version, SHA256: info.SHA256, Signature: sig, wasm: wasm,
-		Contract: contractFor(info)}
+		Contract: contractFor(info), Manifest: info.proof}
 	stage, err := m.cache.stage(gameID, next)
 	if err != nil {
 		return false, err
@@ -492,24 +498,31 @@ func contractFor(info PluginInfo) *inputContract {
 	return &inputContract{Unit: info.Unit, Members: info.Members, ExcludeDirs: info.ExcludeDirs}
 }
 
+func (c *inputContract) matches(info PluginInfo) bool {
+	return c.Unit == info.Unit && slices.Equal(c.Members, info.Members) && slices.Equal(c.ExcludeDirs, info.ExcludeDirs)
+}
+
+func (g generation) needsMigration(info PluginInfo) bool {
+	return g.Contract == nil || g.Manifest == nil && info.proof != nil && g.Contract.matches(info)
+}
+
 // A verified legacy hit already has the current bytes on disk and the
 // matching contract in the manifest. Persist that contract after activation
 // so a read-only cache cannot block readiness. Replacing an existing
 // contract still requires an atomic commit.
 func (m *Manager) activateCached(ctx context.Context, id string, info PluginInfo, cached generation) error {
 	contract := cached.Contract
-	if contract == nil {
+	if cached.needsMigration(info) {
 		if err := m.activate(ctx, id, info, cached, nil); err != nil {
 			return err
 		}
 		m.persistMissingContract(ctx, id, info, cached)
 		return nil
 	}
-	if cached.SHA256 == info.SHA256 && contract.Unit == info.Unit &&
-		slices.Equal(contract.Members, info.Members) && slices.Equal(contract.ExcludeDirs, info.ExcludeDirs) {
+	if cached.SHA256 == info.SHA256 && contract.matches(info) {
 		return m.activate(ctx, id, info, cached, nil)
 	}
-	cached.SHA256, cached.Contract = info.SHA256, contractFor(info)
+	cached.SHA256, cached.Contract, cached.Manifest = info.SHA256, contractFor(info), info.proof
 	stage, err := m.cache.stage(id, cached)
 	if err != nil {
 		return err
@@ -519,7 +532,7 @@ func (m *Manager) activateCached(ctx context.Context, id string, info PluginInfo
 }
 
 func (m *Manager) persistMissingContract(ctx context.Context, id string, info PluginInfo, cached generation) {
-	cached.SHA256, cached.Contract = info.SHA256, contractFor(info)
+	cached.SHA256, cached.Contract, cached.Manifest = info.SHA256, contractFor(info), info.proof
 	stage, err := m.cache.stage(id, cached)
 	if err == nil {
 		defer stage.discard()
@@ -538,7 +551,7 @@ func (m *Manager) persistMissingContract(ctx context.Context, id string, info Pl
 func (m *Manager) retryMigration(ctx context.Context, id string, info PluginInfo) {
 	cached, err := m.cache.read(id)
 	if err == nil {
-		if cached.Version != info.Version || cached.Contract != nil {
+		if cached.Version != info.Version || !cached.needsMigration(info) {
 			delete(m.migrations, id)
 			return
 		}
@@ -619,20 +632,24 @@ func (m *Manager) restore(ctx context.Context, id string, cached generation) err
 	if active, ok := m.active[id]; ok && active.Version == cached.Version && active.SHA256 == cached.SHA256 {
 		return nil
 	}
-	// A verified legacy binary may require a directory archive. Neither
-	// file input nor the next version's rules are safe guesses. Leave it
-	// cached until we can verify a matching manifest or install the update.
-	contract := cached.Contract
-	if contract == nil {
-		return fmt.Errorf("cached plugin %s has no input contract", id)
+	// A WASM signature alone says nothing about the files the parser may
+	// receive. Old caches need a matching live manifest before cold reuse.
+	proof := cached.Manifest
+	if cached.Contract == nil || proof == nil {
+		return fmt.Errorf("cached plugin %s has no verified input contract", id)
 	}
-	if err := m.loadPlugin(ctx, id, cached.wasm, cached.Signature, nil); err != nil {
+	entries, err := ParseSignedManifest(m.publicKey, proof.Body, proof.Signature)
+	if err != nil {
 		return err
 	}
-	info := PluginInfo{GameID: id, Version: cached.Version, SHA256: cached.SHA256,
-		Unit: contract.Unit, Members: contract.Members, ExcludeDirs: contract.ExcludeDirs}
-	m.setActive(id, &info)
-	return nil
+	entry, ok := m.filterMinDaemonVersion(ctx, entries)[id]
+	if !ok || entry.Version != cached.Version || entry.SHA256 != cached.SHA256 || !cached.Contract.matches(entry) {
+		return fmt.Errorf("cached plugin %s does not match its signed manifest", id)
+	}
+	// Only restore input selection, never discovery paths or download URLs.
+	info := PluginInfo{GameID: id, Version: entry.Version, SHA256: entry.SHA256,
+		Unit: entry.Unit, Members: entry.Members, ExcludeDirs: entry.ExcludeDirs}
+	return m.activate(ctx, id, info, cached, nil)
 }
 
 func (m *Manager) verifyPlugin(

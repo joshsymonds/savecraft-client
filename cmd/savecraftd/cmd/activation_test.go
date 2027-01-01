@@ -111,7 +111,10 @@ func TestRetryActivationWithSavedRegistration(t *testing.T) {
 		switch r.URL.Path {
 		case "/boot":
 			fmt.Fprintf(w, `{"registrationId":%q}`, active.Load())
-		case "/shutdown":
+		case "/retire":
+			if r.URL.Query().Get("registrationId") != active.Load() {
+				t.Error("retirement did not target the observed registration")
+			}
 			stops.Add(1)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		default:

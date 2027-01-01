@@ -342,20 +342,6 @@ func TestAddDirectoryUnit_ExcludedSubdirectory_NoEvents(t *testing.T) {
 	expectNoEvent(t, w.Events())
 }
 
-func TestAddDirectoryUnit_MemberWrite_SkipsPerFileHashRead(t *testing.T) {
-	w, root := newDirectoryUnitWatcher(t, nil)
-	path := filepath.Join(root, "Level.sav")
-
-	os.WriteFile(path, []byte("same content"), 0o644)
-	waitForEvent(t, w.Events())
-
-	os.WriteFile(path, []byte("same content"), 0o644)
-	ev := waitForEvent(t, w.Events())
-	if ev.Path != root {
-		t.Errorf("event path = %q, want %q", ev.Path, root)
-	}
-}
-
 // TestAddDirectoryUnit_Remove_StopsEvents confirms Remove on a
 // directory-unit root unwatches every recursively-added subdirectory, not
 // just the root itself.

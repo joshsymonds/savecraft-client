@@ -41,12 +41,23 @@ func TestRemovalAfterServiceInstall(t *testing.T) {
 				t.Setenv("SAVECRAFT_CACHE_DIR", filepath.Join(home, "parser \"cache\" 100%"))
 			}
 			calls := 0
-			run := func(_ string, _ ...string) ([]byte, error) {
+			login := loginUnit(home, unit)
+			run := func(_ string, args ...string) ([]byte, error) {
 				calls++
+				if len(args) > 2 && args[2] == "--property=UnitPath" {
+					return []byte(filepath.Dir(login)), nil
+				}
 				return []byte("FragmentPath=" + unit + "\nActiveState=inactive\nDropInPaths=\n"), nil
 			}
 			if err := install(cfg, binary, run); err != nil {
 				t.Fatal(err)
+			}
+			if tc.xdg {
+				for _, path := range []string{login, wantsUnit(login)} {
+					if target, err := os.Readlink(path); err != nil || target != unit {
+						t.Fatalf("expected installed link %s to %s, got %s (%v)", path, unit, target, err)
+					}
+				}
 			}
 			t.Setenv("SAVECRAFT_STATUS_PORT", "")
 			t.Setenv("SAVECRAFT_CACHE_DIR", "")
@@ -72,12 +83,22 @@ func TestRemovalAfterServiceInstall(t *testing.T) {
 			calls = 0
 			err := removeLinuxService(cfg, run, t.TempDir(), func() error { return nil })
 			_, statErr := os.Stat(unit)
-			if tc.modified {
+			switch {
+			case tc.modified:
 				if err == nil || calls != 0 || statErr != nil {
 					t.Fatalf("modified service touched: %v, calls=%d, stat=%v", err, calls, statErr)
 				}
-			} else if err != nil || !errors.Is(statErr, os.ErrNotExist) {
+			case err != nil || !errors.Is(statErr, os.ErrNotExist):
 				t.Fatalf("uninstall: %v, stat=%v", err, statErr)
+			case tc.xdg:
+				for _, path := range []string{login, wantsUnit(login)} {
+					if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("left login link %s: %v", path, err)
+					}
+				}
+				if err := removeLinuxService(cfg, noUserUnit, t.TempDir(), func() error { return nil }); err != nil {
+					t.Fatalf("repeat uninstall: %v", err)
+				}
 			}
 		})
 	}

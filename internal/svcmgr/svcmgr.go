@@ -5,6 +5,7 @@ package svcmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -38,6 +39,9 @@ type RunFunc func(ctx context.Context) error
 type commandRunner func(name string, args ...string) ([]byte, error)
 
 func defaultRunner(name string, args ...string) ([]byte, error) {
+	if name == systemctlCommand {
+		return runSystemctl(context.Background(), args...)
+	}
 	//nolint:gosec // G204: args controlled by platform backends, not user input.
 	cmd := exec.CommandContext(context.Background(), name, args...)
 
@@ -87,6 +91,10 @@ type UninstallPaths struct {
 	LogDir    string // e.g. ~/Library/Logs/savecraft (macOS only; empty on others)
 	Binary    string // verified installation path, if running from there
 }
+
+// ErrNoUserUnit indicates that stop found no Linux service registration.
+// It only permits requesting a manual daemon shutdown, never file removal.
+var ErrNoUserUnit = errors.New("no user unit found for stop")
 
 // Control dispatches a service management action to the platform backend.
 // Supported actions: "install", "start", "stop", "restart".

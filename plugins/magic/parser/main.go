@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -12,12 +13,31 @@ import (
 const RESULT_UNIT_BYTES = 10_240
 
 func main() {
-	enc := json.NewEncoder(os.Stdout)
+	os.Exit(run(os.Stdin, os.Stdout))
+}
 
-	writeStatus(enc, "Parsing Player.log...")
+func run(in io.Reader, out io.Writer) int {
+	enc := json.NewEncoder(out)
 
-	entries := DecodeLog(os.Stdin)
-	writeStatus(enc, fmt.Sprintf("Decoded %d log entries", len(entries)))
+	if err := writeStatus(enc, "Parsing Player.log..."); err != nil {
+		return 1
+	}
+
+	entries := DecodeLog(in)
+	// DecodeLog also returns bare headers and unfinished entries at EOF.
+	// A partial tail is normal while Arena writes, but it cannot be the
+	// only evidence for a successful player snapshot.
+	if !slices.ContainsFunc(entries, func(e LogEntry) bool { return json.Valid(e.JSON) }) {
+		_ = enc.Encode(map[string]string{
+			"type":      "error",
+			"errorType": "parse_error",
+			"message":   "No complete JSON entries found in Player.log.",
+		})
+		return 1
+	}
+	if err := writeStatus(enc, fmt.Sprintf("Decoded %d log entries", len(entries))); err != nil {
+		return 1
+	}
 
 	gs := BuildGameState(entries)
 
@@ -29,7 +49,7 @@ func main() {
 
 	summary := buildSummary(gs)
 
-	enc.Encode(map[string]any{
+	if err := enc.Encode(map[string]any{
 		"type": "result",
 		"identity": map[string]any{
 			"saveName":    saveName,
@@ -39,7 +59,10 @@ func main() {
 		},
 		"summary":  summary,
 		"sections": sections,
-	})
+	}); err != nil {
+		return 1
+	}
+	return 0
 }
 
 // buildIdentity derives the save's stable identity key and display label.
@@ -74,16 +97,15 @@ func buildDeckSections(active *ActiveDecksSection, sections map[string]any) []ma
 		if deck.Name == "" {
 			continue
 		}
-		key := "deck:" + deck.Name
-		if deck.ID != "" {
+		var key string
+		switch {
+		case deck.ID != "":
 			key = "deck:id:" + deck.ID
-		}
-		if existing, ok := byKey[key]; ok {
-			// A legacy name like "id:abc" can collide with an actual ID.
-			fmt.Fprintf(os.Stderr, "warning: ambiguous deck section %q, retaining stable ID\n", key)
-			if existing.ID != "" {
-				continue
-			}
+		case strings.HasPrefix(deck.Name, "id:"), strings.HasPrefix(deck.Name, "name:"):
+			// Escape the escape prefix too, so legacy names remain distinct.
+			key = "deck:name:" + deck.Name
+		default:
+			key = "deck:" + deck.Name
 		}
 		byKey[key] = deck
 	}
@@ -400,8 +422,6 @@ func buildExtra(gs *GameState) map[string]any {
 	return extra
 }
 
-func writeStatus(enc *json.Encoder, msg string) {
-	if err := enc.Encode(map[string]any{"type": "status", "message": msg}); err != nil {
-		os.Exit(1)
-	}
+func writeStatus(enc *json.Encoder, msg string) error {
+	return enc.Encode(map[string]any{"type": "status", "message": msg})
 }

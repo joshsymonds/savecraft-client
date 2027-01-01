@@ -64,3 +64,30 @@ func TestRemovalPreservedSetting(t *testing.T) {
 		})
 	}
 }
+
+// A cache filename does not prove ownership. As with config_cache.json,
+// leave neighboring files alone when removing a verified registration.
+func TestRemovalPreservesRevisionCacheNeighbor(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	paths := UninstallPaths{ConfigDir: filepath.Join(home, "config"), DataDir: filepath.Join(home, "data")}
+	env := filepath.Join(paths.ConfigDir, "env")
+	setupRegistration(t, env, "SAVECRAFT_FIXTURE_SETTING")
+	cache := filepath.Join(paths.ConfigDir, "save_revisions.json")
+	if err := os.WriteFile(cache, []byte("preserve"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planRemoval(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(env); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("registration was not removed")
+	}
+	if data, err := os.ReadFile(cache); err != nil || string(data) != "preserve" {
+		t.Fatal("removed unverified cache neighbor")
+	}
+}

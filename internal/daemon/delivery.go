@@ -24,8 +24,22 @@ func (d *Daemon) deliveryBlocked(session uint64) bool {
 		(session != d.linkSocket && (d.sessionLinked || !d.linkExpiry.IsZero()))
 }
 
+// Path resolution runs asynchronously. Only the control loop examines
+// the queue, including when pairing overtakes one or more full updates.
+func (d *Daemon) queuedEnrollment(session uint64) bool {
+	for _, cmd := range d.paths {
+		if cmd.session == session && cmd.update != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Pairing and full config can arrive in either order. Caller holds d.mu.
 func (d *Daemon) resumeDelivery(changed bool) bool {
+	if d.queuedEnrollment(d.linkSocket) {
+		d.configPending, d.configBeforeLink = true, false
+	}
 	d.linkPending = false
 	rescan := changed || d.deferredScan || d.configPending
 	if d.configBeforeLink {
@@ -44,7 +58,7 @@ func (d *Daemon) confirmEnrollment(session uint64) bool {
 		d.configBeforeLink = true
 		return false
 	}
-	if !d.configPending || session != d.socketSession() {
+	if !d.configPending || session != d.socketSession() || d.queuedEnrollment(session) {
 		return false
 	}
 	d.configPending, d.deferredScan = false, false
@@ -69,6 +83,10 @@ func (d *Daemon) resetSession() {
 	clear(d.pending)
 	clear(d.owners)
 	clear(d.lastSnapshot)
+	if d.sessionLinked {
+		clear(d.revisions)
+	}
+	d.retiredMillis = 0
 	clear(d.ownedSave)
 	clear(d.removedSaves)
 	clear(d.lastKnownSaveNames)
@@ -110,6 +128,7 @@ func (d *Daemon) invalidateGame(game string) {
 		d.convertedFor, d.convertedSections = nil, nil
 	}
 	d.forgetMatching(func(key gamePath) bool { return key.game == game })
+	maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return r.Game == game })
 }
 
 // Restore sends a full ConfigUpdate, possibly identical to the last one.
@@ -157,7 +176,7 @@ func (d *Daemon) forgetMatching(match func(gamePath) bool) {
 }
 
 func (d *Daemon) deliveryStatus() DeliveryStatus {
-	var status DeliveryStatus
+	status := DeliveryStatus{ConfigPending: d.configPending && !d.configBeforeLink}
 	// Count each game and path once across queue, reader/parser and receipt tracking.
 	// A pending attempt keeps its retry or failure status until replaced.
 	for path := range d.scans {

@@ -19,6 +19,8 @@ func TestRemovalProcessScope(t *testing.T) {
 		}{
 			{installed, true, true, false},
 			{installed + ".next.exe", true, true, false},
+			{installed + ".rollback.next.exe", true, true, false},
+			{installed + ".rollback.next.exe", false, false, false},
 			{installed + ".next.exe", false, false, false},
 			{filepath.Join(t.TempDir(), name+".next.exe"), true, true, true},
 			{filepath.Join(t.TempDir(), name), true, true, true},

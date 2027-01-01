@@ -55,7 +55,15 @@ func TestRemovalMigratedDirectoryCache(t *testing.T) {
 		}
 	}
 	// Activation migrates the flat files and persists the manifest's input contract.
-	reg := migrationRegistry{"palworld": info}
+	body, err := json.Marshal(map[string]migrationRegistry{"plugins": {"palworld": info}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := pluginmgr.ParseSignedManifest(key, body, signing.Sign(priv, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := migrationRegistry(entries)
 	manager := pluginmgr.NewManager(reg, pluginmgr.NewCache(plugins), reg, key, slog.Default())
 	if err := manager.EnsurePlugin(t.Context(), "palworld"); err != nil {
 		t.Fatal(err)
@@ -68,6 +76,9 @@ func TestRemovalMigratedDirectoryCache(t *testing.T) {
 	var header pluginHeader
 	if err := json.Unmarshal(line, &header); err != nil {
 		t.Fatal(err)
+	}
+	if header.Manifest == nil || !bytes.Equal(header.Manifest.Body, body) {
+		t.Fatal("missing signed manifest after migration")
 	}
 	if got := header.Contract; got.Unit != info.Unit || !slices.Equal(got.Members, info.Members) ||
 		!slices.Equal(got.ExcludeDirs, info.ExcludeDirs) {

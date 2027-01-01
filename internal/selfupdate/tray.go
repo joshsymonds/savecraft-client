@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
+	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
@@ -88,28 +89,10 @@ func matchesDigest(ctx context.Context, path, digest string) bool {
 	return false
 }
 
-// A tray can advance while daemon replacement or restart fails. Keep a
-// separate floor across retries, including when the tray disappears.
-type trayFloor struct {
-	Version string `json:"version"`
-	SHA256  string `json:"sha256"`
-}
-
 var errTrayOlder = fmt.Errorf("%w: refusing tray older than installed release", daemon.ErrUpdateVersion)
 
-// An in-flight release is durable before activation. Its stage disappears
-// atomically when published. Until confirmation, the same signed release
-// must still be offered even if its digest matches the file on disk.
-type trayRecord struct {
-	trayFloor
-	// A build flag supplies a version floor, never a trusted payload digest.
-	Observed bool       `json:"observed,omitempty"`
-	Retry    bool       `json:"retry,omitempty"`
-	Pending  *trayFloor `json:"pending,omitempty"`
-}
-
-func releaseFloor(info *daemon.UpdateInfo) trayFloor {
-	return trayFloor{Version: info.Version, SHA256: info.SHA256}
+func releaseFloor(info *daemon.UpdateInfo) updatefile.TrayFloor {
+	return updatefile.TrayFloor{Version: info.Version, SHA256: info.SHA256}
 }
 
 func (u *HTTPUpdater) needsTray(
@@ -147,13 +130,13 @@ func (u *HTTPUpdater) needsTray(
 	if record.Retry || !matchesDigest(ctx, u.trayPath, info.SHA256) {
 		return true, nil
 	}
-	if err = u.writeTrayRecord(trayRecord{trayFloor: releaseFloor(info)}); err != nil {
+	if err = u.writeTrayRecord(updatefile.TrayRecord{TrayFloor: releaseFloor(info)}); err != nil {
 		return false, &daemon.TrayCheckError{Version: release, Cause: err}
 	}
 	return false, nil
 }
 
-func (u *HTTPUpdater) trayMinimum(record trayRecord, current string) string {
+func (u *HTTPUpdater) trayMinimum(record updatefile.TrayRecord, current string) string {
 	if record.Version != "" {
 		return record.Version
 	}
@@ -163,15 +146,12 @@ func (u *HTTPUpdater) trayMinimum(record trayRecord, current string) string {
 	return u.currentVersion
 }
 
-func (u *HTTPUpdater) trayIntact(ctx context.Context, record trayRecord) bool {
+func (u *HTTPUpdater) trayIntact(ctx context.Context, record updatefile.TrayRecord) bool {
 	if record.Observed {
 		return installedVersion(u.trayPath, trayVersionFlag) == record.Version
 	}
-	if record.Version != "" {
-		return matchesDigest(ctx, u.trayPath, record.SHA256)
-	}
-	st, err := os.Stat(u.trayPath)
-	return err == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= maxComponentBytes
+	// Without build metadata or a signed digest, file presence proves nothing.
+	return record.Version != "" && matchesDigest(ctx, u.trayPath, record.SHA256)
 }
 
 func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, payload []byte) error {
@@ -207,7 +187,7 @@ func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, 
 		err = u.activateTray(ctx, u.trayPath)
 	}
 	if err != nil {
-		published, inspectErr := trayPublished(u.trayPath)
+		published, inspectErr := updatefile.TrayPublished(u.trayPath)
 		if errors.Is(err, errRolledBack) || (inspectErr == nil && !published) {
 			// Either the child never published or it restored the old image.
 			if undoErr := u.writeTrayRecord(prior); undoErr != nil {
@@ -218,25 +198,25 @@ func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, 
 		}
 		return err
 	}
-	return u.writeTrayRecord(trayRecord{trayFloor: next})
+	return u.writeTrayRecord(updatefile.TrayRecord{TrayFloor: next})
 }
 
-func (u *HTTPUpdater) checkTrayFloor(info *daemon.UpdateInfo, current string) (trayRecord, error) {
+func (u *HTTPUpdater) checkTrayFloor(info *daemon.UpdateInfo, current string) (updatefile.TrayRecord, error) {
 	record, err := u.readTrayRecord()
 	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
-			return trayRecord{}, fmt.Errorf("%w: %w", daemon.ErrUpdateStorage, err)
+			return updatefile.TrayRecord{}, fmt.Errorf("%w: %w", daemon.ErrUpdateStorage, err)
 		}
-		return trayRecord{}, fmt.Errorf("%w: %w", daemon.ErrUpdateVersion, err)
+		return updatefile.TrayRecord{}, fmt.Errorf("%w: %w", daemon.ErrUpdateVersion, err)
 	}
 	// MSI may have installed a newer tray outside this cache. Checkpoint
 	// that observation even when the signed manifest has not caught up.
 	installed := installedVersion(u.trayPath, trayVersionFlag)
 	if version.IsNewer(installed, record.Version) {
-		record = trayRecord{trayFloor: trayFloor{Version: installed}, Observed: true}
+		record = updatefile.TrayRecord{TrayFloor: updatefile.TrayFloor{Version: installed}, Observed: true}
 		if writeErr := u.writeTrayRecord(record); writeErr != nil {
-			return trayRecord{}, writeErr
+			return updatefile.TrayRecord{}, writeErr
 		}
 	}
 	if info == nil {
@@ -250,48 +230,12 @@ func (u *HTTPUpdater) checkTrayFloor(info *daemon.UpdateInfo, current string) (t
 		return record, nil
 	}
 	if !record.Observed && record.Version == info.Version && info.SHA256 != record.SHA256 {
-		return trayRecord{}, fmt.Errorf("%w: refusing inconsistent tray release", daemon.ErrUpdateVersion)
+		return updatefile.TrayRecord{}, fmt.Errorf("%w: refusing inconsistent tray release", daemon.ErrUpdateVersion)
 	}
 	if !atLeast(info.Version, record.Version) {
 		return record, errTrayOlder
 	}
 	return record, nil
-}
-
-// Scope the journal to the installation even if two daemons share a cache.
-func (u *HTTPUpdater) trayRecordPath() string {
-	key := sha256.Sum256([]byte(filepath.Clean(u.trayPath)))
-	return filepath.Join(u.cacheDir, hex.EncodeToString(key[:]), "tray-release.json")
-}
-
-// A journal holds at most two releases. Allow each original manifest
-// byte to expand to a six-byte JSON escape, plus the fixed record keys.
-const journalKeyAllowance = 256
-const maxTrayJournalBytes = 2 * (6*maxManifestBytes + journalKeyAllowance)
-
-var errJournalSize = errors.New("tray journal exceeds release bounds")
-
-func readTrayJournal(path string) ([]byte, error) {
-	file, err := os.Open(filepath.Clean(path))
-	if err != nil {
-		return nil, fmt.Errorf("open tray journal: %w", err)
-	}
-	defer file.Close()
-	st, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat tray journal: %w", err)
-	}
-	if st.Size() > maxTrayJournalBytes {
-		return nil, errJournalSize
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxTrayJournalBytes+1))
-	if len(data) > maxTrayJournalBytes {
-		return nil, errJournalSize
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read journal: %w", err)
-	}
-	return data, nil
 }
 
 // Recreate the stage as a rollback marker before the atomic restore. The
@@ -308,75 +252,26 @@ func restoreTray(previous, path string) error {
 	return nil
 }
 
-func trayPublished(path string) (bool, error) {
-	stage, err := os.Lstat(path + stageSuffix)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("inspect tray stage: %w", err)
-	}
-	if stage.Size() != 0 {
-		return false, nil
-	}
-	// An empty marker with the backup still present is an incomplete
-	// restore. Keep the published floor until the rename succeeds.
-	_, err = os.Lstat(path + rollbackSuffix)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("inspect tray backup: %w", err)
-	}
-	return true, nil
+func (u *HTTPUpdater) trayRecordPath() string {
+	return updatefile.TrayRecordPath(u.cacheDir, u.trayPath)
 }
 
-func (u *HTTPUpdater) readTrayRecord() (trayRecord, error) {
-	data, err := readTrayJournal(u.trayRecordPath())
-	if errors.Is(err, os.ErrNotExist) {
-		// Preserve the floor recorded by the prior updater.
-		data, err = readTrayJournal(filepath.Join(u.cacheDir, "tray-release.json"))
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return trayRecord{}, nil
-	}
+func (u *HTTPUpdater) readTrayRecord() (updatefile.TrayRecord, error) {
+	record, err := updatefile.ReadTrayRecord(u.cacheDir, u.trayPath)
 	if err != nil {
-		return trayRecord{}, fmt.Errorf("read tray release: %w", err)
-	}
-	var record trayRecord
-	if err = json.Unmarshal(data, &record); err != nil {
-		return trayRecord{}, fmt.Errorf("decode tray release: %w", err)
-	}
-	if pending := record.Pending; pending != nil {
-		if pending.Version == "" || pending.SHA256 == "" {
-			return trayRecord{}, errors.New("refusing incomplete pending release")
-		}
-		record.Pending = nil
-		published, inspectErr := trayPublished(u.trayPath)
-		if inspectErr != nil {
-			return trayRecord{}, inspectErr
-		}
-		if !published {
-			return record, nil
-		}
-		record.trayFloor = *pending
-		record.Observed = false
-		record.Retry = true
-	}
-	if record.Version == "" || (record.SHA256 == "" && !record.Observed) {
-		return trayRecord{}, errors.New("refusing incomplete tray release")
+		return record, fmt.Errorf("read tray journal: %w", err)
 	}
 	return record, nil
 }
 
-func (u *HTTPUpdater) writeTrayRecord(record trayRecord) error {
+func (u *HTTPUpdater) writeTrayRecord(record updatefile.TrayRecord) error {
 	if err := u.persistTrayRecord(record); err != nil {
 		return fmt.Errorf("%w: tray journal: %w", daemon.ErrUpdateStorage, err)
 	}
 	return nil
 }
 
-func (u *HTTPUpdater) persistTrayRecord(record trayRecord) error {
+func (u *HTTPUpdater) persistTrayRecord(record updatefile.TrayRecord) error {
 	target := u.trayRecordPath()
 	if record.Version == "" && record.Pending == nil {
 		return clearStage(target)
@@ -388,7 +283,7 @@ func (u *HTTPUpdater) persistTrayRecord(record trayRecord) error {
 	if err = os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 		return fmt.Errorf("create tray cache: %w", err)
 	}
-	if previous, readErr := readTrayJournal(target); readErr == nil && bytes.Equal(previous, data) {
+	if previous, readErr := updatefile.ReadTrayJournal(target); readErr == nil && bytes.Equal(previous, data) {
 		return nil
 	}
 	file, err := freshFile(target + ".tmp")

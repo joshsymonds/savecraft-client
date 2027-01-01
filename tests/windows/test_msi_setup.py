@@ -545,9 +545,15 @@ def journey(server, env, folder, args):
             assert check_installed_marker(True) == original
             assert env.read_bytes() == credentials
             assert stock == installed_hashes()
+        # Exercise a missing Run value both before legacy conversion and
+        # after an interrupted conversion has already scoped the product.
+        if not args.interactive:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, "Savecraft Tray")
         server.verify = 503
         server.linked = False
         run_setup("1.1.0", interactive=args.interactive, running=upgraded_version)
+        login_commands()
         upgraded = check_installed_marker(True)
         assert upgraded != original
         if not args.interrupted:
@@ -571,6 +577,10 @@ def journey(server, env, folder, args):
             assert env.read_bytes() == credentials and preserved.read_bytes() == newer.read_bytes()
         server.refused_daemon = False
         old_tray, _ = installed()
+        if args.interrupted:
+            # Only the newer media is available to restore the scoped tray.
+            stop_installed()
+            tray_image.unlink()
         server.verify = 503
         server.linked = False
         run_setup("1.2.0")
@@ -617,6 +627,24 @@ def journey(server, env, folder, args):
     stop_installed()
     tray_image.rename(saved)
     media = release / "savecraft.msi"
+    # A tray-only update can outlive its executable. Neither setup nor
+    # direct missing-only repair may install the older packaged tray.
+    key = hashlib.sha256(str(tray_image).encode()).hexdigest()
+    journal = folder / "plugins" / "updates" / key / "tray-release.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    prior = journal.read_bytes() if journal.exists() else None
+    floor = json.dumps({"version": "1.3.0", "sha256": hashlib.sha256(b"synthetic tray").hexdigest()})
+    journal.write_text(floor)
+    try:
+        assert subprocess.run([release / "savecraft-setup.exe", "/qn"], timeout=120).returncode == 1603
+        blocked_msi("/fvpmus", media)
+        assert not tray_image.exists() and journal.read_text() == floor
+        assert not processes(daemon.name) and env.read_bytes() == credentials
+    finally:
+        if prior is None:
+            journal.unlink()
+        else:
+            journal.write_bytes(prior)
     retired = media.rename(release / "retired-source.msi")
     path = ctypes.create_unicode_buffer(32768)
     size = ctypes.c_uint(len(path))

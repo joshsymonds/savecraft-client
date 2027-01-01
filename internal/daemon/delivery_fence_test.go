@@ -251,7 +251,13 @@ func TestDeliveryCachedEnrollmentWaitsForAccountAndConfig(t *testing.T) {
 			} else {
 				d.handleSourceLinked(t.Context(), "second")
 			}
+			f.edit("B")
 			f.event(t)
+			if order == "link first" {
+				checkWaitingForConfig(t, d)
+				d.reconcile(t.Context())
+				checkWaitingForConfig(t, d)
+			}
 			if countEventType(f.ws, "pushSave") != 0 || countEventType(f.ws, "parseCompleted") != 0 {
 				t.Fatal("delivered a save before both responses")
 			}
@@ -274,7 +280,10 @@ func TestDeliveryCachedEnrollmentWaitsForAccountAndConfig(t *testing.T) {
 				f.configureSaves(t)
 			}
 			f.persist(t, 0, true)
-			f.checkSettled(t, "A")
+			if d.DeliveryTitle() != deliveryConnected || d.Status().Delivery.ConfigPending {
+				t.Fatal("configuration wait survived confirmation and upload")
+			}
+			f.checkSettled(t, "B")
 		})
 	}
 }
@@ -323,8 +332,6 @@ func TestRetiredParseCompletion(t *testing.T) {
 			d := f.d
 			socket := &rotatingConnection{f.ws, 1}
 			d.ws = socket
-			logger, records := newRecordingLogger()
-			d.log = logger
 			runner := &blockingRunner{make(chan struct{}), make(chan struct{}), f.runner.results[f.game]}
 			d.runner = runner
 			ctx, cancel := context.WithCancel(t.Context())
@@ -336,13 +343,13 @@ func TestRetiredParseCompletion(t *testing.T) {
 				d.compressionMu.Lock()
 				defer d.compressionMu.Unlock()
 				close(runner.release)
+				// Identity resolution marks a successful parse while compression
+				// still prevents publication of the completion frame.
 				waitFor(t, func() bool {
-					for _, r := range records() {
-						if r.Message == "parse completed" {
-							return true
-						}
-					}
-					return false
+					d.mu.Lock()
+					defer d.mu.Unlock()
+					_, resolved := d.lastKnownSaveNames[f.key()]
+					return resolved
 				})
 				if change == "socket" {
 					socket.generation++

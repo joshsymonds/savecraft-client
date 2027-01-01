@@ -4,7 +4,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/netip"
 	"os/user"
 	"runtime"
 	"strings"
@@ -34,7 +37,7 @@ func (s *Server) BindProfile(app string) error {
 		return err
 	}
 	if id != "" {
-		s.srv.Handler = profileHandler(id, s.mux)
+		s.srv.Handler = legacyReads(id, profileHandler(id, s.mux))
 	}
 	return nil
 }
@@ -43,19 +46,38 @@ func (s *Server) BindProfile(app string) error {
 // listener would act on the original path before we could check its reply.
 func profileControl(path string) bool {
 	switch path {
-	case repairPath, "/update-plugins", "/restart":
+	case repairPath, retirePath, "/update-plugins", "/restart", "/shutdown":
 		return true
 	}
 	return false
+}
+
+func profileRead(path string) bool {
+	return path == "/boot" || path == "/link" || path == "/logs"
+}
+
+// A pre-profile tray has no header. Only supply the missing identity for
+// read-only requests from the same user, never override an explicit profile.
+func legacyReads(id string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && profileRead(r.URL.Path) && r.Header.Values(profileHeader) == nil {
+			local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+			remote, err := netip.ParseAddrPort(r.RemoteAddr)
+			if ok && err == nil && sameUserPeer(local.AddrPort(), remote) {
+				r.Header.Set(profileHeader, id)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func profileHandler(id string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requested := r.Header.Get(profileHeader)
 		path := strings.TrimPrefix(r.URL.Path, "/profile")
-		// Keep unscoped status probes and the standalone stop command working.
+		// Keep unscoped status probes working.
 		control := profileControl(path)
-		scoped := path == "/boot" || path == "/link" || control
+		scoped := profileRead(path) || control
 		if requested != id && (requested != "" || scoped) {
 			http.Error(w, "different Savecraft profile", http.StatusConflict)
 			return
@@ -84,7 +106,15 @@ func NewProfileClient(baseURL, app string) (*Client, error) {
 type profileTransport string
 
 func (id profileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
+	ctx := req.Context()
+	// Capture the actual connection, including keep-alive reuse and retries.
+	// Only consult the Windows owner table for a missing response header.
+	var conn net.Conn
+	if req.Method == http.MethodGet && profileRead(req.URL.Path) {
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { conn = info.Conn }}
+		ctx = httptrace.WithClientTrace(ctx, trace)
+	}
+	req = req.Clone(ctx)
 	if profileControl(req.URL.Path) {
 		req.URL.Path = "/profile" + req.URL.Path
 	}
@@ -92,6 +122,13 @@ func (id profileTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("contact local daemon: %w", err)
+	}
+	if conn != nil && resp.StatusCode != http.StatusConflict && resp.Header.Values(profileHeader) == nil {
+		local, localOK := conn.LocalAddr().(*net.TCPAddr)
+		remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
+		if localOK && remoteOK && sameUserPeer(local.AddrPort(), remote.AddrPort()) {
+			return resp, nil
+		}
 	}
 	if resp.Header.Get(profileHeader) != string(id) {
 		_ = resp.Body.Close()

@@ -23,6 +23,8 @@ const reconcileInterval = 10 * time.Second
 // recovery and explicit rescans always read fresh bytes. A stamp never
 // indicates parse or upload success.
 type monitorState struct {
+	session, generation        uint64
+	pendingReport              bool
 	path                       string
 	info                       pluginmgr.PluginInfo
 	stamps                     map[string][32]byte
@@ -42,7 +44,7 @@ func (d *Daemon) scanGame(ctx context.Context, id string, cfg GameConfig, quiet 
 }
 
 func (d *Daemon) scan(ctx context.Context, id string, req scanRequest) {
-	cfg, quiet, poll := req.cfg, req.quiet, req.poll
+	cfg := req.cfg
 	if ctx.Err() != nil || !cfg.Enabled || cfg.SavePath == "" {
 		return
 	}
@@ -55,14 +57,14 @@ func (d *Daemon) scan(ctx context.Context, id string, req scanRequest) {
 	// The sweep worker has its own context. Keep every scan report bound
 	// to the requesting socket, even if cleanup or transmission stalls.
 	ctx = context.WithValue(ctx, commandSession{}, req.session)
-	info := d.scanManifest(ctx, id, last.info, poll)
+	info := d.scanManifest(ctx, id, last.info, req.poll)
 	if info.Unit == unitDirectory {
 		batch.cfg.ExcludeDirs = append(slices.Clone(cfg.ExcludeDirs), info.ExcludeDirs...)
 	}
-	batch.state = monitorState{loss: last.loss, info: info, path: cfg.SavePath, stamps: make(map[string][32]byte)}
-	if !quiet {
-		d.sendMessage(
-			ctx,
+	batch.state.info = info
+	if batch.reportFiles && !batch.state.pendingReport {
+		d.sendInventory(
+			ctx, id, batch.state,
 			&pb.Message{Payload: &pb.Message_ScanStarted{ScanStarted: &pb.ScanStarted{GameId: id, Path: cfg.SavePath}}},
 		)
 	}
@@ -82,10 +84,7 @@ func (d *Daemon) scan(ctx context.Context, id string, req scanRequest) {
 		}
 		return
 	}
-	state := batch.state
-	if !batch.quiet || state.changed(last) {
-		d.reportScan(ctx, id, state, roots, batch.names, batch.valid, !quiet, last.problem != "")
-	}
+	d.reportScan(ctx, batch, roots, last)
 	if len(batch.jobs) != 0 {
 		d.processInline(ctx, batch.jobs)
 	}
@@ -108,8 +107,14 @@ func (d *Daemon) beginInventory(ctx context.Context, id string, req scanRequest)
 		d.resetPendingLocked(id)
 	}
 	prev := maps.Clone(last.stamps)
-	generation := d.pluginGenerations[id]
-	sequence := d.sequence
+	// Keep monitoring locally until confirmation. Report the fresh inventory
+	// on the first authorized rescan, even when that rescan is quiet.
+	reportFiles := !req.quiet || last.pendingReport
+	state := monitorState{
+		session: req.session, generation: d.pluginGenerations[id],
+		loss: last.loss, path: req.cfg.SavePath, stamps: make(map[string][32]byte),
+		pendingReport: reportFiles && d.deliveryBlocked(req.session),
+	}
 	old := make(map[string]bool)
 	for root, owner := range d.watchedDirs {
 		if owner[id] {
@@ -118,8 +123,9 @@ func (d *Daemon) beginInventory(ctx context.Context, id string, req scanRequest)
 	}
 	return &scanBatch{
 		id: id, cfg: req.cfg, previous: prev, old: old, registered: make(map[string]bool),
-		generation: generation, sequence: sequence, session: req.session,
-		quiet: req.quiet && (known || len(old) > 0), incremental: req.poll && !last.dirty,
+		state: state, sequence: d.sequence, reportFiles: reportFiles,
+		skipped: make(map[string]time.Time),
+		quiet:   req.quiet && (known || len(old) > 0), incremental: req.poll && !last.dirty,
 	}, last
 }
 
@@ -144,16 +150,18 @@ func (state monitorState) changed(last monitorState) bool {
 
 // scanBatch holds only metadata until the new coverage is ready to publish.
 type scanBatch struct {
-	id                            string
-	cfg                           GameConfig
-	state                         monitorState
-	previous                      map[string][32]byte
-	old, registered               map[string]bool
-	generation, sequence, session uint64
-	quiet, incremental            bool
-	names                         []string
-	valid                         int
-	jobs                          []fileJob
+	id                         string
+	cfg                        GameConfig
+	state                      monitorState
+	previous                   map[string][32]byte
+	old, registered            map[string]bool
+	sequence                   uint64
+	reportFiles                bool
+	quiet, incremental, rerank bool
+	skipped                    map[string]time.Time
+	names                      []string
+	valid                      int
+	jobs                       []fileJob
 }
 
 func (d *Daemon) scanError(ctx context.Context, batch *scanBatch, err error) {
@@ -229,17 +237,25 @@ func (d *Daemon) planFiles(batch *scanBatch, root string, files []string) {
 		stamp, modified, reusable := d.stamp(root, members)
 		batch.state.stamps[path] = stamp
 		previous, seen := batch.previous[path]
-		if !batch.incremental || !seen || previous != stamp ||
-			!reusable && d.needsContentCheck(gamePath{batch.id, path}) {
-			batch.jobs = append(batch.jobs, fileJob{
-				game: batch.id, path: path, generation: batch.generation, quiet: batch.quiet, modified: modified,
-				directory: directory, members: info.Members, exclude: batch.cfg.ExcludeDirs,
-			})
+		changed := !batch.incremental || !seen || previous != stamp
+		if changed || !reusable && d.needsContentCheck(gamePath{batch.id, path}) {
+			batch.rerank = batch.rerank || changed
+			batch.addJob(path, modified)
+		} else {
+			batch.skipped[path] = modified
 		}
 		if directory {
 			return
 		}
 	}
+}
+
+func (batch *scanBatch) addJob(path string, modified time.Time) {
+	info := batch.state.info
+	batch.jobs = append(batch.jobs, fileJob{
+		game: batch.id, path: path, generation: batch.state.generation, quiet: batch.quiet, modified: modified,
+		directory: info.Unit == unitDirectory, members: info.Members, exclude: batch.cfg.ExcludeDirs,
+	})
 }
 
 // Do not let an unchanged, uncertain stamp bypass a scheduled read
@@ -248,7 +264,9 @@ func (d *Daemon) needsContentCheck(key gamePath) bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	p := d.pending[key]
-	return p == nil || p.candidate != nil
+	// A local parser rejection has a digest even without a candidate.
+	// Recheck the bytes so replacePending can distinguish a same-tick edit.
+	return p == nil || p.candidate != nil || p.rejected && p.scan.input != [32]byte{}
 }
 
 func (d *Daemon) dropWatch(ctx context.Context, root string) {
@@ -267,7 +285,7 @@ func (d *Daemon) commitCoverage(ctx context.Context, batch *scanBatch) bool {
 		}
 	}
 	d.mu.Lock()
-	if ctx.Err() != nil || batch.session != d.socketSession() || batch.generation != d.pluginGenerations[batch.id] {
+	if ctx.Err() != nil || state.session != d.socketSession() || state.generation != d.pluginGenerations[batch.id] {
 		d.mu.Unlock()
 		return false
 	}
@@ -284,7 +302,7 @@ func (d *Daemon) commitCoverage(ctx context.Context, batch *scanBatch) bool {
 		d.watchedDirs[root][batch.id] = true
 	}
 	d.commitInventory(batch)
-	d.refreshOwners(batch.jobs)
+	d.refreshOwners(batch)
 	// Take the queue lock before exposing the new watch owners. Neither a
 	// live event nor the worker can overtake the ranked inventory.
 	queue := d.work
@@ -294,7 +312,7 @@ func (d *Daemon) commitCoverage(ctx context.Context, batch *scanBatch) bool {
 	}
 	d.mu.Unlock()
 	if queue != nil {
-		queue.enqueueInventory(batch.jobs)
+		queue.enqueueInventory(batch)
 		queue.mu.Unlock()
 		batch.jobs = nil
 	}
@@ -317,6 +335,7 @@ func (d *Daemon) commitInventory(batch *scanBatch) {
 	}
 	if state.failed == 0 {
 		d.pruneAbsent(batch)
+		d.pruneRevisions(batch)
 	}
 	if batch.incremental {
 		for path := range batch.previous {
@@ -360,7 +379,7 @@ func (d *Daemon) inventory(
 	}
 	entries, err := d.fs.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("inventory: %w", err)
+		return nil, &operationError{"inventory", err}
 	}
 	return d.filterSaveFiles(entries, cfg.FileExtensions, cfg.FilePatterns, cfg.ExcludeSaves), nil
 }
@@ -409,17 +428,21 @@ func wireCount(n int) int32 {
 	return int32(n)
 }
 
-func (d *Daemon) reportScan(
-	ctx context.Context,
-	id string,
-	state monitorState,
-	roots, names []string,
-	valid int,
-	verbose, recovering bool,
-) {
-	if valid > 0 && verbose {
-		d.sendMessage(
-			ctx,
+// Native cleanup and compression can both outlive the enrollment.
+func (d *Daemon) sendInventory(ctx context.Context, id string, state monitorState, msg *pb.Message) {
+	d.sendDeliveryNotice(ctx, id, state.session, msg, func() bool {
+		return d.pluginGenerations[id] == state.generation
+	})
+}
+
+func (d *Daemon) reportScan(ctx context.Context, batch *scanBatch, roots []string, last monitorState) {
+	id, state, names := batch.id, batch.state, batch.names
+	if state.pendingReport || (!batch.reportFiles && batch.quiet && !state.changed(last)) {
+		return
+	}
+	if batch.valid > 0 && batch.reportFiles {
+		d.sendInventory(
+			ctx, id, state,
 			&pb.Message{
 				Payload: &pb.Message_ScanCompleted{
 					ScanCompleted: &pb.ScanCompleted{
@@ -432,18 +455,18 @@ func (d *Daemon) reportScan(
 			},
 		)
 	}
-	if valid == 0 && state.problem == "" {
-		d.sendMessage(
-			ctx,
+	if batch.valid == 0 && state.problem == "" {
+		d.sendInventory(
+			ctx, id, state,
 			&pb.Message{
 				Payload: &pb.Message_GameNotFound{GameNotFound: &pb.GameNotFound{GameId: id, PathsChecked: roots}},
 			},
 		)
 		return
 	}
-	if len(names) > 0 && verbose {
-		d.sendMessage(
-			ctx,
+	if len(names) > 0 && batch.reportFiles {
+		d.sendInventory(
+			ctx, id, state,
 			&pb.Message{
 				Payload: &pb.Message_GameDetected{
 					GameDetected: &pb.GameDetected{GameId: id, Path: state.path, SaveCount: wireCount(len(names))},
@@ -452,8 +475,8 @@ func (d *Daemon) reportScan(
 		)
 	}
 	if state.watched > 0 {
-		d.sendMessage(
-			ctx,
+		d.sendInventory(
+			ctx, id, state,
 			&pb.Message{
 				Payload: &pb.Message_Watching{
 					Watching: &pb.Watching{GameId: id, Path: state.path, FilesMonitored: wireCount(state.monitored)},
@@ -461,13 +484,13 @@ func (d *Daemon) reportScan(
 			},
 		)
 	}
-	if state.problem != "" || recovering {
+	if state.problem != "" || last.problem != "" {
 		d.sendCoverage(ctx, id, state)
 	}
 }
 
 func (d *Daemon) sendCoverage(ctx context.Context, id string, state monitorState) {
-	d.sendMessage(ctx, &pb.Message{Payload: &pb.Message_ConfigResult{ConfigResult: &pb.ConfigResult{
+	d.sendInventory(ctx, id, state, &pb.Message{Payload: &pb.Message_ConfigResult{ConfigResult: &pb.ConfigResult{
 		Results: map[string]*pb.GameConfigResult{
 			id: {ResolvedPath: state.path, Success: state.problem == "", Error: state.problem},
 		},

@@ -125,19 +125,15 @@ def exercise(mode, folder, config, verified):
         assert stock == [hashlib.sha256(path.read_bytes()).digest() for path in images]
         assert config.read_bytes() == credentials and save.read_bytes() == b"synthetic save"
         verified.clear()
-        attempts = []
-        for attempt in (1, 2):
-            code = subprocess.run([SOURCE.with_name("savecraft-setup.exe"), "/quiet"], timeout=360).returncode
-            print("signed setup attempt", attempt, "exit", code, flush=True)
-            attempts.append(code)
-            assert config.read_bytes() == credentials and save.read_bytes() == b"synthetic save"
-            if code == 0:
-                break
+        code = subprocess.run([SOURCE.with_name("savecraft-setup.exe"), "/quiet"], timeout=360).returncode
+        print("signed setup exit", code, flush=True)
+        assert config.read_bytes() == credentials and save.read_bytes() == b"synthetic save"
+        if code != 0:
             snapshot(product, "after refusal")
 
     log = trace.read_bytes().replace(b"\0", b"").decode(errors="replace")
     print("MSI execution", check_execution(mode, result, log), flush=True)
-    assert attempts == [0], f"signed setup failed after {mode}: {attempts}"
+    assert code == 0, f"signed setup failed after {mode}: exit {code}"
     current = setup.check_installed_marker(True)
     final = inspect(folder)
     assert current != product and final["Kind"] == "current" and final["Product"] == current

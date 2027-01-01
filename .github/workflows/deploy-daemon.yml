@@ -326,6 +326,11 @@ jobs:
             dist/${{ needs.environment.outputs.app_name }}-setup.exe
 
   upload-r2:
+    # Different tags build concurrently. Serialize the read and promotion
+    # per bucket, then compare versions since jobs can finish out of order.
+    concurrency:
+      group: daemon-publication-${{ needs.environment.outputs.r2_bucket }}
+      cancel-in-progress: false
     name: Upload to R2
     needs: [environment, build, build-windows, test, windows-tests]
     runs-on: ubuntu-latest
@@ -393,6 +398,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INSTALL_URL: ${{ needs.environment.outputs.install_url }}
           R2_BUCKET: ${{ needs.environment.outputs.r2_bucket }}
           VERSION: ${{ needs.environment.outputs.version }}
           APP_NAME: ${{ needs.environment.outputs.app_name }}
@@ -407,20 +413,56 @@ jobs:
             echo "ERROR: failed to upload $key after 3 attempts"
             return 1
           }
+          setup="${APP_NAME}-setup.exe"
+          digest=$(awk -v file="$setup" '$2 == file {print $1}' dist/checksums-sha256.txt)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "$digest  dist/$setup" | sha256sum --check
+
+          # Only a missing pointer means first publication. Fail closed on
+          # transport errors, corrupt metadata and conflicting rebuilds.
+          valid_version() {
+            [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+\.[0-9a-f]+)?$ ]]
+          }
+          valid_version "$VERSION"
+          status=$(curl -sS --max-time 30 --retry 3 -o previous.json -w '%{http_code}' \
+            "$INSTALL_URL/daemon/setup.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+          current=true
+          case "$status" in
+            200)
+              previous=$(jq -er '.version' previous.json)
+              valid_version "$previous"
+              if [[ "$VERSION" == "$previous" ]]; then
+                jq -e --arg hash "$digest" '.sha256 == $hash' previous.json
+              elif [[ $(printf '%s\n' "$previous" "$VERSION" | sort -V | tail -1) != "$VERSION" ]]; then
+                echo "Keeping newer release $previous current"
+                current=false
+              fi
+              ;;
+            404) ;;
+            *) echo "::error::Cannot read current setup metadata (HTTP $status)"; exit 1 ;;
+          esac
+
           pids=()
           for f in dist/"${APP_NAME}"-daemon-* dist/"${APP_NAME}"-tray-*; do
             [ -f "$f" ] || continue
             filename=$(basename "$f")
             r2put "${R2_BUCKET}/daemon/v${VERSION}/${filename}" "$f" &
             pids+=($!)
+            if [[ "$current" != true ]]; then continue; fi
             r2put "${R2_BUCKET}/daemon/${filename}" "$f" &
             pids+=($!)
           done
-          # Windows setup, versioned and current
-          r2put "${R2_BUCKET}/daemon/v${VERSION}/${APP_NAME}-setup.exe" "dist/${APP_NAME}-setup.exe" &
-          pids+=($!)
-          r2put "${R2_BUCKET}/daemon/${APP_NAME}-setup.exe" "dist/${APP_NAME}-setup.exe" &
-          pids+=($!)
+          r2put "${R2_BUCKET}/daemon/v${VERSION}/$setup" "dist/$setup"
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          if [[ "$current" != true ]]; then exit 0; fi
+
+          # Commit the versioned target before updating the compatibility
+          # copy used by pre-cutover Workers. A retry can repair that copy.
+          jq -n --arg version "$VERSION" --arg sha256 "$digest" \
+            '{version: $version, sha256: $sha256}' > setup.json
+          r2put "${R2_BUCKET}/daemon/setup.json" setup.json
+          r2put "${R2_BUCKET}/daemon/$setup" "dist/$setup"
+          pids=()
           # Manifest + detached signature over its literal bytes
           r2put "${R2_BUCKET}/daemon/manifest.json" "dist/daemon-manifest.json" &
           pids+=($!)

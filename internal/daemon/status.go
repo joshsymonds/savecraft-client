@@ -76,10 +76,11 @@ func (d *Daemon) Status() DaemonStatus {
 // DeliveryStatus counts outstanding work. Parsing and socket writes
 // never count as cloud confirmation.
 type DeliveryStatus struct {
-	Pending  int    `json:"pending"`
-	Retrying int    `json:"retrying"`
-	Failed   int    `json:"failed"`
-	Problem  string `json:"problem,omitempty"`
+	ConfigPending bool   `json:"configPending,omitempty"`
+	Pending       int    `json:"pending"`
+	Retrying      int    `json:"retrying"`
+	Failed        int    `json:"failed"`
+	Problem       string `json:"problem,omitempty"`
 }
 
 const deliveryConnected = "Connected"
@@ -93,6 +94,8 @@ func (d *Daemon) DeliveryTitle() string {
 		return "Upload failed — " + status.Delivery.Problem
 	case !status.WSConnected:
 		return "Offline — waiting to reconnect"
+	case status.Delivery.ConfigPending:
+		return "Waiting for game configuration"
 	case status.Delivery.Retrying > 0:
 		return "Retrying uploads"
 	case status.Delivery.Pending > 0:

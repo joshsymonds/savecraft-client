@@ -43,9 +43,9 @@ func (f *fixture) start(t *testing.T) func() {
 		}
 	})
 	return func() {
-		resp, err := http.Post(f.api+"/shutdown", "", nil)
+		client, err := localapi.NewProfileClient(f.api, "savecraft")
 		check(t, err)
-		resp.Body.Close()
+		check(t, client.Shutdown(t.Context()))
 		select {
 		case err := <-done:
 			check(t, err)
@@ -60,7 +60,7 @@ func (f *fixture) wait(t *testing.T, path string, match func(int, []byte) bool) 
 	client := http.Client{Timeout: time.Second}
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, f.api+path, nil)
 	check(t, err)
-	if path == "/boot" || path == "/link" {
+	if path == "/boot" || path == "/link" || path == "/logs" {
 		profile, profileErr := localapi.ProfileID("savecraft")
 		check(t, profileErr)
 		if profile != "" {

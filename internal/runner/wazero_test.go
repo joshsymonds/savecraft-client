@@ -296,6 +296,30 @@ func TestParsePluginOutput_SkipsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestParsePluginOutput_AmbiguousOutcome(t *testing.T) {
+	const result = `{"type":"result","identity":{"gameId":"g","saveName":"S"},"sections":{}}`
+	const malformed = `{"type":"result","identity":{"gameId":"g","saveName":"S"},"sections":[]}`
+	const failure = `{"type":"error","errorType":"parse_error","message":"failed"}`
+
+	for _, tc := range []struct{ name, first, last string }{
+		{"malformed result", result, malformed},
+		{"truncated error", result, `{"type":"error","message":`},
+		{"duplicate success", result, result},
+		{"late status", result, `{"type":"status","message":"working"}`},
+		{"error after success", result, failure},
+		{"success after error", failure, result},
+		{"success after malformed result", malformed, result},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.NewReader(tc.first + "\n" + tc.last)
+			state, err := (&WazeroRunner{}).parsePluginOutput(input, nil)
+			if err == nil || state != nil {
+				t.Fatalf("want nil state and error, got state=%+v err=%v", state, err)
+			}
+		})
+	}
+}
+
 func TestParsePluginOutput_DisplayName(t *testing.T) {
 	runner := &WazeroRunner{}
 

@@ -25,7 +25,7 @@ func newWorkingSetupDeps() setupDeps {
 			return &registerResult{
 				SourceUUID:        "source_test123",
 				Token:             "sct_test123",
-				LinkCode:          "123456",
+				LinkCode:          "654321",
 				LinkCodeExpiresAt: time.Now().Add(20 * time.Minute).Format(time.RFC3339),
 			}, nil
 		},
@@ -33,6 +33,7 @@ func newWorkingSetupDeps() setupDeps {
 
 		startDaemon: func(context.Context, *registerResult, string) error { return nil },
 		startTray:   func(_ string, _ ...string) error { return nil },
+		trayReady:   func(string, string, string, string) bool { return true },
 		boot: func(_ context.Context) (*localapi.BootResponse, error) {
 			return &localapi.BootResponse{State: localapi.StateRunning, Version: "1.2.3", Generation: generation}, nil
 		},
@@ -228,7 +229,7 @@ func TestRunSetup(t *testing.T) {
 					return fmt.Errorf("tray binary corrupt")
 				}
 			},
-			wantErr: "start tray: tray binary corrupt",
+			wantErr: "Could not start tray",
 		},
 	}
 
@@ -246,6 +247,9 @@ func TestRunSetup(t *testing.T) {
 			}
 
 			err := runSetup(context.Background(), cfg, deps)
+			if strings.Contains(buf.String(), "654321") {
+				t.Errorf("printed obsolete registration offer: %s", buf.String())
+			}
 
 			if tt.wantErr != "" {
 				if err == nil {

@@ -7,33 +7,19 @@ import (
 	"net/netip"
 	"slices"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/joshsymonds/savecraft-client/internal/localapi"
+	"github.com/joshsymonds/savecraft-client/internal/loopback"
 )
 
 func processSockets(pid uint32, ipv6 bool) ([]daemonSocket, error) {
-	family := windows.AF_INET
-	if ipv6 {
-		family = windows.AF_INET6
+	table, err := loopback.Table(ipv6)
+	if err != nil {
+		return nil, fmt.Errorf("read daemon sockets: %w", err)
 	}
-	const tcpTableOwnerPIDAll = 5
-	query := windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
-	size := uint32(16384)
-	for range 5 {
-		buf := make([]byte, size)
-		status, _, _ := query.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)),
-			0, uintptr(family), tcpTableOwnerPIDAll, 0)
-		if status == 0 {
-			return daemonSockets(buf, ipv6, pid)
-		}
-		if status != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) || size < 4 || size > 64<<20 {
-			return nil, fmt.Errorf("read TCP owner table: %w", windows.Errno(status))
-		}
-	}
-	return nil, errors.New("TCP owner table kept growing")
+	return daemonSockets(table, ipv6, pid)
 }
 
 // Discover the installed daemon's actual loopback listener. The incoming

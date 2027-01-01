@@ -20,7 +20,7 @@ var errPlainSize = errors.New("plain save exceeds input size cap")
 func (d *Daemon) readPlain(ctx context.Context, path string) ([]byte, error) {
 	info, err := d.fs.Stat(path)
 	if err != nil {
-		return nil, fmt.Errorf("stat save: %w", err)
+		return nil, &operationError{"stat save", err}
 	}
 	if !info.Mode().IsRegular() || info.IsDir() {
 		return nil, fs.ErrNotExist
@@ -48,7 +48,11 @@ func (d *Daemon) jobFailure(ctx context.Context, job fileJob, err error) {
 		return
 	}
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, statErr := d.fs.Stat(job.path); errors.Is(statErr, fs.ErrNotExist) {
+		var statErr error
+		if !waitFileIO(ctx, func() { _, statErr = d.fs.Stat(job.path) }) {
+			return
+		}
+		if errors.Is(statErr, fs.ErrNotExist) {
 			d.mu.Lock()
 			if d.current(scan) {
 				d.forgetSave(job.key())
@@ -109,11 +113,11 @@ func (d *Daemon) parkSizeFailure(scan *saveScan, problem string) bool {
 	return true
 }
 
-// Coarse timestamps still detect replacement across a single archive read
-// but are insufficient to elide a later content check.
+// The change clock must have sub-millisecond precision. A restored mtime
+// can be rounded independently and still participates in stamp equality.
 func reusableStamps(stamps map[string]fileStamp) bool {
 	for _, s := range stamps {
-		if s.inode == 0 || s.modified.Nanosecond()%1_000_000 == 0 || s.changed.Nanosecond()%1_000_000 == 0 {
+		if s.inode == 0 || s.changed.Nanosecond()%1_000_000 == 0 {
 			return false
 		}
 	}

@@ -464,11 +464,13 @@ func (life *updateLifecycle) wireRestart(
 	})
 	dmn.SetUpdateShutdown(life.stop)
 	api.SetRestartFunc(buildRestartFunc(ctx, dmn, func() error {
-		if runtime.GOOS != osWindows {
+		// The Linux unit cannot open the user manager's AF_UNIX socket.
+		// Use the same standby handoff as Windows, without staging an update.
+		if runtime.GOOS != osWindows && runtime.GOOS != osLinux {
 			return svcmgr.Control(svcCfg, "restart")
 		}
-		life.recovery = daemon.UpdateRecovery{}
-		life.restart.RetryTray = ""
+		life.recovery = dmn.Handoff()
+		life.restart.RetryTray = life.recovery.TrayVersion
 		if err := life.restart.PrepareContext(ctx, life.binary, false); err != nil {
 			return fmt.Errorf("prepare restart: %w", err)
 		}

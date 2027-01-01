@@ -64,11 +64,15 @@ func launchTask(
 	}
 	fmt.Fprintln(log, "Task created")
 	launch := func() error {
-		if err := run("/run", "/tn", task); err != nil {
-			return startupError("scheduled task run failed")
+		runErr := run("/run", "/tn", task)
+		if runErr == nil {
+			fmt.Fprintln(log, "Launch requested")
 		}
-		fmt.Fprintln(log, "Launch requested")
+		// Bootstrap can signal launch even when the scheduler reply is lost.
 		if err := waitLaunch(); err != nil {
+			if runErr != nil {
+				return startupError("scheduled task run failed")
+			}
 			return startupError("setup did not launch")
 		}
 		return nil

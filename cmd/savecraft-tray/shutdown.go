@@ -2,17 +2,15 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+
+	"github.com/joshsymonds/savecraft-client/internal/loopback"
 )
 
-// GetExtendedTcpTable with TCP_TABLE_OWNER_PID_ALL returns a DWORD count
-// followed by MIB_TCPROW_OWNER_PID or MIB_TCP6ROW_OWNER_PID records.
-// Addresses and ports are in network order, state and PID in host order.
 type daemonSocket struct {
 	local, remote netip.AddrPort
 	state         uint32
@@ -20,39 +18,18 @@ type daemonSocket struct {
 
 const (
 	tcpListen      = 2
-	tcpEstablished = 5
+	tcpEstablished = loopback.Established
 )
 
 func daemonSockets(table []byte, ipv6 bool, pid uint32) ([]daemonSocket, error) {
-	width := 24
-	if ipv6 {
-		width = 56
-	}
-	if len(table) < 4 || uint64(binary.LittleEndian.Uint32(table))*uint64(width) > uint64(len(table)-4) {
-		return nil, errors.New("invalid TCP owner table")
-	}
 	var sockets []daemonSocket
-	count := binary.LittleEndian.Uint32(table)
-	table = table[4:]
-	for range count {
-		row := table[:width]
-		table = table[width:]
-		if binary.LittleEndian.Uint32(row[width-4:]) != pid {
-			continue
+	err := loopback.Walk(table, ipv6, func(owner uint32, local, remote netip.AddrPort, state uint32) {
+		if owner == pid {
+			sockets = append(sockets, daemonSocket{local, remote, state})
 		}
-		var socket daemonSocket
-		if ipv6 {
-			socket.local = netip.AddrPortFrom(netip.AddrFrom16([16]byte(row)), binary.BigEndian.Uint16(row[20:]))
-			socket.remote = netip.AddrPortFrom(netip.AddrFrom16([16]byte(row[24:])), binary.BigEndian.Uint16(row[44:]))
-			socket.state = binary.LittleEndian.Uint32(row[48:])
-		} else {
-			socket.local = netip.AddrPortFrom(netip.AddrFrom4([4]byte(row[4:])), binary.BigEndian.Uint16(row[8:]))
-			socket.remote = netip.AddrPortFrom(netip.AddrFrom4([4]byte(row[12:])), binary.BigEndian.Uint16(row[16:]))
-			socket.state = binary.LittleEndian.Uint32(row)
-		}
-		if socket.local.Addr().IsLoopback() {
-			sockets = append(sockets, socket)
-		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("parse daemon sockets: %w", err)
 	}
 	return sockets, nil
 }

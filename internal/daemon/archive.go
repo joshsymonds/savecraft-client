@@ -58,7 +58,7 @@ func (d *Daemon) planDirectoryUnitMembers(ctx context.Context, dir string, paths
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("stat directory member: %w", err)
+			return nil, &operationError{"stat directory member", err}
 		}
 		if !info.Mode().IsRegular() || info.IsDir() {
 			continue
@@ -82,7 +82,7 @@ func (d *Daemon) planDirectoryUnitMembers(ctx context.Context, dir string, paths
 		return nil, fs.ErrNotExist
 	}
 	if len(paths) > 0 && len(members) == 0 {
-		return nil, fmt.Errorf("no readable members in %s", dir)
+		return nil, errors.New("no readable directory members")
 	}
 	return members, nil
 }
@@ -137,7 +137,7 @@ func (d *Daemon) tarFromDirUnitMembers(
 			ctx,
 			func() error { return d.fs.ReadSave(ctx, path, data, d.resolvedAllowed) },
 		); err != nil {
-			return nil, [32]byte{}, fmt.Errorf("read member: %w", err)
+			return nil, [32]byte{}, &operationError{"read member", err}
 		}
 		hashes[member.rel] = sha256.Sum256(data)
 		if _, err := tw.Write(data); err != nil {
@@ -175,7 +175,7 @@ func (d *Daemon) dispatchDirectoryUnit(ctx context.Context, job fileJob, paths [
 		d.failedRead(ctx, scan, errArchiveSize)
 		return
 	}
-	if d.skipRead(scan, paths, job.quiet) {
+	if d.skipRead(ctx, scan, paths, job.quiet) {
 		return
 	}
 	if scan.stamps == nil {
@@ -184,7 +184,12 @@ func (d *Daemon) dispatchDirectoryUnit(ctx context.Context, job fileJob, paths [
 		d.failedScan(scan)
 		return
 	}
-	archive, agg, err := d.readDirectoryUnit(ctx, dir, paths)
+	var archive []byte
+	var agg [32]byte
+	var err error
+	if !waitFileIO(ctx, func() { archive, agg, err = d.readDirectoryUnit(ctx, dir, paths) }) {
+		return
+	}
 	if err != nil {
 		d.failedRead(ctx, scan, err)
 		return
@@ -201,7 +206,7 @@ func (d *Daemon) dispatchDirectoryUnit(ctx context.Context, job fileJob, paths [
 		d.failedScan(scan)
 		return
 	}
-	if ctx.Err() == nil && d.verifyRead(scan, paths) && d.prepareInput(scan, agg) {
+	if ctx.Err() == nil && d.verifyRead(ctx, scan, paths) && d.prepareInput(scan, agg) {
 		d.runScan(ctx, scan, filepath.Base(dir), archive, job.quiet)
 	}
 }
