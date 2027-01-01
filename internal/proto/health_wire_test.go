@@ -109,7 +109,7 @@ func TestHealthWireVectors(t *testing.T) {
 					FailuresTotal: proto.Uint64(1),
 				},
 			},
-			ConfirmedUploadsTotal: proto.Uint64(1<<53 + 1),
+			ConfirmedUploadsTotal: proto.Uint64(1<<53 - 2),
 			ReconnectsTotal:       proto.Uint64(1),
 			DaemonUpdate: &pb.HealthUpdate{
 				TargetVersion: version,
@@ -127,7 +127,7 @@ func TestHealthWireVectors(t *testing.T) {
 			ResetMarker:           windowsMarker,
 			ReportSequence:        proto.Uint64(8),
 			WatchState:            pb.HealthWatchState(99).Enum(),
-			ConfirmedUploadsTotal: proto.Uint64(1<<53 + 2),
+			ConfirmedUploadsTotal: proto.Uint64(1<<53 - 1),
 		}),
 	}
 	for name, expected := range want {

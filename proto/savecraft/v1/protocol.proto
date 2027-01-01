@@ -541,7 +541,9 @@ message SaveIdentity {
 // never zero, healthy or a reason to clear a counter. Explicit zero is known.
 //
 // All *_total counters are cumulative since daemon process start, including
-// across reconnects. Saturate at uint64 max. Within one source and marker,
+// across reconnects. All uint64 health values must fit in 53 bits for exact
+// decoding in both Go and JavaScript. Saturate counters at 9007199254740991.
+// Stop reporting at that sequence limit. Within one source and marker,
 // ignore duplicate or older sequences. Compute deltas only between known, nondecreasing
 // samples of the same counter. A new marker starts a new baseline.
 message SourceHealth {
