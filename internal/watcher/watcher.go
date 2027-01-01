@@ -219,7 +219,7 @@ func collectDirectoryUnitDirs(root string, excludeDirs []string, include func(st
 		dirs = append(dirs, path)
 		entries, err := os.ReadDir(path)
 		if err != nil {
-			return fmt.Errorf("read dir %s: %w", path, err)
+			return &watchError{err}
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() || isDirUnitExcluded(entry.Name(), excludeDirs) {

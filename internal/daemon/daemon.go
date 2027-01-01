@@ -335,6 +335,7 @@ type Daemon struct {
 	// known. Delivery waits for a fresh enrollment after an account change.
 	linkPending      bool
 	configPending    bool
+	configQueued     bool // A linked account is replacing its confirmed configuration.
 	configBeforeLink bool
 	deferredScan     bool
 
@@ -680,7 +681,8 @@ func (d *Daemon) beginLinkSessionLocked(session uint64, announced bool) {
 	d.linkPending = d.linkPending || d.sessionLinked || d.awaitingUnlink || !d.linkExpiry.IsZero()
 	// A config received without its account response cannot authorize the
 	// next socket, even if that socket confirms the previous account.
-	d.configPending = d.configPending || d.configBeforeLink
+	d.configPending = d.waitingForConfig() || d.configBeforeLink
+	d.configQueued = false
 	d.configBeforeLink = false
 	d.linkSocket = session
 	d.awaitingUnlink = false

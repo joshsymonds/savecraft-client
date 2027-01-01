@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -23,7 +25,20 @@ func checkLegacyTray() error {
 	if err != nil {
 		return fmt.Errorf("locate current tray: %w", err)
 	}
-	return inspectLegacyTray(exe, nil)
+	marker, err := openLegacyMarker()
+	if err == nil {
+		defer windows.CloseHandle(marker)
+	}
+	return checkStartupMarker(exe, marker, err)
+}
+
+func checkStartupMarker(exe string, marker windows.Handle, err error) error {
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !strings.EqualFold(filepath.Base(exe), installedTrayName) {
+		return checkLegacyMarker(exe, nil, marker, err)
+	}
+	// The scheduled --bootstrap runs this image until setup sees our
+	// first poll. It never creates a tray window.
+	return legacyTrayError(legacyProbe{target: exe, bootstrapOnly: true}.scanPinned())
 }
 
 func openLegacyMarker() (windows.Handle, error) {
@@ -57,12 +72,7 @@ func checkReadyMarker(exe string, marker windows.Handle, err error) error {
 	}
 	// The poll event identifies the installed path. Only exempt processes
 	// mapped to that exact image under this account.
-	tray := installedComponent{path: exe}
-	defer tray.close()
-	if err := tray.pin(); err != nil {
-		return err
-	}
-	return legacyProbe{target: exe, ready: &tray}.scan(nil)
+	return legacyProbe{target: exe}.scanPinned()
 }
 
 func checkLegacyMarker(target string, installed processSet, marker windows.Handle, err error) error {
@@ -76,6 +86,10 @@ func checkLegacyMarker(target string, installed processSet, marker windows.Handl
 		// A plausible local holder still blocks, but can never be closed.
 		err = legacyProbe{target: target}.scan(installed)
 	}
+	return legacyTrayError(err)
+}
+
+func legacyTrayError(err error) error {
 	if err != nil {
 		return fmt.Errorf(
 			"exit the earlier Savecraft tray or sign out of previous sessions, then restart Savecraft: %w",

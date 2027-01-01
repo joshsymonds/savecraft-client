@@ -44,6 +44,15 @@ func prepareLinuxRemoval(cfg Config, system removalSystem, plan *removalPlan) (r
 }
 
 func removeService(cfg Config, system removalSystem, plan *removalPlan, finish func() error) error {
+	command := filepath.Join(os.Getenv("HOME"), ".local", "bin", cfg.Name)
+	var link removalFile
+	if plan.binary.path == privateBinary(command) {
+		var err error
+		link, err = inspectInstalledLink(command, plan.binary.path)
+		if err != nil {
+			return fmt.Errorf("verify installed command: %w", err)
+		}
+	}
 	unit, prepareErr := prepareLinuxRemoval(cfg, system, plan)
 	if prepareErr != nil {
 		return prepareErr
@@ -58,11 +67,11 @@ func removeService(cfg Config, system removalSystem, plan *removalPlan, finish f
 			return err
 		}
 		if unit.info != nil {
-			if err := unit.removeUnit(system.run, plan.binary); err != nil {
+			if err := unit.removeUnit(system.run, plan.binary, link); err != nil {
 				return fmt.Errorf("remove service unit: %w", err)
 			}
 		} else if plan.binary.info != nil {
-			return plan.binary.remove()
+			return plan.binary.removeCommand(link)
 		}
 		return nil
 	})
@@ -70,19 +79,19 @@ func removeService(cfg Config, system removalSystem, plan *removalPlan, finish f
 
 // Keep the verified unit and any remaining login links recoverable until
 // both reload and binary removal succeed. Disable may already have unlinked them.
-func (f removalFile) removeUnit(run commandRunner, binary removalFile) error {
+func (f removalFile) removeUnit(run commandRunner, binary, link removalFile) error {
 	links, err := loginLinks(f.path)
 	if err != nil {
 		return err
 	}
 	reloaded := false
-	err = withdrawUnits(append(links, f), func() error {
+	err = withdrawFiles(append(links, f), func() error {
 		if reloadErr := systemctlRun(run, "daemon-reload"); reloadErr != nil {
 			return reloadErr
 		}
 		reloaded = true
 		if binary.info != nil {
-			return binary.remove()
+			return binary.removeCommand(link)
 		}
 		return nil
 	})
@@ -93,8 +102,15 @@ func (f removalFile) removeUnit(run commandRunner, binary removalFile) error {
 	return err
 }
 
+func (f removalFile) removeCommand(link removalFile) error {
+	if link.info == nil {
+		return f.remove()
+	}
+	return withdrawFiles([]removalFile{link}, f.remove)
+}
+
 // Nest the private claims so a failure restores every name in reverse order.
-func withdrawUnits(files []removalFile, finish func() error) error {
+func withdrawFiles(files []removalFile, finish func() error) error {
 	if len(files) == 0 {
 		return finish()
 	}
@@ -109,7 +125,7 @@ func withdrawUnits(files []removalFile, finish func() error) error {
 		return checkErr
 	}
 	return file.removeStaged(dir, name, func() error {
-		return withdrawUnits(files[1:], finish)
+		return withdrawFiles(files[1:], finish)
 	})
 }
 
@@ -122,7 +138,7 @@ func loginLinks(unit string) ([]removalFile, error) {
 	}
 	var links []removalFile
 	for _, path := range []string{login, wantsUnit(login)} {
-		link, err := inspectLoginLink(path, unit)
+		link, err := inspectInstalledLink(path, unit)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -134,7 +150,7 @@ func loginLinks(unit string) ([]removalFile, error) {
 	return links, nil
 }
 
-func inspectLoginLink(path, unit string) (removalFile, error) {
+func inspectInstalledLink(path, targetPath string) (removalFile, error) {
 	dir, err := openDirectory(filepath.Dir(path))
 	if err != nil {
 		return removalFile{}, err
@@ -143,10 +159,10 @@ func inspectLoginLink(path, unit string) (removalFile, error) {
 	name := filepath.Base(path)
 	info, err := dir.Lstat(name)
 	if err != nil {
-		return removalFile{}, fmt.Errorf("inspect login unit: %w", err)
+		return removalFile{}, fmt.Errorf("inspect installed link: %w", err)
 	}
 	target, err := dir.Readlink(name)
-	if err != nil || target != unit {
+	if err != nil || target != targetPath {
 		return removalFile{}, ErrUnverifiedService
 	}
 	link := removalFile{path, info}
@@ -219,6 +235,23 @@ func noSystemdRuntime(runDir string) bool {
 }
 
 func matchesGeneratedUnit(cfg Config, binary string, unit removalFile, previousConfig bool) (bool, error) {
+	match, err := matchesBinaryUnit(cfg, binary, unit, previousConfig)
+	if err != nil || match {
+		return match, err
+	}
+	// A download can replace the command link before reinstall. Conversely,
+	// a retry after linking the command may still find the old public unit.
+	command := filepath.Join(os.Getenv("HOME"), ".local", "bin", cfg.Name)
+	switch binary {
+	case command:
+		return matchesBinaryUnit(cfg, privateBinary(command), unit, previousConfig)
+	case privateBinary(command):
+		return matchesBinaryUnit(cfg, command, unit, previousConfig)
+	}
+	return false, nil
+}
+
+func matchesBinaryUnit(cfg Config, binary string, unit removalFile, previousConfig bool) (bool, error) {
 	// A legacy unit has a fixed size for a given installation. Check it
 	// first so the modern renderer cannot change that compatibility contract.
 	if match, err := unit.equals(legacyUnit(cfg, binary)); err != nil || match {

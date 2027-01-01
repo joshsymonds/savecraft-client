@@ -23,11 +23,17 @@ func (*OSFS) Stat(path string) (fs.FileInfo, error) {
 	return info, nil
 }
 
+// Preserve the filesystem cause without formatting a private save path.
+type readDirError struct{ cause error }
+
+func (e *readDirError) Error() string { return "read directory" }
+func (e *readDirError) Unwrap() error { return e.cause }
+
 // ReadDir returns directory entries for the given path.
 func (*OSFS) ReadDir(path string) ([]fs.DirEntry, error) {
 	entries, err := os.ReadDir(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("readdir %s: %w", path, err)
+		return nil, &readDirError{err}
 	}
 	return entries, nil
 }

@@ -89,14 +89,15 @@ def check_execution(mode, result, log):
 
 
 def exercise(mode, folder, config, verified):
-    from test_msi_install import _run_msiexec, wait_for_live_pair
+    from test_msi_install import _run_msiexec, check_registration_migration, read_registration, wait_for_live_pair
 
     seed = Path("dist/first/savecraft.msi").resolve()
-    credentials = config.read_bytes()
+    legacy = read_registration(config)
     _run_msiexec("/i", str(seed), "recache-seed")
     seed.unlink()
     wait_for_live_pair()
-    assert verified.is_set() and config.read_bytes() == credentials
+    assert verified.is_set(), "Seed setup never verified the fixture registration"
+    credentials = check_registration_migration(config, legacy)
     product = setup.check_installed_marker(False)
     state = inspect(folder)
     assert state["Kind"] == "legacy" and state["Product"] == product
@@ -123,11 +124,11 @@ def exercise(mode, folder, config, verified):
         update.unlink()
         recovered = snapshot(product, "after msiexec")
         assert stock == [hashlib.sha256(path.read_bytes()).digest() for path in images]
-        assert config.read_bytes() == credentials and save.read_bytes() == b"synthetic save"
+        assert read_registration(config) == credentials and save.read_bytes() == b"synthetic save"
         verified.clear()
         code = subprocess.run([SOURCE.with_name("savecraft-setup.exe"), "/quiet"], timeout=360).returncode
         print("signed setup exit", code, flush=True)
-        assert config.read_bytes() == credentials and save.read_bytes() == b"synthetic save"
+        assert read_registration(config) == credentials and save.read_bytes() == b"synthetic save"
         if code != 0:
             snapshot(product, "after refusal")
 

@@ -241,6 +241,10 @@ func (m *Manager) EnsurePlugin(ctx context.Context, gameID string) error {
 		return nil
 	}
 	cached, readErr := m.cache.read(gameID)
+	if damage, ok := errors.AsType[*corruptPayloadError](readErr); ok {
+		_, err = m.repairPayload(ctx, gameID, info, damage)
+		return err
+	}
 	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
 		return readErr
 	}
@@ -430,6 +434,13 @@ func (m *Manager) loadCachedManifestFallback(ctx context.Context, gameID string)
 func (m *Manager) reportFailedCache(ctx context.Context, gameID string, reason error) {
 	m.logger.WarnContext(ctx, "cached plugin failed verification; re-downloading",
 		slog.String("game_id", gameID), slog.Any("reason", reason))
+}
+
+func (m *Manager) repairPayload(
+	ctx context.Context, gameID string, info PluginInfo, damage *corruptPayloadError,
+) (bool, error) {
+	m.reportFailedCache(ctx, gameID, damage)
+	return m.install(ctx, gameID, info, generation{Version: damage.version})
 }
 
 func (m *Manager) canRetag(gameID string, cached generation, info PluginInfo) bool {

@@ -199,6 +199,25 @@ def registered_source(config):
             thread.join()
 
 
+def read_registration(config):
+    assert config.is_file() and not config.is_symlink(), "Lost isolated MSI configuration"
+    return config.read_bytes()
+
+
+def check_registration_migration(config, legacy):
+    """Allow only setup's one-time generation addition and envfile.Write formatting."""
+    assert b"SAVECRAFT_REGISTRATION_ID=" not in legacy, "Expected a pre-generation fixture"
+    migrated = read_registration(config)
+    # Go's rand.Text uses 26 base32 characters. Derive every other byte from
+    # the original fixture, including both loopback URLs and the source UUID.
+    generation = re.search(rb"^SAVECRAFT_REGISTRATION_ID=[A-Z2-7]{26}$", migrated, re.MULTILINE)
+    assert generation, "Missing or invalid registration generation"
+    lines = sorted([*legacy.splitlines(), generation.group()])
+    expected = b"# Daemon configuration\n\n" + b"\n".join(lines) + b"\n"
+    assert migrated == expected, "Setup changed the legacy registration or settings"
+    return migrated
+
+
 def shell_command(script):
     return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
             "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script]
@@ -425,9 +444,10 @@ def main(argv=None):
 
     # Both installs must pass the MSI startup check before exercising removal.
     with registered_source(config) as verified:
-        registration = config.read_bytes()
+        legacy = read_registration(config)
         msi_install(msi_path)
         assert verified.is_set(), "Scheduled setup never verified the fixture registration"
+        registration = check_registration_migration(config, legacy)
         test_install_creates_daemon()
         test_install_creates_tray()
         test_install_creates_daemon_registry_key()
@@ -436,10 +456,11 @@ def main(argv=None):
         wait_for_live_pair()
         msi_uninstall(msi_path)
         check_removed()
-        assert config.is_file() and not config.is_symlink() and config.read_bytes() == registration, "Lost isolated MSI configuration"
+        assert read_registration(config) == registration, "Lost isolated MSI configuration"
         verified.clear()
         msi_install(msi_path)
         assert verified.is_set(), "Reinstalled setup never verified the fixture registration"
+        assert read_registration(config) == registration, "Reinstall changed the MSI configuration"
         test_install_creates_daemon_registry_key()
         test_install_creates_tray_registry_key()
         test_cli_uninstall()

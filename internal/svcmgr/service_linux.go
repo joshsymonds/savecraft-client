@@ -63,12 +63,21 @@ func (p unitPaths) path(dir, fallback string) string {
 
 // UnitFileContent renders a unit from the current process environment.
 func UnitFileContent(cfg Config, exePath string) string {
-	return resolvePaths(cfg, os.Getenv("HOME"), exePath, nil).serviceContent(cfg, exePath)
+	paths := resolvePaths(cfg, os.Getenv("HOME"), exePath, nil)
+	return paths.serviceContent(cfg, paths.serviceImage(cfg, exePath))
 }
 
-// Atomic updates need the parent directory. Keep a shared directory
-// read-only instead of granting the service access to unrelated files.
+// Atomic updates need a writable parent. Only the standard installed
+// command can be relocated. Leave shared manual download locations read-only.
+func (p unitPaths) serviceImage(cfg Config, exe string) string {
+	if exe == filepath.Join(p.home, ".local", "bin", cfg.Name) && !dedicatedBin(exe) {
+		return privateBinary(exe)
+	}
+	return exe
+}
+
 func (p unitPaths) serviceContent(cfg Config, exe string) string {
+	p.bin = filepath.Dir(exe)
 	if !dedicatedBin(exe) {
 		p.bin = ""
 	}
@@ -152,6 +161,16 @@ func unitFilePath(cfg Config) string {
 	return filepath.Join(envfile.ConfigDir("systemd"), "user", cfg.Name+".service")
 }
 
+func (p unitPaths) publishService(cfg Config, exePath, unitPath string) error {
+	image := p.serviceImage(cfg, exePath)
+	if image != exePath {
+		if err := installPrivateImage(cfg, exePath, image); err != nil {
+			return fmt.Errorf("prepare private service image: %w", err)
+		}
+	}
+	return publishUnit(unitPath, p.serviceContent(cfg, image))
+}
+
 func install(cfg Config, exePath string, run commandRunner) error {
 	unitPath := unitFilePath(cfg)
 	config := envfile.ConfigDir(cfg.AppName)
@@ -179,7 +198,7 @@ func install(cfg Config, exePath string, run commandRunner) error {
 	if checkErr := checkLoginUnit(cfg, login, unitPath, exePath); checkErr != nil {
 		return checkErr
 	}
-	if publishErr := publishUnit(unitPath, paths.serviceContent(cfg, exePath)); publishErr != nil {
+	if publishErr := paths.publishService(cfg, exePath, unitPath); publishErr != nil {
 		return publishErr
 	}
 	if linkErr := linkLoginUnit(cfg, login, unitPath, exePath, run); linkErr != nil {

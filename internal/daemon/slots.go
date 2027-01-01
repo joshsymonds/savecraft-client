@@ -88,7 +88,7 @@ func (d *Daemon) refreshOwners(batch *scanBatch) {
 			continue
 		}
 		owner := d.owners[key]
-		if owner.gameID == job.game && owner.generation == job.generation && owner.order <= batch.sequence {
+		if owner.gameID == job.game && owner.generation == job.generation && owner.observed <= batch.sequence {
 			owner.modified = job.modified
 		}
 	}

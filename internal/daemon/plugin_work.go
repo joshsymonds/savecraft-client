@@ -300,7 +300,7 @@ func (d *Daemon) publishPlugin(id string, info *pluginmgr.PluginInfo, commit fun
 	if err != nil {
 		return err
 	}
-	d.invalidateGame(id)
+	d.invalidateParser(id)
 	// Events may arrive while other games in the batch are downloading.
 	// They must use the new member selection alongside the new parser.
 	if state, ok := d.monitoring[id]; ok && info != nil {
@@ -370,7 +370,7 @@ func (d *Daemon) pluginActivated(
 	cfg, ok := d.cfg.Games[update.GameID]
 	delete(d.unready, update.GameID)
 	if _, already := published[update.GameID]; !already && ok {
-		d.invalidateGame(update.GameID)
+		d.invalidateParser(update.GameID)
 	}
 	d.mu.Unlock()
 	d.announcePlugin(ctx, update)

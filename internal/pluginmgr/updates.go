@@ -102,6 +102,9 @@ func (m *Manager) updateInstalled(ctx context.Context, id string, info PluginInf
 		}
 	}
 	cached, err := m.cache.read(id)
+	if damage, ok := errors.AsType[*corruptPayloadError](err); ok {
+		return m.repairPayload(ctx, id, info, damage)
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}

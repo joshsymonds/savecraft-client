@@ -27,6 +27,20 @@ else:
 SHARED_REGISTRATION = (b"SAVECRAFT_AUTH_TOKEN=fixture-secret\nSAVECRAFT_SOURCE_UUID=fixture-id\n"
                        b"SAVECRAFT_SERVER_URL=http://127.0.0.1:1\nFIXTURE_SETTING=preserve\n")
 
+LEGACY_REGISTRATION = (b"SAVECRAFT_SERVER_URL=http://127.0.0.1:1\r\n"
+                       b"SAVECRAFT_INSTALL_URL=http://127.0.0.1:1\r\n"
+                       b"SAVECRAFT_AUTH_TOKEN=fixture-secret\r\n"
+                       b"SAVECRAFT_SOURCE_UUID=fixture-id\r\n"
+                       b"SAVECRAFT_DEV=1\r\n")
+GENERATION = b"SAVECRAFT_REGISTRATION_ID=ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+MIGRATED_REGISTRATION = (b"# Daemon configuration\n\n"
+                         b"SAVECRAFT_AUTH_TOKEN=fixture-secret\n"
+                         b"SAVECRAFT_DEV=1\n"
+                         b"SAVECRAFT_INSTALL_URL=http://127.0.0.1:1\n"
+                         + GENERATION +
+                         b"SAVECRAFT_SERVER_URL=http://127.0.0.1:1\n"
+                         b"SAVECRAFT_SOURCE_UUID=fixture-id\n")
+
 
 class FixtureTests(unittest.TestCase):
     def test_msi_action_survives_property_dump(self):
@@ -137,21 +151,48 @@ class FixtureTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     msi.removal_report(prefix + path)
 
+    def test_legacy_migration_rejects_other_profile_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp, "env")
+            for before, after in (
+                (GENERATION, b""),
+                (GENERATION, b"SAVECRAFT_REGISTRATION_ID=\n"),
+                (GENERATION, GENERATION.replace(b"ABC", b"abc")),
+                (GENERATION, GENERATION.replace(b"ABC", b"AB")),
+                (GENERATION, GENERATION * 2),
+                (b"fixture-secret", b"replacement"),
+                (b"fixture-id", b"other-source"),
+                (b"SERVER_URL=http", b"SERVER_URL=https"),
+                (b"INSTALL_URL=http", b"INSTALL_URL=https"),
+                (b"SAVECRAFT_DEV=1\n", b""),
+                (b"SAVECRAFT_DEV=1\n", b"SAVECRAFT_DEV=1\nSAVECRAFT_DEV=1\n"),
+                (b"SAVECRAFT_DEV=1\n", b"SAVECRAFT_DEV=1\nSAVECRAFT_EXTRA=1\n"),
+                (b"# Daemon configuration", b"# unexpected header"),
+                (b"\n", b"\r\n"),
+            ):
+                with self.subTest(before=before, after=after), self.assertRaises(AssertionError):
+                    config.write_bytes(MIGRATED_REGISTRATION.replace(before, after))
+                    msi.check_registration_migration(config, LEGACY_REGISTRATION)
+
     def test_reinstall_requires_isolated_profile_and_stopped_processes(self):
-        for case in ("missing", "changed", "changed_on_install", "running", "clean"):
+        for case in ("missing", "changed", "changed_on_install", "unmigrated", "running", "rotated", "clean"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 config = Path(tmp, "Savecraft", "env")
                 verified = Event()
                 installs = []
 
                 def source(path):
-                    path.write_bytes(b"SAVECRAFT_SERVER_URL=http://127.0.0.1:1\n")
+                    path.write_bytes(LEGACY_REGISTRATION)
                     return nullcontext(verified)
 
                 def install(path):
                     installs.append(path)
                     if case == "changed_on_install":
                         config.write_bytes(b"other settings")
+                    elif len(installs) == 1 and case != "unmigrated":
+                        config.write_bytes(MIGRATED_REGISTRATION)
+                    elif len(installs) == 2 and case == "rotated":
+                        config.write_bytes(MIGRATED_REGISTRATION.replace(b"ABC", b"234"))
                     verified.set()
 
                 def uninstall(_path):
@@ -185,13 +226,14 @@ class FixtureTests(unittest.TestCase):
                     else:
                         with self.assertRaises(AssertionError):
                             msi.main([])
-                        self.assertEqual(installs, ["fixture.msi"])
+                        self.assertEqual(installs, ["fixture.msi"] * (2 if case == "rotated" else 1))
 
     def test_only_fixture_token_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "env"
             with msi.registered_source(config) as verified:
                 settings = dict(line.split("=", 1) for line in config.read_text().splitlines())
+                self.assertNotIn("SAVECRAFT_REGISTRATION_ID", settings)
                 url = urlsplit(settings["SAVECRAFT_SERVER_URL"])
                 self.assertEqual(url.hostname, "127.0.0.1")
                 self.assertEqual(settings["SAVECRAFT_INSTALL_URL"], url.geturl())

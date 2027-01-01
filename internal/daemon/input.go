@@ -76,7 +76,7 @@ func (d *Daemon) failedRead(ctx context.Context, scan *saveScan, err error) {
 		d.failedScan(scan)
 		d.mu.RLock()
 		pending := d.pending[scan.key()]
-		current := pending != nil && pending.scan == scan
+		current := pending != nil && pending.readRetry == scan
 		d.mu.RUnlock()
 		if !current {
 			return

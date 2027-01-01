@@ -312,13 +312,18 @@ type pathCommand struct {
 
 func (d *Daemon) queuePath(ctx context.Context, cmd *pathCommand) {
 	if cmd.update != nil {
-		d.mu.RLock()
-		cmd.generation = d.enrollmentGeneration
-		unlinking := d.awaitingUnlink
-		d.mu.RUnlock()
-		if unlinking {
+		d.mu.Lock()
+		if d.awaitingUnlink {
+			d.mu.Unlock()
 			return
 		}
+		cmd.generation = d.enrollmentGeneration
+		// SourceLinked may already have released offline edits to the
+		// file worker. Block them before starting any path lookup.
+		if d.linked && d.prepared != nil {
+			d.configQueued = true
+		}
+		d.mu.Unlock()
 	}
 	if d.prepared == nil || cmd.rescan != nil && len(d.paths) == 0 {
 		d.resolveCommand(ctx, cmd)

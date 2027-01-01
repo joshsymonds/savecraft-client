@@ -35,6 +35,7 @@ type saveScan struct {
 	session      uint64
 	modified     time.Time
 	order        uint64
+	observed     uint64
 	ranked       bool
 	gameID, path string
 	directory    bool
@@ -59,7 +60,7 @@ type pendingSave struct {
 	due       time.Time // ACK deadline or next retry. Zero parks this input.
 	rejected  bool
 	queued    bool
-	readRetry bool      // waiting for bytes before comparing with the previous input
+	readRetry *saveScan // latest failed read, separate from the scan that owns the upload
 	resumeDue time.Time // upload deadline or parked state before a read failure
 }
 
@@ -167,10 +168,15 @@ func (d *Daemon) prepareInput(scan *saveScan, input [32]byte) bool {
 	}
 	scan.input, scan.hasInput = input, true
 	path := scan.key()
+	// A sweep can start between beginScan and the opening stat. Timestamp
+	// the observation separately so claimSave still compares scan starts.
+	d.sequence++
+	scan.observed = d.sequence
 	// A byte-identical observation still changes slot priority.
 	if key, ok := d.ownedSave[path]; ok && scan.ranked {
 		owner := d.owners[key]
 		owner.order = scan.order
+		owner.observed = scan.observed
 		if scan.modified.Before(owner.modified) && d.deferSlotRestore(scan, key) {
 			return false
 		}
@@ -201,8 +207,8 @@ func (d *Daemon) prepareInput(scan *saveScan, input [32]byte) bool {
 func (d *Daemon) finishReadRetry(path gamePath) {
 	// Only a verified read can end a read retry. In particular, skipRead
 	// must not settle it on the strength of matching stamps alone.
-	if p := d.pending[path]; p != nil && p.readRetry {
-		p.readRetry = false
+	if p := d.pending[path]; p != nil && p.readRetry != nil {
+		p.readRetry = nil
 		if p.candidate != nil || p.rejected {
 			p.due = p.resumeDue
 			p.scan.parseRetries = 0
@@ -249,20 +255,29 @@ func (d *Daemon) replacePending(scan *saveScan, pending *pendingSave) bool {
 	return true
 }
 
-func (d *Daemon) scheduleRetry(pending *pendingSave) {
+func (d *Daemon) retryDeadline(retries *int) time.Time {
+	if *retries >= maxRetries {
+		return time.Time{}
+	}
+	due := d.now().Add(time.Second << *retries)
+	(*retries)++
+	return due
+}
+
+// A receipt or timeout can arrive while a read is backing off. Update only
+// the upload schedule in that case, leaving the next read intact.
+func (d *Daemon) endAttempt(pending *pendingSave, due time.Time) {
 	delete(d.attempts, pending.id)
 	pending.id = ""
-	pending.due = time.Time{}
-	// A recovered parser still has the entire upload retry budget.
-	retries := &pending.scan.retries
-	if pending.candidate == nil || pending.readRetry {
-		retries = &pending.scan.parseRetries
+	if pending.readRetry != nil {
+		pending.resumeDue = due
+	} else {
+		pending.due = due
 	}
-	if *retries < maxRetries {
-		pending.due = d.now().Add(time.Second << *retries)
-		(*retries)++
-	}
-	d.pending[pending.scan.key()] = pending
+}
+
+func (d *Daemon) scheduleRetry(pending *pendingSave) {
+	d.endAttempt(pending, d.retryDeadline(&pending.scan.retries))
 }
 
 // Read, archive and guest errors never populate the acknowledged cache.
@@ -274,25 +289,27 @@ func (d *Daemon) failedScan(scan *saveScan) {
 	if !d.current(scan) {
 		return
 	}
-	next := &pendingSave{scan: scan, readRetry: !scan.hasInput}
-	if pending := d.pending[scan.key()]; pending != nil {
-		// An unreadable observation cannot establish a new input or
-		// replenish its upload budget. Keep one comparison baseline.
-		scan.input = pending.scan.input
-		// A replacement may itself be locked. Give a demonstrably new
-		// revision its own read budget even before we can hash its bytes.
-		if scan.stamps == nil || pending.scan.stamps == nil || maps.Equal(scan.stamps, pending.scan.stamps) {
-			scan.parseRetries = pending.scan.parseRetries
-		}
-		scan.retries = pending.scan.retries
-		next.candidate, next.rejected, next.problem = pending.candidate, pending.rejected, pending.problem
-		next.resumeDue = pending.due
-		if pending.readRetry {
-			next.resumeDue = pending.resumeDue
-		}
-		d.forgetPending(scan.key())
+	path := scan.key()
+	pending := d.pending[path]
+	if pending == nil {
+		pending = &pendingSave{scan: scan}
+		d.pending[path] = pending
 	}
-	d.scheduleRetry(next)
+	if !scan.hasInput {
+		// Keep the owning scan and its receipt eligible until a verified
+		// read proves the input changed. A replacement may itself be locked.
+		previous := pending.readRetry
+		if previous == nil {
+			previous = pending.scan
+			pending.resumeDue = pending.due
+		}
+		if scan.stamps != nil && previous.stamps != nil && !maps.Equal(scan.stamps, previous.stamps) {
+			pending.scan.parseRetries = 0
+		}
+		pending.queued = false
+		pending.readRetry = scan
+	}
+	pending.due = d.retryDeadline(&pending.scan.parseRetries)
 }
 
 // A reconnect (all games) or explicit rescan (one game) starts a new
@@ -313,7 +330,7 @@ func (d *Daemon) resetPendingLocked(gameID string) {
 		if pending.rejected || (gameID != "" && gameID != pending.scan.gameID) {
 			continue
 		}
-		if pending.readRetry {
+		if pending.readRetry != nil {
 			pending.resumeDue = d.now()
 		} else {
 			delete(d.lastPushedSectionHashes, path)
@@ -348,12 +365,17 @@ func (d *Daemon) dueSaves() []*pendingSave {
 	}
 	var due []*pendingSave
 	for _, pending := range d.pending {
-		if pending.due.IsZero() || pending.due.After(now) {
-			continue
-		}
 		if pending.id != "" {
-			// A timeout is ambiguous, including after a server commit.
-			d.scheduleRetry(pending)
+			deadline := pending.due
+			if pending.readRetry != nil {
+				deadline = pending.resumeDue
+			}
+			if !deadline.After(now) {
+				// A timeout is ambiguous, including after a server commit.
+				d.scheduleRetry(pending)
+			}
+		}
+		if pending.due.IsZero() || pending.due.After(now) {
 			continue
 		}
 		due = append(due, pending)
@@ -396,7 +418,11 @@ func (d *Daemon) retrySave(ctx context.Context, pending *pendingSave) {
 	if info.Unit != unitDirectory {
 		d.mu.Lock()
 		if d.pending[scan.key()] == pending {
-			d.scheduleRetry(pending)
+			if pending.candidate == nil || pending.readRetry != nil {
+				pending.due = d.retryDeadline(&scan.parseRetries)
+			} else {
+				d.scheduleRetry(pending)
+			}
 		}
 		d.mu.Unlock()
 		return
@@ -713,7 +739,11 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 			pending.scan.uncertain = false
 			d.forgetRevision(path)
 			d.lastPushedSectionHashes[path] = pending.candidate
-			d.forgetPending(path)
+			d.endAttempt(pending, time.Time{})
+			pending.candidate = nil
+			if pending.readRetry == nil {
+				delete(d.pending, path)
+			}
 		}
 	case pb.PushSaveError_PUSH_SAVE_ERROR_RETRYABLE:
 		// Only this attempt was rejected. An earlier attempt may have
@@ -734,9 +764,7 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 		}
 		return
 	default:
-		delete(d.attempts, pending.id)
-		pending.id = ""
-		pending.due = time.Time{}
+		d.endAttempt(pending, time.Time{})
 		pending.rejected = true
 		pending.problem = "check plugin output and save size"
 		if result.Error == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {
@@ -829,7 +857,7 @@ func (d *Daemon) skipRead(ctx context.Context, scan *saveScan, members []string,
 	defer d.mu.RUnlock()
 	// A restored or superseded enrollment can still monitor paths. Wait
 	// for its replacement before reading potentially large payloads.
-	if d.configPending {
+	if d.waitingForConfig() {
 		return true
 	}
 	if !quiet || !reusableStamps(scan.stamps) {

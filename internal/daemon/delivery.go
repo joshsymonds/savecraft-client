@@ -17,10 +17,17 @@ type gamePath struct{ game, path string }
 func (scan *saveScan) key() gamePath { return gamePath{scan.gameID, scan.path} }
 func (job fileJob) key() gamePath    { return gamePath{job.game, job.path} }
 
+// A queued replacement blocks delivery just like a missing enrollment,
+// but commitEnrollment can still retain a safe path for the same account.
+// Caller holds d.mu.
+func (d *Daemon) waitingForConfig() bool {
+	return d.configPending || d.configQueued
+}
+
 // Caller holds d.mu. The transport can replace its socket before the
 // event loop receives Connected. Queued work can already see that socket.
 func (d *Daemon) deliveryBlocked(session uint64) bool {
-	return d.awaitingUnlink || d.linkPending || d.configPending ||
+	return d.awaitingUnlink || d.linkPending || d.waitingForConfig() ||
 		(session != d.linkSocket && (d.sessionLinked || !d.linkExpiry.IsZero()))
 }
 
@@ -58,10 +65,10 @@ func (d *Daemon) confirmEnrollment(session uint64) bool {
 		d.configBeforeLink = true
 		return false
 	}
-	if !d.configPending || session != d.socketSession() || d.queuedEnrollment(session) {
+	if !d.waitingForConfig() || session != d.socketSession() || d.queuedEnrollment(session) {
 		return false
 	}
-	d.configPending, d.deferredScan = false, false
+	d.configPending, d.configQueued, d.deferredScan = false, false, false
 	return true
 }
 
@@ -118,6 +125,14 @@ func (d *Daemon) rescanSession(ctx context.Context) {
 
 // Caller holds d.mu.
 func (d *Daemon) invalidateGame(game string) {
+	d.invalidateParser(game)
+	maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return r.Game == game })
+}
+
+// Publishing a parser retires live scans and their owners even on a cache
+// hit. Leave unclaimed disk revisions for the first scan to match against
+// the account, input and parsed snapshot. Caller holds d.mu.
+func (d *Daemon) invalidateParser(game string) {
 	d.pluginGenerations[game]++
 	if q := d.work; q != nil {
 		q.mu.Lock()
@@ -128,7 +143,6 @@ func (d *Daemon) invalidateGame(game string) {
 		d.convertedFor, d.convertedSections = nil, nil
 	}
 	d.forgetMatching(func(key gamePath) bool { return key.game == game })
-	maps.DeleteFunc(d.revisions, func(_ string, r cachedRevision) bool { return r.Game == game })
 }
 
 // Restore sends a full ConfigUpdate, possibly identical to the last one.
@@ -176,7 +190,7 @@ func (d *Daemon) forgetMatching(match func(gamePath) bool) {
 }
 
 func (d *Daemon) deliveryStatus() DeliveryStatus {
-	status := DeliveryStatus{ConfigPending: d.configPending && !d.configBeforeLink}
+	status := DeliveryStatus{ConfigPending: d.waitingForConfig() && !d.configBeforeLink}
 	// Count each game and path once across queue, reader/parser and receipt tracking.
 	// A pending attempt keeps its retry or failure status until replaced.
 	for path := range d.scans {

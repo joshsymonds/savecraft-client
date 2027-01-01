@@ -2,12 +2,14 @@ package svcmgr
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/joshsymonds/savecraft-client/internal/envfile"
 	"github.com/joshsymonds/savecraft-client/internal/pluginmgr"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/version"
@@ -161,11 +163,34 @@ func msiVersion(label string) (string, error) {
 	return "", errors.New("unknown component version")
 }
 
+// Match daemon startup without loading the profile into the installer process.
+func trayCacheDir(app string) (string, error) {
+	const key = "SAVECRAFT_CACHE_DIR"
+	if dir := os.Getenv(key); dir != "" {
+		return dir, nil
+	}
+	path := envfile.EnvFilePath(app)
+	if err := envfile.Secure(path); err != nil {
+		return "", errors.New("cannot verify tray cache configuration")
+	}
+	vars, err := envfile.Read(path)
+	if err != nil {
+		return "", errors.New("cannot read tray cache configuration")
+	}
+	if dir := vars[key]; dir != "" {
+		return dir, nil
+	}
+	return pluginmgr.DefaultCacheDir(app), nil
+}
+
 // Even missing-only MSI mode installs an absent tray. Refuse older media
 // before setup can stop processes or restore a release below the journal.
 func checkMissingTray(app, path, incoming string) error {
-	cache := filepath.Join(pluginmgr.DefaultCacheDir(app), "updates")
-	record, err := updatefile.ReadTrayRecord(cache, path)
+	cache, err := trayCacheDir(app)
+	if err != nil {
+		return err
+	}
+	record, err := updatefile.ReadTrayRecord(filepath.Join(cache, "updates"), path)
 	if err != nil {
 		return errors.New("cannot verify tray release journal")
 	}

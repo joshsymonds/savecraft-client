@@ -1,7 +1,6 @@
 package watcher
 
 import (
-	"fmt"
 	"maps"
 	"path/filepath"
 
@@ -9,6 +8,12 @@ import (
 )
 
 type owners map[string]daemon.WatchFilter
+
+// Keep paths and native error text out of diagnostics without losing the cause.
+type watchError struct{ cause error }
+
+func (e *watchError) Error() string { return "watch directory" }
+func (e *watchError) Unwrap() error { return e.cause }
 
 func (o owners) includes(dir string) bool {
 	for _, f := range o {
@@ -30,7 +35,7 @@ func (w *FSWatcher) AddOwner(root, id string, filter daemon.WatchFilter) error {
 		var err error
 		dirs, err = collectDirectoryUnitDirs(root, nil, filter.Subtree)
 		if err != nil {
-			return fmt.Errorf("walk directory unit %s: %w", root, err)
+			return err
 		}
 	}
 	if err := w.addDirectories(dirs); err != nil {
@@ -89,7 +94,7 @@ func (w *FSWatcher) addDirectories(dirs []string) error {
 	for i, dir := range dirs {
 		if err := w.addWatch(dir); err != nil {
 			w.rollback(dirs[:i])
-			return fmt.Errorf("watch %s: %w", dir, err)
+			return &watchError{err}
 		}
 	}
 	return nil

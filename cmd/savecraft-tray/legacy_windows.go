@@ -9,10 +9,21 @@ import (
 )
 
 type legacyProbe struct {
-	target string
-	marker windows.Handle
-	user   *windows.SID
-	ready  *installedComponent
+	target        string
+	marker        windows.Handle
+	user          *windows.SID
+	pinned        *installedComponent
+	bootstrapOnly bool
+}
+
+func (probe legacyProbe) scanPinned() error {
+	tray := installedComponent{path: probe.target}
+	defer tray.close()
+	if err := tray.pin(); err != nil {
+		return err
+	}
+	probe.pinned = &tray
+	return probe.scan(nil)
 }
 
 func forEachProcess(visit func(uint32, string) error) error {
@@ -45,13 +56,24 @@ func (probe legacyProbe) scan(installed processSet) error {
 	if err != nil {
 		return fmt.Errorf("identify current user: %w", err)
 	}
+	probe.user = user.User.Sid
+	if probe.pinned != nil && probe.bootstrapOnly {
+		// A launch path can be reused. Require both processes to map the
+		// same pinned image before exempting the bootstrap.
+		match, err := matchesInstalled(windows.CurrentProcess(), probe.target, probe.pinned.file, probe.user)
+		if err != nil {
+			return err
+		}
+		if !match {
+			return errors.New("cannot verify current tray image")
+		}
+	}
 	// A renamed supervisor still has the systray window. Include named
 	// trays even during initialization or in a different session.
 	trays, err := legacyWindows()
 	if err != nil {
 		return err
 	}
-	probe.user = user.User.Sid
 	return forEachProcess(func(pid uint32, name string) error {
 		if installed[pid] != 0 {
 			return nil
@@ -92,8 +114,8 @@ func (p legacyProbe) inspect(pid uint32, name string, hasWindow bool) error {
 		return nil
 	}
 	image := windows.UTF16ToString(path[:size])
-	if p.ready != nil && componentName(image, p.target) {
-		if err := p.ready.inspect(pid, name, p.user); err != nil || p.ready.running[pid] != 0 {
+	if p.pinned != nil && (!p.bootstrapOnly || !hasWindow) && componentName(image, p.target) {
+		if err := p.pinned.inspect(pid, name, p.user); err != nil || p.pinned.running[pid] != 0 {
 			return err
 		}
 	}

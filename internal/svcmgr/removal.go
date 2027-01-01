@@ -92,10 +92,17 @@ func xdgRemovalPaths(paths UninstallPaths, home, app string) (UninstallPaths, er
 	if err != nil {
 		return UninstallPaths{}, fmt.Errorf("resolve executable: %w", err)
 	}
-	if exe == filepath.Join(home, ".local", "bin", appname.BinaryName(app)) {
+	command := filepath.Join(home, ".local", "bin", appname.BinaryName(app))
+	if exe == command || exe == privateBinary(command) {
 		paths.Binary = exe
 	}
 	return paths, nil
+}
+
+// Keep the installed command on PATH when its directory is shared.
+func privateBinary(command string) string {
+	name := filepath.Base(command)
+	return filepath.Join(filepath.Dir(command), "."+name, name)
 }
 
 func safeBase(path string) bool {
@@ -180,7 +187,7 @@ func inspectFile(path string) (removalFile, error) {
 }
 
 func (f removalFile) matches(info os.FileInfo) bool {
-	// Only verified Linux login links are planned as symlinks.
+	// Only verified Linux login and command links are planned as symlinks.
 	return os.SameFile(info, f.info) && info.Mode().Type() == f.info.Mode().Type() &&
 		(!redirected(info) || f.info.Mode()&os.ModeSymlink != 0) &&
 		(info.IsDir() || (info.Size() == f.info.Size() && info.ModTime().Equal(f.info.ModTime())))

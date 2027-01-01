@@ -73,20 +73,31 @@ func cacheHeader(file *os.File, size int64) (generation, int64, error) {
 	return cached, offset, nil
 }
 
+// A stable payload with a mismatched digest can be replaced. Keep the
+// header version for the installer's rollback check, without exposing bytes.
+type corruptPayloadError struct {
+	version string
+}
+
+func (e *corruptPayloadError) Error() string { return "cached wasm incomplete or corrupt" }
+
 // Read only a validated extent. The digest check is a corruption check,
 // not authorization. The manager still verifies the manifest and signature.
 // A valid module requires its bytes in memory for verification and loading.
-func cachePayload(file *os.File, offset, size int64, digest string) ([]byte, error) {
-	if len(digest) != sha256.Size*2 {
+func cachePayload(file *os.File, offset, size int64, header *generation) ([]byte, error) {
+	if len(header.SHA256) != sha256.Size*2 {
 		return nil, errors.New("invalid cached wasm digest")
 	}
 	body := io.NewSectionReader(file, offset, size-offset)
-	h := sha256.New()
-	if n, err := io.Copy(h, body); err != nil || n != size-offset || fmt.Sprintf("%x", h.Sum(nil)) != digest {
-		return nil, errors.New("cached wasm incomplete or corrupt")
+	digest := sha256.New()
+	if n, err := io.Copy(digest, body); err != nil || n != size-offset {
+		return nil, errors.New("failed to read complete cached wasm")
 	}
 	if info, err := file.Stat(); err != nil || info.Size() != size {
 		return nil, errors.New("cache changed during verification")
+	}
+	if fmt.Sprintf("%x", digest.Sum(nil)) != header.SHA256 {
+		return nil, &corruptPayloadError{version: header.Version}
 	}
 	data := make([]byte, size-offset)
 	if _, err := file.ReadAt(data, offset); err != nil {
@@ -133,7 +144,7 @@ func (c *Cache) readGeneration(gameID string, payload bool) (generation, error) 
 	if err != nil || !payload {
 		return cached, err
 	}
-	cached.wasm, err = cachePayload(file, offset, info.Size(), cached.SHA256)
+	cached.wasm, err = cachePayload(file, offset, info.Size(), &cached)
 	if err != nil {
 		return generation{}, err
 	}
