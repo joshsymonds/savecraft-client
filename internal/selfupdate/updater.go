@@ -18,6 +18,7 @@ import (
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/manifest"
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
 	"github.com/joshsymonds/savecraft-client/internal/version"
@@ -372,6 +373,7 @@ func downloadFailure(part string, err error) error {
 }
 
 func (u *HTTPUpdater) downloadVerified(ctx context.Context, info *daemon.UpdateInfo) ([]byte, error) {
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_DOWNLOADING)
 	binaryBytes, err := u.fetchBytes(ctx, info.URL, maxComponentBytes)
 	if err != nil {
 		return nil, downloadFailure("binary", err)
@@ -387,6 +389,7 @@ func (u *HTTPUpdater) downloadVerified(ctx context.Context, info *daemon.UpdateI
 	if actualHex := hex.EncodeToString(actualHash[:]); actualHex != info.SHA256 {
 		return nil, fmt.Errorf("%w: got %s, want %s", daemon.ErrUpdateChecksum, actualHex, info.SHA256)
 	}
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_VERIFIED)
 	return binaryBytes, nil
 }
 

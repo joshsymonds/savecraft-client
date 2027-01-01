@@ -77,6 +77,7 @@ func (d *Daemon) StorePendingUpdate(result *CheckResult) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pendingUpdate = result
+	d.checked(result, nil)
 }
 
 func (d *Daemon) componentFailure(ctx context.Context, version, message string, err error) {
@@ -120,6 +121,7 @@ func (d *Daemon) checkSelfUpdate(ctx context.Context) {
 }
 
 func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResult, error) {
+	d.checking()
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	var result *CheckResult
 	var err error
@@ -131,6 +133,7 @@ func (d *Daemon) checkedRelease(ctx context.Context, target string) (*CheckResul
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("check release: %w", ctx.Err())
 	}
+	d.checked(result, err)
 	if failure, ok := errors.AsType[*TrayCheckError](err); ok {
 		if d.cfg.TrayBinaryPath == "" {
 			return result, nil
@@ -366,13 +369,13 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 		failures = append(failures, fmt.Errorf("%s: %w", component, err))
 	}
 	if result.Daemon != nil {
-		if err := d.updater.Apply(ctx, result.Daemon, d.cfg.BinaryPath); err != nil {
+		if err := d.applyObserved(ctx, result.Daemon, d.cfg.BinaryPath, false); err != nil {
 			failed.Daemon = result.Daemon
 			record("daemon", err)
 		}
 	}
 	if result.Tray != nil && d.cfg.TrayBinaryPath != "" {
-		if err := d.updater.Apply(ctx, result.Tray, d.cfg.TrayBinaryPath); err != nil {
+		if err := d.applyObserved(ctx, result.Tray, d.cfg.TrayBinaryPath, true); err != nil {
 			failed.Tray = result.Tray
 			record(trayComponent, err)
 		}
@@ -380,9 +383,16 @@ func (d *Daemon) installComponents(ctx context.Context, result *CheckResult) err
 	restarting := result.Daemon != nil && failed.Daemon == nil
 	if restarting {
 		d.prepareHandoff(result, failed.Tray)
+		d.health.observe(&d.health.daemon, release, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_RESTARTING, 0)
 		if err := d.restartFunc(d.cfg.BinaryPath, d.cfg.TrayBinaryPath); err != nil {
 			failed.Daemon = result.Daemon
 			restarting = false
+			d.health.observe(
+				&d.health.daemon,
+				release,
+				pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,
+				pb.HealthCategory_HEALTH_CATEGORY_UPDATE_RESTART,
+			)
 			record("restart", err)
 		}
 	}
@@ -477,6 +487,12 @@ func (d *Daemon) RestoreUpdates(ctx context.Context, recovery UpdateRecovery, er
 		d.updateFailure = "tray failed"
 	}
 	if err != nil {
+		d.health.observe(
+			&d.health.daemon,
+			recovery.DaemonVersion,
+			pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_FAILED,
+			pb.HealthCategory_HEALTH_CATEGORY_UPDATE_RESTART,
+		)
 		d.retryVersion = recovery.DaemonVersion
 		d.retryAfter = time.Now().Add(autoApplyGracePeriod)
 		d.updateFailure = startupFailure

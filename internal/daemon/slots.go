@@ -60,6 +60,7 @@ func (queue *fileQueue) mergeInventory(batch *scanBatch) []fileJob {
 	jobs := batch.jobs
 	for i, job := range jobs {
 		if prior, ok := queue.jobs[job.key()]; ok {
+			jobs[i].entered = prior.entered
 			jobs[i].quiet = job.quiet && prior.quiet
 			queue.order.Remove(prior.position)
 			delete(queue.jobs, job.key())

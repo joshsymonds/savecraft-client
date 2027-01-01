@@ -49,7 +49,8 @@ type Manager struct {
 	mu            sync.Mutex
 	// Writers hold mu for the transaction and viewMu only to publish
 	// manifest or active changes. Readers never wait for a download.
-	viewMu sync.RWMutex
+	viewMu   sync.RWMutex
+	releases Releases
 }
 
 // ManagerOption configures a Manager.
@@ -595,6 +596,7 @@ func (m *Manager) setActive(id string, info *PluginInfo) {
 	delete(m.migrations, id)
 	m.viewMu.Lock()
 	defer m.viewMu.Unlock()
+	m.releases.publish(id, info)
 	if info == nil {
 		delete(m.active, id)
 	} else {
@@ -658,7 +660,7 @@ func (m *Manager) restore(ctx context.Context, id string, cached generation) err
 		return fmt.Errorf("cached plugin %s does not match its signed manifest", id)
 	}
 	// Only restore input selection, never discovery paths or download URLs.
-	info := PluginInfo{GameID: id, Version: entry.Version, SHA256: entry.SHA256,
+	info := PluginInfo{restored: true, GameID: id, Version: entry.Version, SHA256: entry.SHA256,
 		Unit: entry.Unit, Members: entry.Members, ExcludeDirs: entry.ExcludeDirs}
 	return m.activate(ctx, id, info, cached, nil)
 }

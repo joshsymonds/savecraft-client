@@ -54,6 +54,7 @@ type Frame struct {
 // in-process with exponential backoff until it succeeds or the client is
 // stopped — it never surfaces as a fatal error to the caller.
 type Client struct {
+	observe   func(DialEvent)
 	serverURL string
 	token     string
 	log       *slog.Logger
@@ -74,6 +75,19 @@ type Client struct {
 	dialTimeout   time.Duration
 	writeTimeout  time.Duration
 }
+
+// DialEvent exposes only attempt boundaries on the authenticated socket.
+type DialEvent int
+
+// Dials report a retry at the start and exactly one outcome unless canceled.
+const (
+	DialRetry DialEvent = iota
+	DialFailed
+	DialConnected
+)
+
+// ObserveDials registers a nonblocking observer before Start.
+func (c *Client) ObserveDials(fn func(DialEvent)) { c.observe = fn }
 
 // New creates a WebSocket Client targeting the given server URL.
 func New(serverURL, token string, opts ...Option) *Client {
@@ -162,8 +176,14 @@ func (c *Client) connectLoop(ctx context.Context) {
 			return
 		}
 
+		if delay > 0 && c.observe != nil {
+			c.observe(DialRetry)
+		}
 		conn := c.dial(ctx)
 		if conn == nil {
+			if c.observe != nil && ctx.Err() == nil {
+				c.observe(DialFailed)
+			}
 			c.log.WarnContext(ctx, "websocket dial failed, retrying",
 				slog.Duration("delay", delay))
 			delay = nextDelay(delay, c.reconnectBase, c.reconnectMax)
@@ -176,6 +196,9 @@ func (c *Client) connectLoop(ctx context.Context) {
 		session := c.session
 		c.mu.Unlock()
 		c.log.InfoContext(ctx, "websocket connected")
+		if c.observe != nil {
+			c.observe(DialConnected)
+		}
 		c.signalConnected()
 
 		c.serveConn(ctx, conn, session)

@@ -383,7 +383,7 @@ func TestPluginBatchRetiresScansAtPublication(t *testing.T) {
 	finish := map[string]func(){}
 	ws.isConnected = true
 	for id := range d.cfg.Games {
-		scan := d.beginScan(id, id, false)
+		scan := d.beginScan(id, id)
 		runner := &blockingRunner{
 			started: make(chan struct{}),
 			release: make(chan struct{}),
@@ -869,7 +869,7 @@ func TestPluginPromotionAllowsReceiptsAndHeartbeats(t *testing.T) {
 		f.event(t)
 		ack := ackBytes(t, f.push(t, 0))
 		d := f.d
-		scan := d.beginScan("other", "old.sav", false)
+		scan := d.beginScan("other", "old.sav")
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go func() { _ = d.eventLoop(ctx) }()

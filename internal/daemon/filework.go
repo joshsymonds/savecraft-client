@@ -19,6 +19,7 @@ import (
 const maxUnscanned = 256
 
 type fileJob struct {
+	entered    time.Time
 	game, path string
 	position   *list.Element
 	modified   time.Time
@@ -125,6 +126,9 @@ func (d *Daemon) queueFile(ctx context.Context, job fileJob, retry *pendingSave)
 }
 
 func (queue *fileQueue) appendJob(job fileJob) {
+	if job.entered.IsZero() {
+		job.entered = time.Now()
+	}
 	job.position = queue.order.PushBack(job.key())
 	queue.jobs[job.key()] = job
 }
@@ -180,7 +184,8 @@ func (d *Daemon) processFile(ctx context.Context, job fileJob) {
 		d.dispatchDirectoryUnit(ctx, job, paths)
 		return
 	}
-	d.parseAndPush(ctx, job.game, job.path, filepath.Base(job.path), nil, job.quiet, job.generation)
+	scan := d.beginWork(job.game, job.path, false, job.entered)
+	d.parseScan(ctx, scan, filepath.Base(job.path), nil, job.quiet, job.generation)
 }
 
 // Filesystem calls on a stalled volume can outlive shutdown. The worker
@@ -227,16 +232,20 @@ func (d *Daemon) checkRootResolution(root string) error {
 
 // Retry transient sharing violations without requiring another write.
 // Exhaustion passes to the bounded delivery retry schedule.
-func retryRead(ctx context.Context, read func() error) error {
+func (d *Daemon) retryRead(ctx context.Context, read func() error) error {
 	const retryDelay = 50 * time.Millisecond
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return fmt.Errorf("read canceled: %w", ctx.Err())
 		}
+		if attempt > 0 {
+			d.health.retry(pb.HealthCategory_HEALTH_CATEGORY_READ)
+		}
 		err := read()
 		if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, errArchiveSize) || attempt == 2 {
 			return err
 		}
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_READ)
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("read canceled: %w", ctx.Err())

@@ -90,7 +90,7 @@ func TestDiagnosticsWatchAndUpload(t *testing.T) {
 	d.scanError(ctx, &scanBatch{id: "d2r"}, probe)
 	d.dropWatch(ctx, "/CANARY")
 	d.watchFailure(ctx, probe)
-	scan := d.beginScan("d2r", "/CANARY", false)
+	scan := d.beginScan("d2r", "/CANARY")
 	d.readFailure(ctx, scan, probe)
 	d.endScan(scan)
 	ws.failNextSend = probe

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 )
 
 const (
@@ -32,7 +34,7 @@ func (d *Daemon) readPlain(ctx context.Context, path string) ([]byte, error) {
 		return nil, fmt.Errorf("read canceled: %w", err)
 	}
 	data := make([]byte, info.Size())
-	err = retryRead(ctx, func() error { return d.fs.ReadSave(ctx, path, data, d.resolvedAllowed) })
+	err = d.retryRead(ctx, func() error { return d.fs.ReadSave(ctx, path, data, d.resolvedAllowed) })
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +44,7 @@ func (d *Daemon) readPlain(ctx context.Context, path string) ([]byte, error) {
 // Failure before dispatch must participate in the same retry lifecycle as
 // failure during a member read. Only retire a genuinely missing root.
 func (d *Daemon) jobFailure(ctx context.Context, job fileJob, err error) {
-	scan := d.beginScan(job.game, job.path, job.directory)
+	scan := d.beginWork(job.game, job.path, job.directory, job.entered)
 	defer d.endScan(scan)
 	if scan.generation != job.generation {
 		return
@@ -69,6 +71,7 @@ func (d *Daemon) failedRead(ctx context.Context, scan *saveScan, err error) {
 		return
 	}
 	if problem := inputProblem(err); problem != "" {
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_READ)
 		if !d.parkSizeFailure(scan, problem) {
 			return
 		}

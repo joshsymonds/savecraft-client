@@ -32,6 +32,7 @@ type monitorState struct {
 	problem                    string
 	loss                       uint64
 	dirty                      bool
+	fallback                   bool // readable inventory relying on periodic sweeps
 }
 
 func (d *Daemon) admits(cfg GameConfig, name string) bool {
@@ -106,6 +107,9 @@ func (d *Daemon) beginInventory(ctx context.Context, id string, req scanRequest)
 	if req.reset {
 		d.resetPendingLocked(id)
 	}
+	if last.failed > 0 || last.dirty {
+		d.health.retry(pb.HealthCategory_HEALTH_CATEGORY_WATCH)
+	}
 	prev := maps.Clone(last.stamps)
 	// Keep monitoring locally until confirmation. Report the fresh inventory
 	// on the first authorized rescan, even when that rescan is quiet.
@@ -115,18 +119,23 @@ func (d *Daemon) beginInventory(ctx context.Context, id string, req scanRequest)
 		loss: last.loss, path: req.cfg.SavePath, stamps: make(map[string][32]byte),
 		pendingReport: reportFiles && d.deliveryBlocked(req.session),
 	}
-	old := make(map[string]bool)
-	for root, owner := range d.watchedDirs {
-		if owner[id] {
-			old[root] = true
-		}
-	}
+	old := d.watchedRootsLocked(id)
 	return &scanBatch{
 		id: id, cfg: req.cfg, previous: prev, old: old, registered: make(map[string]bool),
 		state: state, sequence: d.sequence, reportFiles: reportFiles,
 		skipped: make(map[string]time.Time),
 		quiet:   req.quiet && (known || len(old) > 0), incremental: req.poll && !last.dirty,
 	}, last
+}
+
+func (d *Daemon) watchedRootsLocked(id string) map[string]bool {
+	old := make(map[string]bool)
+	for root, owner := range d.watchedDirs {
+		if owner[id] {
+			old[root] = true
+		}
+	}
+	return old
 }
 
 func (d *Daemon) scanManifest(
@@ -165,6 +174,7 @@ type scanBatch struct {
 }
 
 func (d *Daemon) scanError(ctx context.Context, batch *scanBatch, err error) {
+	d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_WATCH)
 	batch.state.failed++
 	d.log.WarnContext(
 		ctx,
@@ -220,6 +230,8 @@ func (d *Daemon) scanRoot(ctx context.Context, batch *scanBatch, root string) {
 	if watchErr == nil {
 		batch.registered[root] = true
 		batch.state.monitored += len(batch.names) - before
+	} else {
+		batch.state.fallback = true
 	}
 }
 
@@ -514,6 +526,7 @@ func (d *Daemon) coverageResult(id string, result configGameResult) configGameRe
 }
 
 func (d *Daemon) watchFailure(ctx context.Context, err error) {
+	d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_WATCH)
 	d.log.WarnContext(ctx, "watch events lost, reconciliation scheduled", slog.Any("error", err))
 	d.mu.Lock()
 	changed := map[string]monitorState{}

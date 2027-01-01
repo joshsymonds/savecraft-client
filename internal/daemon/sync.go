@@ -32,6 +32,10 @@ const (
 // A scan is also a cancellation token. Removal, reload, reconnect and a
 // subsequent observation of this path can invalidate it during IO or WASM.
 type saveScan struct {
+	entered                 time.Time
+	uploadRetry             pb.HealthCategory
+	parseRetry, readRetried bool
+
 	session      uint64
 	modified     time.Time
 	order        uint64
@@ -55,6 +59,7 @@ type pendingSave struct {
 	scan      *saveScan
 	candidate *sectionHashCache
 	id        string
+	admitted  bool // passed the final session and ownership checks before Send
 	millis    int64
 	problem   string
 	due       time.Time // ACK deadline or next retry. Zero parks this input.
@@ -80,7 +85,14 @@ func (d *Daemon) socketSession() uint64 {
 	return 0
 }
 
-func (d *Daemon) beginScan(gameID, path string, directory bool) *saveScan {
+func (d *Daemon) beginScan(gameID, path string) *saveScan {
+	return d.beginWork(gameID, path, false, time.Now())
+}
+
+func (d *Daemon) beginWork(gameID, path string, directory bool, entered time.Time) *saveScan {
+	if entered.IsZero() {
+		entered = time.Now()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.sequence++
@@ -91,6 +103,12 @@ func (d *Daemon) beginScan(gameID, path string, directory bool) *saveScan {
 		path:       path,
 		directory:  directory,
 		generation: d.pluginGenerations[gameID],
+	}
+	scan.entered = entered
+	if p := d.pending[scan.key()]; p != nil && p.readRetry != nil {
+		scan.entered = p.readRetry.entered
+		scan.readRetried = true
+		d.health.retry(pb.HealthCategory_HEALTH_CATEGORY_READ)
 	}
 	d.scans[scan.key()] = scan
 	return scan
@@ -239,6 +257,10 @@ func (d *Daemon) replacePending(scan *saveScan, pending *pendingSave) bool {
 		}
 	}
 	if same {
+		scan.entered = pending.scan.entered
+		scan.uploadRetry = pending.scan.uploadRetry
+		scan.parseRetry = pending.scan.parseRetry
+		scan.readRetried = pending.scan.readRetried || scan.readRetried
 		scan.retries = pending.scan.retries
 		scan.parseRetries = pending.scan.parseRetries
 	}
@@ -276,7 +298,9 @@ func (d *Daemon) endAttempt(pending *pendingSave, due time.Time) {
 	}
 }
 
-func (d *Daemon) scheduleRetry(pending *pendingSave) {
+func (d *Daemon) scheduleRetry(pending *pendingSave, reason pb.HealthCategory) {
+	d.health.failure(reason)
+	pending.scan.uploadRetry = reason
 	d.endAttempt(pending, d.retryDeadline(&pending.scan.retries))
 }
 
@@ -295,7 +319,10 @@ func (d *Daemon) failedScan(scan *saveScan) {
 		pending = &pendingSave{scan: scan}
 		d.pending[path] = pending
 	}
-	if !scan.hasInput {
+	if scan.hasInput {
+		scan.parseRetry = true
+	} else {
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_READ)
 		// Keep the owning scan and its receipt eligible until a verified
 		// read proves the input changed. A replacement may itself be locked.
 		previous := pending.readRetry
@@ -335,6 +362,9 @@ func (d *Daemon) resetPendingLocked(gameID string) {
 		} else {
 			delete(d.lastPushedSectionHashes, path)
 		}
+		if pending.id != "" && pending.admitted {
+			pending.scan.uploadRetry = pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_TRANSPORT
+		}
 		delete(d.attempts, pending.id)
 		pending.id = ""
 		pending.problem = ""
@@ -372,7 +402,7 @@ func (d *Daemon) dueSaves() []*pendingSave {
 			}
 			if !deadline.After(now) {
 				// A timeout is ambiguous, including after a server commit.
-				d.scheduleRetry(pending)
+				d.scheduleRetry(pending, pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_TIMEOUT)
 			}
 		}
 		if pending.due.IsZero() || pending.due.After(now) {
@@ -418,10 +448,11 @@ func (d *Daemon) retrySave(ctx context.Context, pending *pendingSave) {
 	if info.Unit != unitDirectory {
 		d.mu.Lock()
 		if d.pending[scan.key()] == pending {
+			d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_PLUGIN)
 			if pending.candidate == nil || pending.readRetry != nil {
 				pending.due = d.retryDeadline(&scan.parseRetries)
 			} else {
-				d.scheduleRetry(pending)
+				d.endAttempt(pending, d.retryDeadline(&scan.retries))
 			}
 		}
 		d.mu.Unlock()
@@ -618,8 +649,8 @@ func (d *Daemon) sendDeliveryFrame(
 	current func() bool,
 ) error {
 	d.mu.Lock()
-	if d.publishing == gameID || !current() || d.deliveryBlocked(session) || session != d.socketSession() ||
-		ctx.Err() != nil {
+	if d.publishing == gameID || d.deliveryBlocked(session) || session != d.socketSession() ||
+		ctx.Err() != nil || !current() {
 		d.mu.Unlock()
 		return errors.New("save scan retired")
 	}
@@ -686,18 +717,35 @@ func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHa
 	if err == nil {
 		err = d.compressAndSend(data, func(frame []byte) error {
 			return d.sendDeliveryFrame(ctx, scan.gameID, scan.session, frame, func() bool {
-				return d.current(scan) && d.attempts[id] == pending
+				return d.admitPush(pending)
 			})
 		})
 	}
 	if err != nil {
 		d.mu.Lock()
 		if d.attempts[id] == pending {
-			d.scheduleRetry(pending)
+			if pending.admitted {
+				d.scheduleRetry(pending, pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_TRANSPORT)
+			} else {
+				d.endAttempt(pending, d.retryDeadline(&pending.scan.retries))
+			}
 		}
 		d.mu.Unlock()
 		d.log.WarnContext(ctx, "save write failed", slog.Any("error", err))
 	}
+}
+
+// admitPush runs under the delivery lock just before writing a frame.
+func (d *Daemon) admitPush(pending *pendingSave) bool {
+	scan := pending.scan
+	if !d.current(scan) || d.attempts[pending.id] != pending {
+		return false
+	}
+	pending.admitted = true
+	if scan.uploadRetry != 0 {
+		d.health.retry(scan.uploadRetry)
+	}
+	return true
 }
 
 // A legacy receipt cannot identify an attempt. Leave it outstanding for
@@ -713,6 +761,19 @@ func (d *Daemon) matchResult(result *pb.PushSaveResult) *pendingSave {
 		return nil
 	}
 	return pending
+}
+
+func (d *Daemon) confirmUploadLocked(pending *pendingSave) {
+	path := pending.scan.key()
+	d.health.confirmedUpload()
+	pending.scan.uncertain = false
+	d.forgetRevision(path)
+	d.lastPushedSectionHashes[path] = pending.candidate
+	d.endAttempt(pending, time.Time{})
+	pending.candidate = nil
+	if pending.readRetry == nil {
+		delete(d.pending, path)
+	}
 }
 
 func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveResult) {
@@ -731,26 +792,20 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 	case pb.PushSaveError_PUSH_SAVE_ERROR_UNSPECIFIED:
 		switch {
 		case strings.TrimSpace(result.SaveUuid) == "":
-			d.scheduleRetry(pending)
+			d.scheduleRetry(pending, pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_RETRYABLE)
 		case !result.SnapshotTimestamp.IsValid() || result.SnapshotTimestamp.AsTime().UnixMilli() != pending.millis:
 			d.mu.Unlock()
 			return
 		default:
-			pending.scan.uncertain = false
-			d.forgetRevision(path)
-			d.lastPushedSectionHashes[path] = pending.candidate
-			d.endAttempt(pending, time.Time{})
-			pending.candidate = nil
-			if pending.readRetry == nil {
-				delete(d.pending, path)
-			}
+			d.confirmUploadLocked(pending)
 		}
 	case pb.PushSaveError_PUSH_SAVE_ERROR_RETRYABLE:
 		// Only this attempt was rejected. An earlier attempt may have
 		// committed, and a newer snapshot may now occupy the save.
 		// Keep the owning input's timestamp across the entire retry window.
-		d.scheduleRetry(pending)
+		d.scheduleRetry(pending, pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_RETRYABLE)
 	case pb.PushSaveError_PUSH_SAVE_ERROR_GAME_REMOVED:
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_REJECTED)
 		game := pending.scan.gameID
 		_, ok := d.cfg.Games[game]
 		d.invalidateGame(game)
@@ -765,6 +820,7 @@ func (d *Daemon) handlePushSaveResult(ctx context.Context, result *pb.PushSaveRe
 		return
 	default:
 		d.endAttempt(pending, time.Time{})
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_REJECTED)
 		pending.rejected = true
 		pending.problem = "check plugin output and save size"
 		if result.Error == pb.PushSaveError_PUSH_SAVE_ERROR_SAVE_REMOVED {

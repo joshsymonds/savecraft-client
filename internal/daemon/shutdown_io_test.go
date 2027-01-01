@@ -118,7 +118,7 @@ func TestNoLateStatusAfterParseTimeout(t *testing.T) {
 	f := newSyncFixture("d2r")
 	runner := &timedOutRunner{}
 	f.d.runner = runner
-	scan := f.d.beginScan(f.game, f.path, false)
+	scan := f.d.beginScan(f.game, f.path)
 	defer f.d.endScan(scan)
 	f.d.runScan(t.Context(), scan, filepath.Base(f.path), nil, false)
 	// The scan is still current until its caller retires it.

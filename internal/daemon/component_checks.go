@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"time"
 
@@ -10,23 +9,15 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
-const (
-	maxUpdateVersionBytes = 32
-	maxUpdateTargets      = 8
-)
-
-var updateVersionPattern = regexp.MustCompile(`^[0-9]{1,18}(\.[0-9]{1,18})*$`)
+const maxUpdateTargets = 8
 
 // ValidUpdateVersion bounds the immutable path segment. Only a staging
 // build can accept staging notices. The running version is compiled in.
 func ValidUpdateVersion(current, target string) bool {
-	if len(target) > maxUpdateVersionBytes {
-		return false
-	}
 	if version.StagingRun(current) != 0 {
 		return version.StagingRun(target) != 0
 	}
-	return updateVersionPattern.MatchString(target)
+	return version.Public(target)
 }
 
 type updateAttempt struct {

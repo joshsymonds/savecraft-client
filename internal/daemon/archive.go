@@ -133,7 +133,7 @@ func (d *Daemon) tarFromDirUnitMembers(
 		}
 		data := buf[len(buf):end:end]
 		path := filepath.Join(dir, filepath.FromSlash(member.rel))
-		if err := retryRead(
+		if err := d.retryRead(
 			ctx,
 			func() error { return d.fs.ReadSave(ctx, path, data, d.resolvedAllowed) },
 		); err != nil {
@@ -158,7 +158,7 @@ func (d *Daemon) dispatchDirectoryUnit(ctx context.Context, job fileJob, paths [
 	if excluded {
 		return
 	}
-	scan := d.beginScan(gameID, dir, true)
+	scan := d.beginWork(gameID, dir, true, job.entered)
 	defer d.endScan(scan)
 	if scan.generation != job.generation {
 		return
@@ -213,7 +213,7 @@ func (d *Daemon) dispatchDirectoryUnit(ctx context.Context, job fileJob, paths [
 
 func (d *Daemon) readDirectoryUnit(ctx context.Context, dir string, paths []string) ([]byte, [32]byte, error) {
 	var members []dirUnitMember
-	err := retryRead(ctx, func() error {
+	err := d.retryRead(ctx, func() error {
 		var planErr error
 		members, planErr = d.planDirectoryUnitMembers(ctx, dir, paths)
 		if planErr == nil && len(members) != len(paths) {

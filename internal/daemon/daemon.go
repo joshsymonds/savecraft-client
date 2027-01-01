@@ -128,7 +128,8 @@ const (
 
 // Config holds all daemon configuration.
 type Config struct {
-	ConfigDir      string `json:"-"`
+	Health         *ProcessHealth `json:"-"`
+	ConfigDir      string         `json:"-"`
 	ServerURL      string
 	AuthToken      string `json:"-"`
 	SourceID       string
@@ -253,17 +254,21 @@ type LinkCallbacks struct {
 
 // Daemon coordinates file watching, plugin execution, and server communication.
 type Daemon struct {
-	compressionMu sync.Mutex
-	compressor    *gzip.Writer
-	compressed    bytes.Buffer
-	cfg           Config
-	fs            FS
-	watcher       Watcher
-	runner        Runner
-	ws            WSClient
-	plugins       PluginManager
-	updater       Updater
-	log           *slog.Logger
+	compressionMu  sync.Mutex
+	deliveryFrames frameCompressor
+	controlFrames  frameCompressor
+	controlMu      sync.Mutex
+	health         *ProcessHealth
+	observesDials  bool
+	trayProbe      chan struct{}
+	cfg            Config
+	fs             FS
+	watcher        Watcher
+	runner         Runner
+	ws             WSClient
+	plugins        PluginManager
+	updater        Updater
+	log            *slog.Logger
 
 	// exitFunc is called after a successful self-update to terminate
 	// the daemon loop via its shutdown callback.
@@ -479,7 +484,13 @@ func New(
 		cfg.ConfigDir = defaultConfigDir()
 	}
 	pluginContexts, stopPlugins := newPluginUpdateContexts()
+	health := cfg.Health
+	if health == nil {
+		health = NewProcessHealth()
+	}
 	return &Daemon{
+		health:                  health,
+		trayProbe:               make(chan struct{}, 1),
 		pluginContexts:          pluginContexts,
 		stopPlugins:             stopPlugins,
 		pluginGate:              make(chan struct{}, 1),
@@ -767,7 +778,7 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 	// server unreachable) is retried in-process and never fatal. The daemon
 	// announces online — and re-announces — whenever a connection is
 	// established, via the Connected() signal in the event loop below.
-	d.ws.Start(ctx)
+	d.startSocket(ctx)
 	defer func() {
 		if closeErr := d.ws.Close(); closeErr != nil && runErr == nil {
 			runErr = fmt.Errorf("ws close: %w", closeErr)
@@ -787,11 +798,11 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 
 type eventLoopState struct {
 	*Daemon
-	failures                     <-chan error
-	updateTicker                 *time.Ticker
-	updateCh, selfUpdateCh       <-chan time.Time
-	retryTicker, heartbeatTicker *time.Ticker
-	announced                    uint64
+	failures               <-chan error
+	updateTicker           *time.Ticker
+	updateCh, selfUpdateCh <-chan time.Time
+	retryTicker            *time.Ticker
+	announced              uint64
 }
 
 func (d *Daemon) eventLoop(ctx context.Context) error {
@@ -821,8 +832,8 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 	}
 	loop.retryTicker = time.NewTicker(time.Second)
 	defer loop.retryTicker.Stop()
-	loop.heartbeatTicker = time.NewTicker(heartbeatInterval)
-	defer loop.heartbeatTicker.Stop()
+	go d.heartbeat(ctx)
+	d.startTrayProbe(ctx)
 
 	loop.dispatch(ctx, d.pluginQueue)
 	<-d.pluginQueue.done
@@ -854,8 +865,6 @@ func (d *eventLoopState) dispatch(ctx context.Context, plugins *pluginQueue) {
 			d.checkOwnTray(ctx, true)
 		case <-d.retryTicker.C:
 			d.retrySaves(ctx)
-		case <-d.heartbeatTicker.C:
-			d.sendHeartbeat(ctx)
 		case <-d.pluginUpdateResetCh:
 			d.updateTicker.Reset(pluginUpdateInterval)
 		case <-d.ws.Connected():
@@ -907,6 +916,10 @@ func (d *eventLoopState) receive(ctx context.Context, frame wsconn.Frame) {
 // announceOnline sends the sourceOnline event and full game state.
 // Called on initial connect and after each reconnect.
 func (d *Daemon) announceOnline(ctx context.Context) {
+	if !d.observesDials {
+		d.health.connection(wsconn.DialConnected)
+	}
+	d.health.authenticated()
 	reconnect := d.hasAnnounced
 	d.retirePaths()
 	session := d.socketSession()
@@ -996,7 +1009,11 @@ func (d *Daemon) loadPlugin(ctx context.Context, gameID string, allowRetained bo
 		return true
 	}
 	d.log.DebugContext(ctx, "ensuring plugin ready", slog.String("game_id", gameID))
+	if d.needsPluginRetry(gameID) {
+		d.health.retry(pb.HealthCategory_HEALTH_CATEGORY_PLUGIN)
+	}
 	if ensureErr := d.plugins.EnsurePlugin(ctx, gameID); ensureErr != nil {
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_PLUGIN)
 		d.log.ErrorContext(
 			ctx,
 			pluginDownloadFailedMessage,
@@ -1253,7 +1270,18 @@ func (d *Daemon) parseAndPush(
 	ctx context.Context, gameID, fullPath, fileName string,
 	preloadedData []byte, quiet bool, expected ...uint64,
 ) {
-	scan := d.beginScan(gameID, fullPath, false)
+	d.parseScan(ctx, d.beginScan(gameID, fullPath), fileName, preloadedData, quiet, expected...)
+}
+
+func (d *Daemon) parseScan(
+	ctx context.Context,
+	scan *saveScan,
+	fileName string,
+	preloadedData []byte,
+	quiet bool,
+	expected ...uint64,
+) {
+	gameID, fullPath := scan.gameID, scan.path
 	if preloadedData != nil {
 		if info, err := d.fs.Stat(fullPath); err == nil {
 			scan.modified = info.ModTime()
@@ -1308,6 +1336,23 @@ type swappableRunner interface {
 	RunIfCurrent(context.Context, string, string, []byte, func(string), func() bool) (*GameState, error)
 }
 
+func (d *Daemon) recordParseFailure(scan *saveScan, err error) {
+	key := scan.key()
+	d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_PARSE)
+	if errors.Is(err, errTooManySections) || errors.Is(err, errDataTooLarge) ||
+		errors.Is(err, ErrPluginResultTooLarge) {
+		d.mu.Lock()
+		if d.current(scan) {
+			d.forgetPending(key)
+			delete(d.lastPushedSectionHashes, key)
+			d.pending[key] = &pendingSave{scan: scan, problem: err.Error(), rejected: true}
+		}
+		d.mu.Unlock()
+	} else {
+		d.failedScan(scan)
+	}
+}
+
 func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, saveBytes []byte, quiet bool) {
 	gameID, key := scan.gameID, scan.key()
 	ctx = context.WithValue(ctx, commandSession{}, scan.session)
@@ -1339,6 +1384,9 @@ func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, s
 	}
 	var state *GameState
 	var err error
+	if scan.parseRetry && current() {
+		d.health.retry(pb.HealthCategory_HEALTH_CATEGORY_PARSE)
+	}
 	if runner, ok := d.runner.(swappableRunner); ok {
 		state, err = runner.RunIfCurrent(ctx, gameID, fileName, saveBytes, onStatus, current)
 	} else {
@@ -1358,18 +1406,7 @@ func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, s
 		cache, push, err = d.buildSnapshot(scan, state)
 	}
 	if err != nil {
-		if errors.Is(err, errTooManySections) || errors.Is(err, errDataTooLarge) ||
-			errors.Is(err, ErrPluginResultTooLarge) {
-			d.mu.Lock()
-			if d.current(scan) {
-				d.forgetPending(key)
-				delete(d.lastPushedSectionHashes, key)
-				d.pending[key] = &pendingSave{scan: scan, problem: err.Error(), rejected: true}
-			}
-			d.mu.Unlock()
-		} else {
-			d.failedScan(scan)
-		}
+		d.recordParseFailure(scan, err)
 		d.handleParseFailure(ctx, scan, fileName, err)
 		return
 	}
@@ -1378,6 +1415,7 @@ func (d *Daemon) runScan(ctx context.Context, scan *saveScan, fileName string, s
 		d.mu.Unlock()
 		return
 	}
+	scan.parseRetry = false
 	delete(d.parseFailures, key)
 	identity := d.resolveIdentity(key, state.Identity)
 	cache.saveName = identity.SaveName
@@ -1564,6 +1602,7 @@ func (d *Daemon) handlePluginAvailable(ctx context.Context, msg *pb.PluginAvaila
 	txn, published := d.pluginTransaction(ctx)
 	activated, err := d.plugins.ActivateAvailable(txn, msg.GameId, msg.Version)
 	if err != nil {
+		d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_PLUGIN)
 		d.log.ErrorContext(ctx, "failed to download plugin",
 			slog.String("game_id", msg.GameId),
 			slog.Any("error", err),
@@ -1687,19 +1726,13 @@ func (d *Daemon) sendShutdown(ctx context.Context) {
 	}}})
 }
 
-func (d *Daemon) sendHeartbeat(ctx context.Context) {
-	d.sendMessage(
-		ctx,
-		&pb.Message{Payload: &pb.Message_SourceHeartbeat{SourceHeartbeat: &pb.SourceHeartbeat{}}},
-	)
-	d.maybeRefreshLinkCode(ctx)
-}
-
 // refreshThreshold is how close to expiry we refresh the link code.
 const refreshThreshold = 2 * time.Minute
 
 func (d *Daemon) maybeRefreshLinkCode(ctx context.Context) {
-	d.mu.RLock()
+	if !d.mu.TryRLock() {
+		return
+	}
 	linked := d.linked
 	expiry := d.linkExpiry
 	d.mu.RUnlock()
@@ -2063,7 +2096,7 @@ func (d *Daemon) sendMessageReturningError(ctx context.Context, msg *pb.Message)
 		return fmt.Errorf("marshal proto message: %w", err)
 	}
 	if session, ok := ctx.Value(commandSession{}).(uint64); ok {
-		return d.compressAndSend(data, func(frame []byte) error { return d.sendSession(session, frame) })
+		return d.sendControl(data, func(frame []byte) error { return d.sendSession(session, frame) })
 	}
 	return d.sendCompressed(data)
 }
@@ -2099,14 +2132,29 @@ func (d *Daemon) withSession(session uint64, commit func()) bool {
 
 // sendCompressed gzip-compresses data and sends it over the WebSocket.
 func (d *Daemon) sendCompressed(data []byte) error {
-	return d.compressAndSend(data, d.ws.Send)
+	return d.sendControl(data, d.ws.Send)
+}
+
+// A slow delivery must not hold the heartbeat or update stream. Both
+// streams retain their buffers until the synchronous socket write returns.
+type frameCompressor struct {
+	compressor *gzip.Writer
+	compressed bytes.Buffer
+}
+
+func (d *Daemon) sendControl(data []byte, send func([]byte) error) error {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	return d.controlFrames.send(data, send)
 }
 
 func (d *Daemon) compressAndSend(data []byte, send func([]byte) error) error {
-	// A single reusable stream per daemon. Send consumes the frame
-	// synchronously. Keep ownership until the write returns, including errors.
 	d.compressionMu.Lock()
 	defer d.compressionMu.Unlock()
+	return d.deliveryFrames.send(data, send)
+}
+
+func (d *frameCompressor) send(data []byte, send func([]byte) error) error {
 	buf := &d.compressed
 	buf.Reset()
 	if d.compressor == nil {
