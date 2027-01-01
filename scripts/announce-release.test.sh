@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Local git and a recording curl stand-in. No Discord or GitHub traffic.
 set -euo pipefail
+# Pre-push can point Git at the invoking worktree even after cd. Keep
+# fixture commits, tags and configuration inside the temporary repositories.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
 script=$(cd "$(dirname "$0")" && pwd)/announce-release.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
