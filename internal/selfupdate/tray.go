@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
+	pb "github.com/joshsymonds/savecraft-client/internal/proto/savecraft/v1"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/version"
 )
@@ -172,6 +173,7 @@ func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, 
 	if err != nil {
 		return fmt.Errorf("%w: stage tray: %w", daemon.ErrUpdateStorage, err)
 	}
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_STAGED)
 	next := releaseFloor(info)
 	inFlight := prior
 	inFlight.Pending = &next
@@ -179,6 +181,7 @@ func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, 
 		cleanupTempFiles(staged)
 		return err
 	}
+	daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_INSTALLING)
 	if u.activateTray == nil {
 		if err = publish(staged, u.trayPath); err != nil {
 			err = fmt.Errorf("%w: publish tray: %w", daemon.ErrUpdateStorage, err)
@@ -187,6 +190,9 @@ func (u *HTTPUpdater) installTray(ctx context.Context, info *daemon.UpdateInfo, 
 		err = u.activateTray(ctx, u.trayPath)
 	}
 	if err != nil {
+		if errors.Is(err, errRolledBack) {
+			daemon.ObserveUpdateStage(ctx, pb.HealthUpdateStage_HEALTH_UPDATE_STAGE_ROLLED_BACK)
+		}
 		published, inspectErr := updatefile.TrayPublished(u.trayPath)
 		if errors.Is(err, errRolledBack) || (inspectErr == nil && !published) {
 			// Either the child never published or it restored the old image.

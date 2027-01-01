@@ -11,6 +11,7 @@ import (
 // reportPluginFailures uses the existing per-game event as well as a
 // summary. Do not forward filesystem, registry or compiler errors.
 func (d *Daemon) reportPluginFailures(ctx context.Context, err error) {
+	d.health.failure(pb.HealthCategory_HEALTH_CATEGORY_PLUGIN)
 	var failed *pluginmgr.UpdateError
 	message := "plugin update check failed"
 	if errors.As(err, &failed) {

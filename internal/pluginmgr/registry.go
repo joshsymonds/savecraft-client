@@ -31,6 +31,7 @@ type PluginInfo struct {
 	// loading a plugin whose contract it doesn't understand yet.
 	MinDaemonVersion string `json:"min_daemon_version,omitempty"`
 	proof            *signedManifest
+	restored         bool // activated from a reverified signed cache contract
 }
 
 // Registry provides access to the plugin manifest and downloads.
