@@ -61,6 +61,7 @@ func TestDeliveryWireVectors(t *testing.T) {
 	}
 	for name, code := range map[string]pb.PushSaveError{
 		"accepted": 0, "legacyAck": 0, "retry": pb.PushSaveError_PUSH_SAVE_ERROR_RETRYABLE, "tooLarge": pb.PushSaveError_PUSH_SAVE_ERROR_TOO_LARGE,
+		"conflict": pb.PushSaveError_PUSH_SAVE_ERROR_CONFLICT,
 	} {
 		a := decode(name).GetPushSaveResult()
 		if a.GetGameId() != "d2r" || a.Error != code {

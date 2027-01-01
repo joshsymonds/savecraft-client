@@ -492,6 +492,9 @@ enum PushSaveError {
   PUSH_SAVE_ERROR_TOO_LARGE = 5;
   // Persistence was not confirmed. Retry the current snapshot with backoff.
   PUSH_SAVE_ERROR_RETRYABLE = 6;
+  // The cloud holds a different snapshot at the same or a later timestamp.
+  // Keep this input failed until a new edit. Never advance its timestamp.
+  PUSH_SAVE_ERROR_CONFLICT = 7;
 }
 
 // --- Source management ---
