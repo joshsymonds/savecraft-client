@@ -105,7 +105,9 @@ test('tag and main workflows cannot promote, announce or write releases', () => 
     assert.match(manual, /cancel-in-progress: false/);
     assert.match(manual, /github.actor == 'joshsymonds' && github.triggering_actor == 'joshsymonds'/);
     assert.match(manual, /github.run_attempt == '1'/);
-    assert.doesNotMatch(manual, /announce|DISCORD|DAEMON_PROMOTERS|^    environment:/m);
+    assert.doesNotMatch(manual, /DAEMON_PROMOTERS|^    environment:/m);
+    assert.match(manual, /if: inputs.environment == 'production' && steps.release.outputs.published == 'true'/);
+    assert.ok(manual.includes('GITHUB_REF_NAME="daemon-v$RELEASE_VERSION" GITHUB_SHA="$RELEASE_REVISION" bash scripts/announce-release.sh'));
     for (const workflow of [build, manual]) {
         assert.match(workflow, /npm ci --ignore-scripts/);
         assert.match(workflow, /secrets.CLOUDFLARE_API_TOKEN/);

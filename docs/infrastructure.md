@@ -73,8 +73,9 @@ Never substitute an unconditional upload or put credentials on a workstation.
 1. For an authorized candidate, compare with the last shipped desktop release
    and follow [the tag notes convention](../AGENTS.md). A production daemon
    tag or an eligible staging main push runs **Deploy Daemon**. Wait for the
-   test, build, signing and candidate gates. Neither workflow announces
-   desktop releases or creates a GitHub prerelease.
+   test, build, signing and candidate gates. Candidate builds stay quiet.
+   Only the first successful production publication delivers a marked
+   tag note. An unmarked tag, staging promotion or retry stays quiet.
 2. Record the successful summary's exact channel, version, full source commit
    and SHA256 of the literal signed `candidate.json` bytes. Under
    `/daemon/v{version}/` the detached Ed25519 `candidate.json.sig` reserves

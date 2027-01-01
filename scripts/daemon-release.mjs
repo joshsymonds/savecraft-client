@@ -173,7 +173,9 @@ async function main(action, env) {
     if (production) {
         checkGate(gate);
         env.GH_TOKEN = token;
-        githubRelease(tag, previous, assets, state, gate);
+        if (githubRelease(tag, previous, assets, state, gate)) {
+            appendFileSync(env.GITHUB_OUTPUT, 'published=true\n');
+        }
     }
 }
 
