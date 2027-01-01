@@ -4323,7 +4323,11 @@ func (x *SaveIdentity) GetDisplayName() string {
 // Ignore invalid or oversized health without losing the keepalive. No identity
 // beyond the authenticated connection. Only public release versions matching
 // [0-9]{1,18}(\.[0-9]{1,18})* (full match, max 32 ASCII bytes). Omit invalid
-// values. Missing fields/rows, UNSPECIFIED and unrecognized enums are unknown,
+// values. Only staging builds and their staging receiver may also use
+// 0.0.0-dev.RUN.SHA for daemon_version, tray_version and their update targets.
+// RUN is 1-9 decimal digits without leading zeros. SHA is seven lowercase hex
+// digits. Compare staging releases by RUN alone. Plugin versions stay numeric.
+// Missing fields/rows, UNSPECIFIED and unrecognized enums are unknown,
 // never zero, healthy or a reason to clear a counter. Explicit zero is known.
 //
 // All *_total counters are cumulative since daemon process start, including
