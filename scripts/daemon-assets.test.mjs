@@ -425,6 +425,9 @@ test('transient remote binding refuses local fallback and disposes without a wri
         assert.equal(options.remoteBindings, true);
         assert.equal(options.persist, false);
         config = options.configPath;
+        assert.equal(join(process.env.WRANGLER_CACHE_DIR, '..', 'wrangler.json'), config);
+        mkdirSync(process.env.WRANGLER_CACHE_DIR);
+        writeFileSync(join(process.env.WRANGLER_CACHE_DIR, 'account'), 'fixture-only');
         const text = readFileSync(config, 'utf8');
         assert.doesNotMatch(text, /fixture-only|1111111111/);
         assert.deepEqual(JSON.parse(text).r2_buckets, [
@@ -438,6 +441,7 @@ test('transient remote binding refuses local fallback and disposes without a wri
     await assert.rejects(withRemote(target, key, assert.fail, assert.fail, connect), /Unconfirmed/);
     assert.ok(disposed);
     assert.throws(() => readFileSync(config), /ENOENT/);
+    assert.throws(() => readFileSync(join(process.env.WRANGLER_CACHE_DIR, 'account')), /ENOENT/);
     delete process.env.CLOUDFLARE_API_TOKEN;
     await assert.rejects(withRemote(target, key, assert.fail, assert.fail, assert.fail), /CI credentials/);
 });

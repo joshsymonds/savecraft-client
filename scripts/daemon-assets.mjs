@@ -130,6 +130,7 @@ export async function confirmRemote(target, store, key, download, report = () =>
     report('R2 manifest pair present. Comparing with public HTTPS');
     requireValue(data.equals(await download(path)) && sig.equals(await download(path + '.sig')),
         'Unconfirmed remote R2 binding');
+    report('Public bytes match. Checking the signature and channel identity');
     signature(key, data, sig, path);
     const value = JSON.parse(data);
     const current = release(target.environment, value.version);

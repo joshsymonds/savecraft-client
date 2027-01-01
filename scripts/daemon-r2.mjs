@@ -70,6 +70,7 @@ export async function withRemote(target, key, download, run, connect = wranglerP
         const log = join(dir, 'wrangler.log');
         symlinkSync('/dev/null', log);
         Object.assign(env, {
+            WRANGLER_CACHE_DIR: join(dir, 'cache'),
             WRANGLER_LOG: 'none', WRANGLER_LOG_PATH: log, WRANGLER_LOG_SANITIZE: 'true',
             WRANGLER_SEND_METRICS: 'false', CLOUDFLARE_CF_FETCH_ENABLED: 'false',
         });
