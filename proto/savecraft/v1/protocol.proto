@@ -113,7 +113,15 @@ message SourceOffline {
 }
 
 // Periodic keepalive from source. Hub updates lastSeen but does not relay to UI.
-message SourceHeartbeat {}
+// Authenticated desktops may attach health on the first connected heartbeat,
+// then about every 5 minutes or on significant state changes (watch, backlog,
+// install, reconnect). Coalesce changes, at most once per 60 seconds per
+// process even across reconnects. No extra frames, backlog or catch-up sends.
+// Sample bounded cached state without waiting on parser, watcher, delivery
+// or updater work. If unavailable, send the ordinary empty heartbeat.
+message SourceHeartbeat {
+  SourceHealth health = 1;
+}
 
 // --- Game discovery ---
 
@@ -383,7 +391,11 @@ message TestPathResult {
 
 // --- Source update management ---
 
-// Server notifies source that a newer binary is available.
+// Authenticated release notice. For manifest-aware desktops, version selects
+// /daemon/v{version}/manifest.json and its .sig at the pinned install origin.
+// Verify signature, exact version and platform there, including same-version
+// Windows tray repair. The remaining fields are for legacy daemon downloads
+// (2.5.4), never overrides of the pinned origin.
 message SourceUpdateAvailable {
   string version = 1;
   string url = 2;
@@ -517,4 +529,129 @@ message SaveIdentity {
   // Mutable display label, updated in place on every push. `name` remains
   // the immutable identity key.
   string display_name = 3;
+}
+
+// --- Desktop health ---
+
+// At most 4096 bytes per uncompressed Message including heartbeat framing.
+// Ignore invalid or oversized health without losing the keepalive. No identity
+// beyond the authenticated connection. Only public release versions matching
+// [0-9]{1,18}(\.[0-9]{1,18})* (full match, max 32 ASCII bytes). Omit invalid
+// values. Missing fields/rows, UNSPECIFIED and unrecognized enums are unknown,
+// never zero, healthy or a reason to clear a counter. Explicit zero is known.
+//
+// All *_total counters are cumulative since daemon process start, including
+// across reconnects. Saturate at uint64 max. Within one source and marker,
+// ignore duplicate or older sequences. Compute deltas only between known, nondecreasing
+// samples of the same counter. A new marker starts a new baseline.
+message SourceHealth {
+  // Both required for a usable report. Fresh 16 random bytes once per process,
+  // never persisted by the desktop or used as a source ID or metric label.
+  optional bytes reset_marker = 1;
+  // Starts at 1, strictly increasing per report, gaps allowed. Never wrap.
+  optional uint64 report_sequence = 2;
+
+  optional string daemon_version = 3;
+  optional string tray_version = 4; // Observed Windows tray, omit if unknown.
+  repeated HealthPlugin plugins = 5; // At most 32 rows, one per distinct catalog game.
+  optional HealthOS os = 6;
+  optional HealthArch arch = 7;
+  optional uint64 uptime_seconds = 8; // Whole elapsed seconds since daemon start.
+  optional uint64 resident_memory_bytes = 9; // Current daemon RSS (Linux) or working set (Windows).
+
+  optional HealthWatchState watch_state = 10;
+  optional uint32 watched_games = 11; // Distinct games with active watches.
+  // Outstanding logical work items including in-flight and scheduled retries.
+  // Count once per item. Exclude terminal failures.
+  optional uint32 pending_work = 12;
+  // Whole seconds since oldest pending item entered work, including retry
+  // backoff. Omit when empty. Ages and uptime use elapsed time, not UTC.
+  optional uint64 oldest_pending_age_seconds = 13;
+  repeated HealthOutcome outcomes = 14; // At most 16 rows, at most one per known category.
+  // Count each accepted upload once on positive PushSaveResult with resolved
+  // save UUID, never on parse, socket write or duplicate acknowledgement.
+  optional uint64 confirmed_uploads_total = 15;
+  // Successful authenticated connections after the first in this process.
+  optional uint64 reconnects_total = 16;
+
+  HealthUpdate daemon_update = 17;
+  HealthUpdate tray_update = 18; // Windows only, can progress independently.
+  optional uint32 retrying_work = 19; // Subset of pending work in retry.
+  optional uint32 failed_work = 20; // Currently parked terminal failures.
+}
+
+message HealthPlugin {
+  // Only public catalog game IDs, [a-z0-9][a-z0-9-]{0,31}. No local names.
+  optional string game_id = 1;
+  optional string version = 2; // Installed plugin release.
+}
+
+enum HealthOS {
+  HEALTH_OS_UNSPECIFIED = 0;
+  HEALTH_OS_LINUX = 1;
+  HEALTH_OS_WINDOWS = 2;
+}
+
+enum HealthArch {
+  HEALTH_ARCH_UNSPECIFIED = 0;
+  HEALTH_ARCH_AMD64 = 1;
+  HEALTH_ARCH_ARM64 = 2;
+}
+
+enum HealthWatchState {
+  HEALTH_WATCH_STATE_UNSPECIFIED = 0;
+  HEALTH_WATCH_STATE_IDLE = 1; // No watches requested.
+  HEALTH_WATCH_STATE_ACTIVE = 2; // All requested watches effective.
+  HEALTH_WATCH_STATE_DEGRADED = 3; // Partial coverage or fallback.
+  HEALTH_WATCH_STATE_FAILED = 4; // Requested but no effective coverage.
+}
+
+// Attribute each event to exactly one category. Never use error text as a key.
+message HealthOutcome {
+  optional HealthCategory category = 1;
+  optional uint64 retries_total = 2; // Additional attempts actually started.
+  optional uint64 failures_total = 3; // Failed attempts, including retryable ones.
+}
+
+enum HealthCategory {
+  HEALTH_CATEGORY_UNSPECIFIED = 0;
+  HEALTH_CATEGORY_WATCH = 1;
+  HEALTH_CATEGORY_READ = 2;
+  HEALTH_CATEGORY_PARSE = 3;
+  HEALTH_CATEGORY_PLUGIN = 4;
+  HEALTH_CATEGORY_UPLOAD_TRANSPORT = 5;
+  HEALTH_CATEGORY_UPLOAD_TIMEOUT = 6;
+  HEALTH_CATEGORY_UPLOAD_RETRYABLE = 7;
+  HEALTH_CATEGORY_UPLOAD_REJECTED = 8;
+  HEALTH_CATEGORY_CONNECT = 9;
+  HEALTH_CATEGORY_UPDATE_CHECK = 10;
+  HEALTH_CATEGORY_UPDATE_DOWNLOAD = 11;
+  HEALTH_CATEGORY_UPDATE_VERIFY = 12;
+  HEALTH_CATEGORY_UPDATE_INSTALL = 13;
+  HEALTH_CATEGORY_UPDATE_RESTART = 14;
+  HEALTH_CATEGORY_OTHER = 15;
+}
+
+// Latest observed component install or update state. Stages may be skipped
+// between reports. Never infer installation or reconnect from a download.
+message HealthUpdate {
+  optional string target_version = 1;
+  optional HealthUpdateStage stage = 2;
+  optional HealthCategory failure_category = 3; // Only when FAILED.
+}
+
+enum HealthUpdateStage {
+  HEALTH_UPDATE_STAGE_UNSPECIFIED = 0;
+  HEALTH_UPDATE_STAGE_IDLE = 1;
+  HEALTH_UPDATE_STAGE_OFFERED = 2;
+  HEALTH_UPDATE_STAGE_CHECKING = 3;
+  HEALTH_UPDATE_STAGE_DOWNLOADING = 4;
+  HEALTH_UPDATE_STAGE_VERIFIED = 5;
+  HEALTH_UPDATE_STAGE_STAGED = 6;
+  HEALTH_UPDATE_STAGE_INSTALLING = 7;
+  HEALTH_UPDATE_STAGE_INSTALLED = 8;
+  HEALTH_UPDATE_STAGE_RESTARTING = 9;
+  HEALTH_UPDATE_STAGE_RECONNECTED = 10; // Authenticated after daemon install.
+  HEALTH_UPDATE_STAGE_FAILED = 11;
+  HEALTH_UPDATE_STAGE_ROLLED_BACK = 12;
 }
