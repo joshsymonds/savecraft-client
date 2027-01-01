@@ -31,19 +31,20 @@ function validETag(value) {
 
 export function wranglerProxy(options) {
     const require = createRequire(import.meta.url);
-    const { getPlatformProxy } = require('../install/worker/node_modules/wrangler');
+    const { getPlatformProxy } = require('./daemon-storage/node_modules/wrangler');
     return getPlatformProxy(options);
 }
 
 // Only fixed labels may reach CI. SDK exceptions can contain request data.
 export function sessionFailure(error) {
     const event = error?.cause;
-    switch (event?.cause?.code) {
+    switch (event?.cause?.code ?? event?.code) {
     case 10000: return 'Preview authentication rejected';
     case 10063: return 'Preview subdomain unavailable';
     case 10021: return 'Preview validation failed';
     case 10049: return 'Preview expired';
     }
+    if (event?.name === 'APIError') return 'Preview initialization failed';
     switch (event?.reason) {
     case 'Failed to create a preview token': return 'Preview initialization failed';
     case 'Failed to obtain a preview token': return 'Preview upload failed';

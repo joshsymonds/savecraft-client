@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -411,7 +412,22 @@ test('release diagnostics emit only fixed categories for preview failures', () =
         const error = new Error(detail, { cause: { reason, cause: { code, message: detail } } });
         assert.equal(sessionFailure(error), expected);
     }
+    assert.equal(sessionFailure({ cause: { name: 'APIError', code: 10000 } }), 'Preview authentication rejected');
+    assert.equal(sessionFailure({ cause: { name: 'APIError', code: detail } }), 'Preview initialization failed');
     assert.equal(sessionFailure(null), 'Wrangler session unavailable');
+});
+
+test('pinned Wrangler can initialize a preview when the optional exchange is unavailable', t => {
+    // Use a separate process so that Wrangler never sees runner credentials or cached profiles.
+    const home = mkdtempSync(join(tmpdir(), 'release-preview-fixture-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    execFileSync(process.execPath, ['scripts/daemon-storage/preview-fixture.mjs'], {
+        env: {
+            PATH: process.env.PATH, HOME: home, TMPDIR: home, CI: 'true',
+            MINIFLARE_WORKERD_PATH: process.env.MINIFLARE_WORKERD_PATH,
+        },
+        timeout: 30000,
+    });
 });
 
 test('transient remote binding refuses local fallback and disposes without a write', async t => {

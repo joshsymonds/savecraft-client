@@ -56,7 +56,7 @@ Only the storage steps receive the existing Actions secrets
 uses the job's built-in GitHub token. The Cloudflare token is shared, so
 review changes to both scripts and workflows as privileged code.
 
-CI installs the lockfile in `install/worker`. The release script uses its
+CI installs the release-only lockfile in `scripts/daemon-storage`. The release script uses its
 Wrangler `getPlatformProxy` with remote bindings enabled, persistence off and
 a temporary config containing only the selected remote R2 binding. It
 disposes the session and removes the config. Ordinary Worker development
@@ -146,8 +146,8 @@ stable downloads and verifying the draft assets byte for byte.
   overwrite, remove a version or move stable backwards. A freeze after
   promotion can stop further offers. Fix public downloads with a higher
   signed version.
-* For local checks use Node 22 and the project Go toolchain. Run
-  `npm ci --ignore-scripts --no-audit --no-fund --prefix install/worker`,
+* For local checks use Node 22.19 or newer and the project Go toolchain. Run
+  `npm ci --ignore-scripts --no-audit --no-fund --prefix scripts/daemon-storage`,
   `node --test scripts/daemon-assets.test.mjs` and `just test-install-worker`.
   Tests use synthetic keys, mocked HTTPS and GitHub, and ephemeral local R2.
   No release credentials are needed.

@@ -55,7 +55,7 @@ jobs:
 
       - name: Install pinned Wrangler
         run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: install/worker
+        working-directory: scripts/daemon-storage
 
       - name: Verify approval and signed bytes, switch stable and finish production release
         id: release
