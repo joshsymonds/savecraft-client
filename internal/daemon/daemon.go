@@ -208,6 +208,7 @@ type PluginManager interface {
 // Updater checks for and applies daemon self-updates.
 type Updater interface {
 	Check(ctx context.Context, currentVersion, platform string) (*CheckResult, error)
+	CheckVersion(ctx context.Context, currentVersion, platform, target string) (*CheckResult, error)
 	Apply(ctx context.Context, info *UpdateInfo, binaryPath string) error
 }
 
@@ -223,6 +224,7 @@ type UpdateInfo struct {
 // Either component may be absent.
 type CheckResult struct {
 	trayFailure *TrayCheckError
+	retryTarget string // Empty rechecks stable after a failed tray check.
 	Daemon      *UpdateInfo
 	Tray        *UpdateInfo
 }
@@ -406,6 +408,8 @@ type Daemon struct {
 	pendingUpdate *CheckResult
 	updateFailure string
 	update        updateFlight
+	trayChecked   bool
+	recentUpdates []updateAttempt
 	recovered     UpdateRecovery
 	handoff       UpdateRecovery
 	retryAfter    time.Time
@@ -802,6 +806,7 @@ func (d *Daemon) eventLoop(ctx context.Context) error {
 		selfUpdateTicker := time.NewTicker(selfUpdateInterval)
 		loop.selfUpdateCh = selfUpdateTicker.C
 		defer selfUpdateTicker.Stop()
+		d.checkOwnTray(ctx, true)
 	}
 
 	d.prepared = make(chan func(context.Context))
@@ -846,6 +851,7 @@ func (d *eventLoopState) dispatch(ctx context.Context, plugins *pluginQueue) {
 			plugins.enqueue(pluginJob{kind: "poll"}, func() { d.checkPluginUpdates(ctx) })
 		case <-d.selfUpdateCh:
 			d.startCheck(ctx, nil)
+			d.checkOwnTray(ctx, true)
 		case <-d.retryTicker.C:
 			d.retrySaves(ctx)
 		case <-d.heartbeatTicker.C:
@@ -877,6 +883,7 @@ func (d *eventLoopState) announce(ctx context.Context, session uint64) {
 	}
 	d.announced = session
 	d.announceOnline(ctx)
+	d.checkOwnTray(ctx, false)
 }
 
 func (d *eventLoopState) connected(ctx context.Context) {
@@ -1506,7 +1513,7 @@ func (d *Daemon) dispatchCommand(ctx context.Context, session uint64, msg *pb.Me
 		}
 		d.handlePushSaveResult(ctx, cmd.PushSaveResult)
 	case *pb.Message_SourceUpdateAvailable:
-		// Push is a wake-up signal only. The signed manifest selects both binaries.
+		// Only the version selects a manifest. Ignore legacy download fields.
 		d.startCheck(ctx, cmd.SourceUpdateAvailable)
 
 	case *pb.Message_PluginAvailable:
