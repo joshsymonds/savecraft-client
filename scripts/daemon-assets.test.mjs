@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { checkGate, checksums, confirmRemote, json, metadata, promote, publicKey, publishCandidate, release, sha256 } from './daemon-assets.mjs';
 import { authorize, download, githubRelease, githubState, prepare, signFiles } from './daemon-release.mjs';
-import { storage, withRemote, wranglerProxy } from './daemon-r2.mjs';
+import { sessionFailure, storage, withRemote, wranglerProxy } from './daemon-r2.mjs';
 
 const { privateKey } = generateKeyPairSync('ed25519');
 const jwk = privateKey.export({ format: 'jwk' });
@@ -396,6 +396,24 @@ test('R2 fails closed for missing preconditions, ambiguous replies and outages',
     assert.equal(calls, 1);
 });
 
+test('release diagnostics emit only fixed categories for preview failures', () => {
+    const detail = 'private fixture detail';
+    for (const [reason, code, expected] of [
+        [detail, 10000, 'Preview authentication rejected'],
+        [detail, 10063, 'Preview subdomain unavailable'],
+        [detail, 10021, 'Preview validation failed'],
+        [detail, 10049, 'Preview expired'],
+        ['Failed to create a preview token', detail, 'Preview initialization failed'],
+        ['Failed to obtain a preview token', detail, 'Preview upload failed'],
+        ['Failed to start ProxyWorker or InspectorProxyWorker', detail, 'Local proxy startup failed'],
+        [detail, detail, 'Wrangler session unavailable'],
+    ]) {
+        const error = new Error(detail, { cause: { reason, cause: { code, message: detail } } });
+        assert.equal(sessionFailure(error), expected);
+    }
+    assert.equal(sessionFailure(null), 'Wrangler session unavailable');
+});
+
 test('transient remote binding refuses local fallback and disposes without a write', async t => {
     const saved = process.env;
     process.env = { ...saved, GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'joshsymonds/savecraft-client',
@@ -407,6 +425,9 @@ test('transient remote binding refuses local fallback and disposes without a wri
         assert.equal(options.remoteBindings, true);
         assert.equal(options.persist, false);
         config = options.configPath;
+        assert.equal(join(process.env.WRANGLER_CACHE_DIR, '..', 'wrangler.json'), config);
+        mkdirSync(process.env.WRANGLER_CACHE_DIR);
+        writeFileSync(join(process.env.WRANGLER_CACHE_DIR, 'account'), 'fixture-only');
         const text = readFileSync(config, 'utf8');
         assert.doesNotMatch(text, /fixture-only|1111111111/);
         assert.deepEqual(JSON.parse(text).r2_buckets, [
@@ -420,6 +441,7 @@ test('transient remote binding refuses local fallback and disposes without a wri
     await assert.rejects(withRemote(target, key, assert.fail, assert.fail, connect), /Unconfirmed/);
     assert.ok(disposed);
     assert.throws(() => readFileSync(config), /ENOENT/);
+    assert.throws(() => readFileSync(join(process.env.WRANGLER_CACHE_DIR, 'account')), /ENOENT/);
     delete process.env.CLOUDFLARE_API_TOKEN;
     await assert.rejects(withRemote(target, key, assert.fail, assert.fail, assert.fail), /CI credentials/);
 });

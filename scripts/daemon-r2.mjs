@@ -35,6 +35,23 @@ export function wranglerProxy(options) {
     return getPlatformProxy(options);
 }
 
+// Only fixed labels may reach CI. SDK exceptions can contain request data.
+export function sessionFailure(error) {
+    const event = error?.cause;
+    switch (event?.cause?.code) {
+    case 10000: return 'Preview authentication rejected';
+    case 10063: return 'Preview subdomain unavailable';
+    case 10021: return 'Preview validation failed';
+    case 10049: return 'Preview expired';
+    }
+    switch (event?.reason) {
+    case 'Failed to create a preview token': return 'Preview initialization failed';
+    case 'Failed to obtain a preview token': return 'Preview upload failed';
+    case 'Failed to start ProxyWorker or InspectorProxyWorker': return 'Local proxy startup failed';
+    }
+    return 'Wrangler session unavailable';
+}
+
 export async function withRemote(target, key, download, run, connect = wranglerProxy) {
     const env = process.env;
     if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_REPOSITORY !== 'joshsymonds/savecraft-client' ||
@@ -53,14 +70,22 @@ export async function withRemote(target, key, download, run, connect = wranglerP
         const log = join(dir, 'wrangler.log');
         symlinkSync('/dev/null', log);
         Object.assign(env, {
+            WRANGLER_CACHE_DIR: join(dir, 'cache'),
             WRANGLER_LOG: 'none', WRANGLER_LOG_PATH: log, WRANGLER_LOG_SANITIZE: 'true',
             WRANGLER_SEND_METRICS: 'false', CLOUDFLARE_CF_FETCH_ENABLED: 'false',
         });
         console.log('Opening ephemeral Wrangler R2 session and verifying the existing signed channel');
-        const proxy = await connect({ configPath, persist: false, remoteBindings: true, envFiles: [] });
+        let proxy;
+        try {
+            proxy = await connect({ configPath, persist: false, remoteBindings: true, envFiles: [] });
+        } catch (error) {
+            console.error(sessionFailure(error));
+            throw error;
+        }
         try {
             const store = storage(proxy.env.INSTALL);
-            await confirmRemote(target, store, key, download);
+            console.log('Wrangler connected. Reading the signed channel from R2');
+            await confirmRemote(target, store, key, download, phase => console.log(phase));
             console.log('Existing R2 manifest and signature match public HTTPS');
             return await run(store);
         } finally {
