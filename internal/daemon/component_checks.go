@@ -15,7 +15,6 @@ const (
 	maxUpdateTargets      = 8
 )
 
-var stagingVersionPattern = regexp.MustCompile(`^0\.0\.0-dev\.([1-9][0-9]{0,8})\.[0-9a-f]{7}$`)
 var updateVersionPattern = regexp.MustCompile(`^[0-9]{1,18}(\.[0-9]{1,18})*$`)
 
 // ValidUpdateVersion bounds the immutable path segment. Only a staging
@@ -24,21 +23,10 @@ func ValidUpdateVersion(current, target string) bool {
 	if len(target) > maxUpdateVersionBytes {
 		return false
 	}
-	if stagingVersionPattern.MatchString(current) {
-		return stagingVersionPattern.MatchString(target)
+	if version.StagingRun(current) != 0 {
+		return version.StagingRun(target) != 0
 	}
 	return updateVersionPattern.MatchString(target)
-}
-
-// NewerUpdate compares desktop releases. Only the run number orders
-// staging builds, even if a commit prefix happens to be all digits.
-func NewerUpdate(latest, current string) bool {
-	newRun := stagingVersionPattern.FindStringSubmatch(latest)
-	oldRun := stagingVersionPattern.FindStringSubmatch(current)
-	if newRun != nil && oldRun != nil {
-		return version.IsNewer(newRun[1], oldRun[1])
-	}
-	return version.IsNewer(latest, current)
 }
 
 type updateAttempt struct {
@@ -144,7 +132,7 @@ func (f *updateFlight) enqueue(check updateCheck) bool {
 		return false
 	}
 	i := 0
-	for i < len(f.queued) && NewerUpdate(f.queued[i].target, check.target) {
+	for i < len(f.queued) && version.IsNewer(f.queued[i].target, check.target) {
 		i++
 	}
 	if i < len(f.queued) && f.queued[i].target == check.target {
@@ -155,16 +143,16 @@ func (f *updateFlight) enqueue(check updateCheck) bool {
 }
 
 func (f *updateFlight) preferNewer(target string) bool {
-	return target != "" && len(f.queued) > 0 && NewerUpdate(f.queued[0].target, target) && f.enqueue(f.active)
+	return target != "" && len(f.queued) > 0 && version.IsNewer(f.queued[0].target, target) && f.enqueue(f.active)
 }
 
 func (d *Daemon) olderTarget(target string) bool {
-	return (target != d.cfg.Version && !NewerUpdate(target, d.cfg.Version)) || d.olderOffer(target)
+	return (target != d.cfg.Version && !version.IsNewer(target, d.cfg.Version)) || d.olderOffer(target)
 }
 
 func (d *Daemon) olderOffer(release string) bool {
-	return NewerUpdate(d.pendingUpdate.version(), release) ||
-		NewerUpdate(d.recovered.version(), release)
+	return version.IsNewer(d.pendingUpdate.version(), release) ||
+		version.IsNewer(d.recovered.version(), release)
 }
 
 // Requires mu. A queued stable poll gets a turn even during a burst of pushes.

@@ -18,6 +18,7 @@ import (
 
 	"github.com/joshsymonds/savecraft-client/internal/daemon"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
+	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
 // SetTrayTarget configures the expected tray even when the file is missing.
@@ -52,7 +53,7 @@ func (u *HTTPUpdater) cleanupInterruptedTray() {
 }
 
 func atLeast(release, floor string) bool {
-	return release != "" && (release == floor || daemon.NewerUpdate(release, floor))
+	return release != "" && (release == floor || version.IsNewer(release, floor))
 }
 
 func matchesDigest(ctx context.Context, path, digest string) bool {
@@ -139,7 +140,7 @@ func (u *HTTPUpdater) trayMinimum(record updatefile.TrayRecord, current string) 
 	if record.Version != "" {
 		return record.Version
 	}
-	if daemon.NewerUpdate(current, u.currentVersion) {
+	if version.IsNewer(current, u.currentVersion) {
 		return current
 	}
 	return u.currentVersion
@@ -212,7 +213,7 @@ func (u *HTTPUpdater) checkTrayFloor(info *daemon.UpdateInfo, current string) (u
 	// MSI may have installed a newer tray outside this cache. Checkpoint
 	// that observation even when the signed manifest has not caught up.
 	installed := installedVersion(u.trayPath, trayVersionFlag)
-	if daemon.NewerUpdate(installed, record.Version) {
+	if version.IsNewer(installed, record.Version) {
 		record = updatefile.TrayRecord{TrayFloor: updatefile.TrayFloor{Version: installed}, Observed: true}
 		if writeErr := u.writeTrayRecord(record); writeErr != nil {
 			return updatefile.TrayRecord{}, writeErr

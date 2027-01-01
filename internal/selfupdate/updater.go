@@ -20,6 +20,7 @@ import (
 	"github.com/joshsymonds/savecraft-client/internal/manifest"
 	"github.com/joshsymonds/savecraft-client/internal/selfupdate/updatefile"
 	"github.com/joshsymonds/savecraft-client/internal/signing"
+	"github.com/joshsymonds/savecraft-client/internal/version"
 )
 
 const (
@@ -198,7 +199,7 @@ func (u *HTTPUpdater) selectComponents(
 	}
 	result := &daemon.CheckResult{}
 	release := parsed.Version
-	if hasDaemon && daemon.NewerUpdate(release, currentVersion) && daemon.NewerUpdate(release, u.currentVersion) {
+	if hasDaemon && version.IsNewer(release, currentVersion) && version.IsNewer(release, u.currentVersion) {
 		daemonInfo.Version = release
 		result.Daemon = &daemonInfo
 	}
@@ -283,7 +284,7 @@ func (u *HTTPUpdater) validateComponent(info *daemon.UpdateInfo, tray bool) erro
 		}
 		return nil
 	}
-	if !daemon.NewerUpdate(info.Version, u.currentVersion) {
+	if !version.IsNewer(info.Version, u.currentVersion) {
 		return fmt.Errorf(
 			"%w: refusing update: version %q is not newer than running %q (anti-rollback)",
 			daemon.ErrUpdateVersion,
@@ -343,7 +344,7 @@ func (u *HTTPUpdater) Apply(ctx context.Context, info *daemon.UpdateInfo, binary
 // live image when it matches the exact entry from the verified manifest.
 func (u *HTTPUpdater) stageDaemon(ctx context.Context, info *daemon.UpdateInfo, path string) (bool, error) {
 	live := installedVersion(path, "main.version=")
-	if live != "" && !daemon.NewerUpdate(info.Version, live) {
+	if live != "" && !version.IsNewer(info.Version, live) {
 		if live == info.Version && (*info == u.checkedDaemon || *info == u.targetDaemon) &&
 			matchesDigest(ctx, path, info.SHA256) {
 			return false, nil
