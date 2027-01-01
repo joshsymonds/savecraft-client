@@ -268,7 +268,7 @@ func (d *Daemon) replacePending(scan *saveScan, pending *pendingSave) bool {
 	// running the guest so a late response cannot bless this observation.
 	d.forgetPending(path)
 	delete(d.lastPushedSectionHashes, path)
-	if !same && pending.candidate != nil && pending.due.After(d.now()) {
+	if !same && pending.candidate != nil && (pending.id != "" || pending.due.After(d.now())) {
 		// Coalesce a burst behind an outstanding or failed write. The
 		// next tick reads the latest contents, not the first edit.
 		d.pending[path] = &pendingSave{scan: scan, queued: true, due: d.now().Add(time.Second)}
@@ -291,6 +291,10 @@ func (d *Daemon) retryDeadline(retries *int) time.Time {
 func (d *Daemon) endAttempt(pending *pendingSave, due time.Time) {
 	delete(d.attempts, pending.id)
 	pending.id = ""
+	pending.setUploadDeadline(due)
+}
+
+func (pending *pendingSave) setUploadDeadline(due time.Time) {
 	if pending.readRetry != nil {
 		pending.resumeDue = due
 	} else {
@@ -395,7 +399,7 @@ func (d *Daemon) dueSaves() []*pendingSave {
 	}
 	var due []*pendingSave
 	for _, pending := range d.pending {
-		if pending.id != "" {
+		if pending.id != "" && pending.admitted {
 			deadline := pending.due
 			if pending.readRetry != nil {
 				deadline = pending.resumeDue
@@ -688,7 +692,6 @@ func (d *Daemon) pushState(ctx context.Context, scan *saveScan, cache *sectionHa
 		candidate: cache,
 		id:        rand.Text(),
 		millis:    millis,
-		due:       now.Add(ackTimeout),
 	}
 	id := pending.id
 	d.pending[scan.key()] = pending
@@ -741,7 +744,9 @@ func (d *Daemon) admitPush(pending *pendingSave) bool {
 	if !d.current(scan) || d.attempts[pending.id] != pending {
 		return false
 	}
+	// Serialization and disk persistence can block before the socket write.
 	pending.admitted = true
+	pending.setUploadDeadline(d.now().Add(ackTimeout))
 	if scan.uploadRetry != 0 {
 		d.health.retry(scan.uploadRetry)
 	}

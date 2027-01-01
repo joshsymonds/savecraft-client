@@ -426,3 +426,40 @@ func TestHealthNewWorkOverParkedSave(t *testing.T) {
 		})
 	})
 }
+
+// A slow local step before the write cannot consume the server's ACK window.
+func TestHealthUploadDeadlineAtAdmission(t *testing.T) {
+	f := newSyncFixture("d2r")
+	d := f.d
+	done := make(chan struct{})
+	d.compressionMu.Lock()
+	go func() {
+		defer close(done)
+		d.parseScan(t.Context(), d.beginScan(f.game, f.path), "Hammerdin.d2s", nil, true)
+	}()
+	func() {
+		defer func() { d.compressionMu.Unlock(); <-done }()
+		waitFor(t, func() bool {
+			d.mu.RLock()
+			defer d.mu.RUnlock()
+			return len(d.attempts) == 1
+		})
+		f.now = f.now.Add(2 * ackTimeout)
+		if len(d.dueSaves()) != 0 {
+			t.Fatal("retry before admission")
+		}
+		if s := d.deliveryStatus(); s.Failed != 0 || s.Pending != 1 || s.Retrying != 0 {
+			t.Fatalf("stalled before admission: %+v", s)
+		}
+	}()
+	first := f.push(t, 0)
+	f.tick(t, ackTimeout-time.Millisecond)
+	if d.attempts[first.GetPushId()] == nil {
+		t.Fatal("first attempt did not get its full deadline")
+	}
+	f.tick(t, time.Millisecond)
+	if d.attempts[first.GetPushId()] != nil {
+		t.Fatal("missing timeout after admission")
+	}
+	assertOutcome(t, d.healthReport(time.Now()), pb.HealthCategory_HEALTH_CATEGORY_UPLOAD_TIMEOUT, 0, 1)
+}
